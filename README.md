@@ -1,8 +1,8 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/masters/png/wincast-horizontal-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/masters/png/wincast-horizontal-color.png">
-    <img alt="Wincast" src="assets/brand/masters/png/wincast-horizontal-dark.png" height="72">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/masters/wincast-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/masters/wincast-horizontal-color.svg">
+    <img alt="Wincast" src="assets/brand/masters/wincast-horizontal-dark.svg" width="360">
   </picture>
 
   <p><strong>A fast, native Windows 11 command palette &amp; launcher inspired by Raycast — built with Rust, Slint, and Win32 Acrylic.</strong></p>

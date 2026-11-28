@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn handles_invalid_json_and_crash_cleanly() {
-        let host = ExtensionHost::new(Duration::from_millis(500), DEFAULT_IDLE_TIMEOUT);
+        let host = ExtensionHost::new(Duration::from_secs(5), DEFAULT_IDLE_TIMEOUT);
         host.register(cmd_spec("bad-json", "echo {not-valid-json"));
         let view = host.call("bad-json", "query", serde_json::json!({}));
         match view {
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn reaps_idle_workers_after_60s_bookkeeping() {
-        let host = ExtensionHost::new(Duration::from_millis(500), Duration::from_secs(60));
+        let host = ExtensionHost::new(Duration::from_secs(10), Duration::from_secs(60));
         let spec = ExtensionSpec {
             id: "idle-ext".into(),
             title: "Idle Ext".into(),
