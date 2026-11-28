@@ -1,0 +1,511 @@
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE, RegCloseKey,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_MUTE,
+};
+use windows::Win32::UI::Shell::{
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+use windows::core::{PCWSTR, s, w};
+
+use crate::core::types::{
+    ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
+    ViewMode,
+};
+use crate::indexer::service::launch_elevated_service_action;
+use crate::providers::Provider;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct CommandDef {
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    badge: &'static str,
+    symbol: &'static str,
+    destructive: bool,
+    keywords: &'static [&'static str],
+}
+
+const COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        id: "sys:settings", title: "Wincast Settings",
+        subtitle: "Configure hotkey, appearance, file search, and AI",
+        badge: "Settings", symbol: "settings", destructive: false,
+        keywords: &["settings", "preferences", "config", "hotkey", "theme", "ai", "options"],
+    },
+    CommandDef {
+        id: "mode:clipboard", title: "Clipboard History",
+        subtitle: "Browse and paste recent text and image copies",
+        badge: "Command", symbol: "clipboard", destructive: false,
+        keywords: &["cb", "clip", "clipboard", "history", "paste"],
+    },
+    CommandDef {
+        id: "mode:files", title: "Search Files",
+        subtitle: "Find local files across your folders",
+        badge: "Command", symbol: "files", destructive: false,
+        keywords: &["files", "file", "find", "search", "documents"],
+    },
+    CommandDef {
+        id: "mode:window_mgr", title: "Window Management",
+        subtitle: "Snap, tile, and move windows across monitors",
+        badge: "Command", symbol: "window", destructive: false,
+        keywords: &["window", "windows", "snap", "tile", "layout", "wm"],
+    },
+    CommandDef {
+        id: "mode:snippets", title: "Snippets",
+        subtitle: "Expand dynamic text templates into the active app",
+        badge: "Command", symbol: "snippets", destructive: false,
+        keywords: &["snippet", "snippets", "snip", "template", "expand"],
+    },
+    CommandDef {
+        id: "mode:quicklinks", title: "Quicklinks",
+        subtitle: "Launch web searches and custom bookmarks",
+        badge: "Command", symbol: "quicklinks", destructive: false,
+        keywords: &["quicklink", "quicklinks", "ql", "web", "bookmark"],
+    },
+    CommandDef {
+        id: "mode:ai_chat", title: "Ask AI",
+        subtitle: "Chat with OpenAI, Anthropic, Gemini, or local Ollama",
+        badge: "Command", symbol: "ai", destructive: false,
+        keywords: &["ai", "ask", "chat", "llm", "gpt", "claude", "gemini", "ollama"],
+    },
+    CommandDef {
+        id: "sys:lock", title: "Lock Screen",
+        subtitle: "Lock your Windows workstation immediately",
+        badge: "System", symbol: "lock", destructive: false,
+        keywords: &["lock", "screen", "workstation", "security"],
+    },
+    CommandDef {
+        id: "sys:sleep", title: "Sleep",
+        subtitle: "Put Windows into low-power sleep state",
+        badge: "System", symbol: "sleep", destructive: false,
+        keywords: &["sleep", "suspend", "standby", "power"],
+    },
+    CommandDef {
+        id: "sys:empty_recycle_bin", title: "Empty Recycle Bin",
+        subtitle: "Permanently remove all items from the Recycle Bin",
+        badge: "System", symbol: "trash", destructive: true,
+        keywords: &["empty", "recycle", "bin", "trash", "clean"],
+    },
+    CommandDef {
+        id: "sys:toggle_theme", title: "Toggle Windows Dark/Light Mode",
+        subtitle: "Switch Windows Apps and System appearance between Dark and Light",
+        badge: "System", symbol: "theme", destructive: false,
+        keywords: &["dark", "light", "theme", "mode", "appearance", "toggle"],
+    },
+    CommandDef {
+        id: "sys:restart_explorer", title: "Restart Windows Explorer",
+        subtitle: "Restart taskbar and Windows Shell (explorer.exe)",
+        badge: "System", symbol: "refresh", destructive: false,
+        keywords: &["restart", "explorer", "taskbar", "shell"],
+    },
+    CommandDef {
+        id: "sys:installed_apps", title: "Open Installed Apps Settings",
+        subtitle: "Open Windows Settings -> Apps -> Installed Apps",
+        badge: "System", symbol: "settings", destructive: false,
+        keywords: &["installed", "apps", "uninstall", "programs", "settings"],
+    },
+    CommandDef {
+        id: "sys:refresh_apps", title: "Refresh Apps Index",
+        subtitle: "Rescan Start Menu and Microsoft Store applications",
+        badge: "System", symbol: "refresh", destructive: false,
+        keywords: &["refresh", "reindex", "rescan", "apps"],
+    },
+    CommandDef {
+        id: "sys:rebuild_files", title: "Rebuild File Index",
+        subtitle: "Rescan local drives and update native file search index",
+        badge: "System", symbol: "files", destructive: false,
+        keywords: &["files", "index", "rebuild", "rescan", "reindex", "everything"],
+    },
+    CommandDef {
+        id: "sys:enable_ntfs_index", title: "Enable Instant Whole-Disk NTFS Index",
+        subtitle: "Install WincastNtfsIndex service for instant MFT/USN search (one-time UAC)",
+        badge: "System", symbol: "files", destructive: false,
+        keywords: &["ntfs", "everything", "service", "whole", "disk", "mft", "usn", "files"],
+    },
+    CommandDef {
+        id: "sys:disable_ntfs_index", title: "Disable Whole-Disk NTFS Index Service",
+        subtitle: "Uninstall WincastNtfsIndex service and revert to zero-admin local index",
+        badge: "System", symbol: "settings", destructive: true,
+        keywords: &["ntfs", "uninstall", "disable", "service", "files"],
+    },
+    CommandDef {
+        id: "sys:media_play_pause", title: "Play / Pause Media",
+        subtitle: "Toggle playback in Spotify, YouTube, or active media player",
+        badge: "System", symbol: "ai", destructive: false,
+        keywords: &["play", "pause", "media", "music", "spotify", "audio"],
+    },
+    CommandDef {
+        id: "sys:media_next", title: "Next Track",
+        subtitle: "Skip to the next media track",
+        badge: "System", symbol: "ai", destructive: false,
+        keywords: &["next", "skip", "track", "song", "media", "music"],
+    },
+    CommandDef {
+        id: "sys:media_prev", title: "Previous Track",
+        subtitle: "Go back to the previous media track",
+        badge: "System", symbol: "ai", destructive: false,
+        keywords: &["previous", "prev", "back", "track", "song", "media", "music"],
+    },
+    CommandDef {
+        id: "sys:volume_mute", title: "Mute / Unmute Volume",
+        subtitle: "Toggle Windows system audio mute",
+        badge: "System", symbol: "sleep", destructive: false,
+        keywords: &["mute", "unmute", "volume", "sound", "audio", "silent"],
+    },
+    CommandDef {
+        id: "sys:task_manager", title: "Open Task Manager",
+        subtitle: "Launch Windows Task Manager (taskmgr.exe)",
+        badge: "System", symbol: "window", destructive: false,
+        keywords: &["task", "manager", "taskmgr", "processes", "cpu", "ram"],
+    },
+    CommandDef {
+        id: "sys:windows_settings", title: "Open Windows Settings",
+        subtitle: "Open the Windows Settings app",
+        badge: "System", symbol: "settings", destructive: false,
+        keywords: &["windows", "settings", "control", "panel", "system"],
+    },
+    CommandDef {
+        id: "sys:scripts_folder", title: "Open Scripts Folder",
+        subtitle: "Open Wincast custom script commands folder in File Explorer",
+        badge: "System", symbol: "script", destructive: false,
+        keywords: &["scripts", "script", "folder", "custom", "commands"],
+    },
+    CommandDef {
+        id: "sys:copy_ip", title: "Copy Local IP Address",
+        subtitle: "Detect and copy this PC's local IPv4 address",
+        badge: "System", symbol: "quicklinks", destructive: false,
+        keywords: &["ip", "ipv4", "address", "network", "local", "wifi"],
+    },
+    CommandDef {
+        id: "sys:restart_pc", title: "Restart PC",
+        subtitle: "Reboot Windows immediately",
+        badge: "System", symbol: "refresh", destructive: true,
+        keywords: &["restart", "reboot", "power", "pc", "computer"],
+    },
+    CommandDef {
+        id: "sys:shutdown_pc", title: "Shut Down PC",
+        subtitle: "Power off Windows immediately",
+        badge: "System", symbol: "lock", destructive: true,
+        keywords: &["shutdown", "shut down", "power off", "turn off", "pc"],
+    },
+];
+
+pub struct SystemCommandsProvider {
+    on_refresh_apps: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_rebuild_files: Option<Arc<dyn Fn() + Send + Sync>>,
+    ntfs_active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl SystemCommandsProvider {
+    pub fn new(
+        on_refresh_apps: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_rebuild_files: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self { on_refresh_apps, on_rebuild_files, ntfs_active: None }
+    }
+
+    pub fn with_ntfs_status(mut self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.ntfs_active = Some(check);
+        self
+    }
+}
+
+impl Default for SystemCommandsProvider {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+impl Provider for SystemCommandsProvider {
+    fn id(&self) -> &'static str {
+        "system_commands"
+    }
+
+    fn supports_mode(&self, mode: &ViewMode) -> bool {
+        matches!(mode, ViewMode::Root)
+    }
+
+    fn query(&self, ctx: &QueryContext) -> Vec<ResultItem> {
+        if !matches!(ctx.mode, ViewMode::Root) || ctx.is_cancelled() {
+            return Vec::new();
+        }
+        let q = ctx.query.trim().to_lowercase();
+        let ntfs_is_active = self.ntfs_active.as_ref().map(|f| f());
+        let sys_disabled = ctx.prefs.disabled_providers.contains("system_commands");
+        let mut results = Vec::new();
+
+        for cmd in COMMANDS {
+            if sys_disabled && !cmd.id.starts_with("mode:") && cmd.id != "sys:settings" {
+                continue;
+            }
+            if let Some(active) = ntfs_is_active {
+                if active && cmd.id == "sys:enable_ntfs_index" {
+                    continue;
+                }
+                if !active && cmd.id == "sys:disable_ntfs_index" {
+                    continue;
+                }
+            }
+            let score = if q.is_empty() {
+                if cmd.id.starts_with("mode:") || cmd.id == "sys:settings" { 200 } else { continue }
+            } else if let Some(s) = score_command(&q, cmd) {
+                s
+            } else {
+                continue;
+            };
+            let primary = if cmd.destructive {
+                ActionItem::destructive("run", cmd.title, "Enter")
+            } else {
+                ActionItem::new("run", cmd.title, "Enter")
+            };
+            results.push(ResultItem {
+                id: cmd.id.to_string(),
+                provider_id: self.id(),
+                title: cmd.title.to_string(),
+                subtitle: cmd.subtitle.to_string(),
+                badge: cmd.badge.to_string(),
+                icon: IconSource::Symbol(cmd.symbol.to_string()),
+                score,
+                preview: PreviewContent::None,
+                actions: vec![primary],
+                keywords: cmd.keywords.iter().map(|s| (*s).to_string()).collect(),
+            });
+        }
+        results
+    }
+
+    fn execute(&self, item_id: &str, _action_id: &str, _env: &ExecEnv) -> Result<ExecOutcome> {
+        match item_id {
+            "sys:settings" => Ok(ExecOutcome::OpenSettings),
+            "mode:clipboard" => Ok(ExecOutcome::SwitchMode(ViewMode::Clipboard)),
+            "mode:files" => Ok(ExecOutcome::SwitchMode(ViewMode::Files)),
+            "mode:window_mgr" => Ok(ExecOutcome::SwitchMode(ViewMode::WindowManager)),
+            "mode:snippets" => Ok(ExecOutcome::SwitchMode(ViewMode::Snippets)),
+            "mode:quicklinks" => Ok(ExecOutcome::SwitchMode(ViewMode::Quicklinks)),
+            "mode:ai_chat" => Ok(ExecOutcome::SwitchMode(ViewMode::AiChat)),
+            "sys:lock" => { lock_workstation()?; Ok(ExecOutcome::Hide) }
+            "sys:sleep" => { sleep_windows()?; Ok(ExecOutcome::Hide) }
+            "sys:empty_recycle_bin" => Ok(ExecOutcome::Toast(empty_recycle_bin()?)),
+            "sys:toggle_theme" => {
+                let label = if toggle_dark_light_mode()? { "Dark" } else { "Light" };
+                Ok(ExecOutcome::Toast(format!("Switched to {label} Mode")))
+            }
+            "sys:restart_explorer" => {
+                restart_explorer()?;
+                Ok(ExecOutcome::Toast("Restarted Windows Explorer".into()))
+            }
+            "sys:installed_apps" => { open_uri("ms-settings:appsfeatures")?; Ok(ExecOutcome::Hide) }
+            "sys:refresh_apps" => {
+                if let Some(cb) = &self.on_refresh_apps {
+                    cb();
+                }
+                Ok(ExecOutcome::Toast("Apps index refreshed".into()))
+            }
+            "sys:rebuild_files" => {
+                if let Some(cb) = &self.on_rebuild_files {
+                    cb();
+                }
+                Ok(ExecOutcome::Toast("Rebuilding native file index…".into()))
+            }
+            "sys:enable_ntfs_index" => {
+                launch_elevated_service_action(true)?;
+                Ok(ExecOutcome::Toast("Requested UAC to install NTFS Index Service".into()))
+            }
+            "sys:disable_ntfs_index" => {
+                launch_elevated_service_action(false)?;
+                Ok(ExecOutcome::Toast("Requested UAC to uninstall NTFS Index Service".into()))
+            }
+            "sys:media_play_pause" => { send_media_vk(VK_MEDIA_PLAY_PAUSE); Ok(ExecOutcome::Hide) }
+            "sys:media_next" => { send_media_vk(VK_MEDIA_NEXT_TRACK); Ok(ExecOutcome::Hide) }
+            "sys:media_prev" => { send_media_vk(VK_MEDIA_PREV_TRACK); Ok(ExecOutcome::Hide) }
+            "sys:volume_mute" => { send_media_vk(VK_VOLUME_MUTE); Ok(ExecOutcome::Hide) }
+            "sys:task_manager" => { open_uri("taskmgr.exe")?; Ok(ExecOutcome::Hide) }
+            "sys:windows_settings" => { open_uri("ms-settings:")?; Ok(ExecOutcome::Hide) }
+            "sys:scripts_folder" => {
+                let dir = _env.data_dir.join("scripts");
+                let _ = std::fs::create_dir_all(&dir);
+                open_uri(&dir.to_string_lossy())?;
+                Ok(ExecOutcome::Hide)
+            }
+            "sys:copy_ip" => {
+                let ip = detect_local_ipv4().ok_or_else(|| anyhow!("Could not determine local IP"))?;
+                Ok(ExecOutcome::CopyAndToast { text: ip.clone(), toast: format!("Copied IP: {ip}") })
+            }
+            "sys:restart_pc" => {
+                Command::new("shutdown.exe").args(["/r", "/t", "0"]).creation_flags(CREATE_NO_WINDOW).spawn()?;
+                Ok(ExecOutcome::Hide)
+            }
+            "sys:shutdown_pc" => {
+                Command::new("shutdown.exe").args(["/s", "/t", "0"]).creation_flags(CREATE_NO_WINDOW).spawn()?;
+                Ok(ExecOutcome::Hide)
+            }
+            other => Err(anyhow!("Unknown system command: {other}")),
+        }
+    }
+}
+
+fn send_media_vk(vk: VIRTUAL_KEY) {
+    let mk = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() },
+        },
+    };
+    let inputs = [mk(Default::default()), mk(KEYEVENTF_KEYUP)];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn detect_local_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+fn score_command(q: &str, cmd: &CommandDef) -> Option<i64> {
+    let title = cmd.title.to_lowercase();
+    if title == q || cmd.keywords.contains(&q) { return Some(900); }
+    if title.starts_with(q) { return Some(750); }
+    if title.contains(q) || cmd.keywords.iter().any(|k| k.starts_with(q)) { return Some(550); }
+    cmd.keywords.iter().any(|k| k.contains(q)).then_some(400)
+}
+
+fn lock_workstation() -> Result<()> {
+    type LockFn = unsafe extern "system" fn() -> i32;
+    let hmod = unsafe { GetModuleHandleW(w!("user32.dll")) }
+        .or_else(|_| unsafe { LoadLibraryW(w!("user32.dll")) })?;
+    let proc = unsafe { GetProcAddress(hmod, s!("LockWorkStation")) }
+        .ok_or_else(|| anyhow!("LockWorkStation symbol not found"))?;
+    let func: LockFn = unsafe { std::mem::transmute(proc) };
+    if unsafe { func() } == 0 {
+        return Err(anyhow!("LockWorkStation failed"));
+    }
+    Ok(())
+}
+
+fn sleep_windows() -> Result<()> {
+    type SuspendFn = unsafe extern "system" fn(u8, u8, u8) -> u8;
+    if let Ok(hmod) = unsafe { LoadLibraryW(w!("powrprof.dll")) } {
+        let proc = unsafe { GetProcAddress(hmod, s!("SetSuspendState")) };
+        let ok = proc.map(|p| unsafe {
+            let func: SuspendFn = std::mem::transmute(p);
+            func(0, 1, 0) != 0
+        }).unwrap_or(false);
+        unsafe { let _ = FreeLibrary(hmod); }
+        if ok {
+            return Ok(());
+        }
+    }
+    Command::new("rundll32.exe")
+        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
+}
+
+fn empty_recycle_bin() -> Result<String> {
+    let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+    match unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags) } {
+        Ok(()) => Ok("Recycle Bin emptied".into()),
+        Err(e) if e.code().0 as u32 == 0x8000_FFFF => Ok("Recycle Bin is already empty".into()),
+        Err(e) => Err(anyhow!("Failed to empty Recycle Bin: {e}")),
+    }
+}
+
+fn toggle_dark_light_mode() -> Result<bool> {
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, None, KEY_READ | KEY_WRITE, &mut hkey) } != ERROR_SUCCESS {
+        return Err(anyhow!("Failed to open Personalize registry key"));
+    }
+    let mut current: u32 = 1;
+    let mut value_type = REG_VALUE_TYPE(0);
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let _ = unsafe {
+        RegQueryValueExW(
+            hkey, w!("AppsUseLightTheme"), None, Some(&mut value_type),
+            Some(&mut current as *mut u32 as *mut u8), Some(&mut size),
+        )
+    };
+    let next_light: u32 = if current == 0 { 1 } else { 0 };
+    let bytes = next_light.to_le_bytes();
+    let r1 = unsafe { RegSetValueExW(hkey, w!("AppsUseLightTheme"), None, REG_DWORD, Some(&bytes)) };
+    let r2 = unsafe { RegSetValueExW(hkey, w!("SystemUsesLightTheme"), None, REG_DWORD, Some(&bytes)) };
+    unsafe { let _ = RegCloseKey(hkey); }
+    if r1 != ERROR_SUCCESS || r2 != ERROR_SUCCESS {
+        return Err(anyhow!("Failed to write theme registry values"));
+    }
+    let param: Vec<u16> = "ImmersiveColorSet".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(param.as_ptr() as isize),
+            SMTO_ABORTIFHUNG, 500, None,
+        );
+    }
+    Ok(next_light == 0)
+}
+
+fn restart_explorer() -> Result<()> {
+    let _ = Command::new("taskkill.exe")
+        .args(["/F", "/IM", "explorer.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    Command::new("explorer.exe").spawn()?;
+    Ok(())
+}
+
+fn open_uri(uri: &str) -> Result<()> {
+    let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+    let inst = unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if (inst.0 as isize) <= 32 {
+        return Err(anyhow!("Failed to open {uri}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+    use crate::core::types::SearchPrefs;
+
+    #[test]
+    fn disabling_system_commands_keeps_settings_and_modes_only() {
+        let provider = SystemCommandsProvider::new(None, None);
+        let mut prefs = SearchPrefs::default();
+        prefs.disabled_providers.insert("system_commands".into());
+
+        let mk = |q: &str| QueryContext {
+            raw_query: q.into(),
+            query: q.into(),
+            mode: ViewMode::Root,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: prefs.clone(),
+        };
+
+        assert!(provider.query(&mk("lock")).is_empty());
+        assert!(provider.query(&mk("sleep")).is_empty());
+        assert!(provider.query(&mk("settings")).iter().any(|r| r.id == "sys:settings"));
+        assert!(provider.query(&mk("files")).iter().any(|r| r.id == "mode:files"));
+    }
+}

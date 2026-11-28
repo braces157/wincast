@@ -1,0 +1,381 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, UiResultItem } from "../theme.slint";
+import { BrandMark, IconBadge } from "icon_badge.slint";
+
+export component ResultList inherits Rectangle {
+    in property <[UiResultItem]> results;
+    in-out property <int> selected_index: 0;
+    in property <string> empty_hint: "Type to search apps, files, math, or commands";
+    in property <string> mode_label: "";
+    in property <string> query: "";
+
+    callback select_index(int);
+    callback activate_selected();
+    callback fallback_search_files();
+    callback fallback_ask_ai();
+
+    public function scroll_to_item(idx: int) {
+        if (root.results.length == 0 || list.visible-height <= 0px || idx < 0 || idx >= root.results.length) {
+            return;
+        }
+        if (idx == 0) {
+            list.content-y = 0px;
+            return;
+        }
+        let item = root.results[idx];
+        let first_calc_extra = (root.results[0].is_calculator ? (Theme.calc_row_height - Theme.row_height) : 0px);
+        let prior_sections_h = item.section_count_before * Theme.section_height;
+        let own_section_h = (item.section != "" ? Theme.section_height : 0px);
+        let own_body_h = (item.is_calculator ? Theme.calc_row_height : Theme.row_height);
+        let item_top = idx * Theme.row_height + first_calc_extra + prior_sections_h;
+        let item_bottom = item_top + own_section_h + own_body_h;
+
+        if (item_top < -list.content-y) {
+            list.content-y = -item_top;
+        } else if (item_bottom > -list.content-y + list.visible-height) {
+            list.content-y = -(item_bottom - list.visible-height);
+        }
+    }
+
+    changed selected_index => {
+        root.scroll_to_item(root.selected_index);
+    }
+
+    background: transparent;
+    clip: true;
+
+    // Mode-aware empty state with optional Root fallbacks
+    if root.results.length == 0: Rectangle {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-bottom: 20px;
+
+            BrandMark {
+                size: 32px;
+                x: (parent.width - self.width) / 2;
+            }
+
+            Text {
+                text: root.query != ""
+                    ? ("No matches for \"" + root.query + "\"")
+                    : (root.mode_label == "Clipboard" ? "Clipboard history is empty"
+                        : root.mode_label == "Files" ? "No recent files found"
+                        : root.mode_label == "Snippets" ? "No snippets saved yet"
+                        : root.mode_label == "Quicklinks" ? "No quicklinks configured"
+                        : root.mode_label == "AI Chat" ? "Ask Wincast AI anything"
+                        : "Start typing to search");
+                font-family: Theme.font_sans;
+                font-size: 13.5px;
+                font-weight: 500;
+                color: Theme.text_primary;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.mode_label == "Clipboard" && root.query == ""
+                    ? "Copy text or screenshots anywhere on Windows to collect them here."
+                    : root.mode_label == "Files" && root.query == ""
+                    ? "Type a filename, extension, or press Ctrl+F to filter by kind."
+                    : root.empty_hint;
+                font-family: Theme.font_sans;
+                font-size: 12px;
+                color: Theme.text_muted;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if root.mode_label == "" && root.query != "": HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                padding-top: 6px;
+
+                Rectangle {
+                    width: fb_files_txt.preferred-width + 20px;
+                    height: 28px;
+                    border-radius: Theme.radius_pill;
+                    background: fb_files_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill;
+                    border-width: 1px;
+                    border-color: Theme.border_pill;
+
+                    fb_files_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "Search Files";
+                        font-family: Theme.font_sans;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    fb_files_touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.fallback_search_files(); }
+                    }
+                }
+
+                Rectangle {
+                    width: fb_ai_txt.preferred-width + 20px;
+                    height: 28px;
+                    border-radius: Theme.radius_pill;
+                    background: fb_ai_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill;
+                    border-width: 1px;
+                    border-color: Theme.border_pill;
+
+                    fb_ai_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "Ask AI";
+                        font-family: Theme.font_sans;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    fb_ai_touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.fallback_ask_ai(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Virtualized single-line command result list
+    list := ListView {
+        visible: root.results.length > 0;
+        width: 100%;
+        height: 100%;
+
+        for item[idx] in root.results: Rectangle {
+            property <bool> has_section: item.section != "";
+            property <length> sec_h: has_section ? Theme.section_height : 0px;
+            property <length> body_h: item.is_calculator ? Theme.calc_row_height : Theme.row_height;
+            property <bool> show_sub: item.subtitle != "" && item.provider_id != "system_commands" && item.provider_id != "window_commands";
+            width: list.visible-width;
+            height: sec_h + body_h;
+            background: transparent;
+
+            property <bool> is_selected: idx == root.selected_index;
+
+            if has_section: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: Theme.section_height;
+
+                Text {
+                    x: 16px;
+                    y: 7px;
+                    width: parent.width - 32px;
+                    text: item.section;
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: Theme.text_muted;
+                    overflow: elide;
+                }
+            }
+
+            if item.is_calculator: Rectangle {
+                x: 8px;
+                y: sec_h + 4px;
+                width: parent.width - 16px;
+                height: body_h - 8px;
+                border-radius: Theme.radius_row;
+                background: is_selected
+                    ? Theme.row_selected_bg
+                    : (calc_touch.has-hover ? Theme.row_hover_bg : Theme.calc_card_bg);
+                border-width: 1px;
+                border-color: Theme.calc_card_border;
+
+                animate background { duration: 75ms; easing: ease-out; }
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    alignment: stretch;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: item.subtitle;
+                            font-family: Theme.font_mono;
+                            font-size: Theme.font_body;
+                            color: Theme.text_secondary;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: item.badge != "" ? item.badge : "Enter to copy";
+                            font-family: Theme.font_sans;
+                            font-size: Theme.font_caption;
+                            color: Theme.text_muted;
+                            overflow: elide;
+                        }
+                    }
+
+                    Text {
+                        text: "=";
+                        font-family: Theme.font_mono;
+                        font-size: 15px;
+                        color: Theme.text_muted;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        max-width: parent.width * 0.48;
+                        text: item.title;
+                        font-family: Theme.font_mono;
+                        font-size: Theme.font_calc;
+                        font-weight: 600;
+                        color: Theme.text_selected_primary;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+
+                calc_touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.selected_index = idx;
+                        root.select_index(idx);
+                    }
+                    double-clicked => {
+                        root.selected_index = idx;
+                        root.activate_selected();
+                    }
+                }
+            }
+
+            if !item.is_calculator: Rectangle {
+                x: 8px;
+                y: sec_h + 1px;
+                width: parent.width - 16px;
+                height: body_h - 2px;
+                border-radius: Theme.radius_row;
+                background: is_selected
+                    ? Theme.row_selected_bg
+                    : (row_touch.has-hover ? Theme.row_hover_bg : transparent);
+
+                animate background { duration: 70ms; easing: ease-out; }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    alignment: stretch;
+
+                    IconBadge {
+                        y: (parent.height - self.height) / 2;
+                        icon_key: item.icon_text;
+                        has_icon: item.has_icon;
+                        icon: item.icon;
+                        is_selected: is_selected;
+                        is_thumbnail: item.provider_id == "clipboard" && item.has_icon;
+                    }
+
+                    // Single-line title + optional inline subtitle with safe min-width: 0px elision
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            horizontal-stretch: show_sub ? 0 : 1;
+                            min-width: 0px;
+                            text: item.title;
+                            font-family: Theme.font_sans;
+                            font-size: Theme.font_title;
+                            font-weight: is_selected ? 500 : 400;
+                            color: is_selected ? Theme.text_selected_primary : Theme.text_primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if item.alias != "": Rectangle {
+                            width: max(22px, alias_txt.preferred-width + 10px);
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: Theme.radius_keycap;
+                            background: Theme.keycap_bg;
+                            border-width: 1px;
+                            border-color: Theme.keycap_border;
+
+                            alias_txt := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: item.alias;
+                                font-family: Theme.font_mono;
+                                font-size: 10px;
+                                font-weight: 500;
+                                color: Theme.text_secondary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if show_sub: Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: item.subtitle;
+                            font-family: Theme.font_sans;
+                            font-size: Theme.font_body;
+                            color: Theme.text_muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    if item.is_favorite: Text {
+                        text: "★";
+                        font-size: 11px;
+                        color: Theme.text_muted;
+                        vertical-alignment: center;
+                    }
+
+                    if item.badge != "": Text {
+                        max-width: 88px;
+                        text: item.badge;
+                        font-family: Theme.font_sans;
+                        font-size: 11.5px;
+                        font-weight: 400;
+                        color: is_selected ? Theme.text_selected_secondary : Theme.text_muted;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+
+                row_touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.selected_index = idx;
+                        root.select_index(idx);
+                    }
+                    double-clicked => {
+                        root.selected_index = idx;
+                        root.activate_selected();
+                    }
+                }
+            }
+        }
+    }
+}

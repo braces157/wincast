@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">WinCast logo symbol (small size, dark)</title>
+<g id="symbol">
+  <path fill="#FFFFFF" d="M 121.4 16 H 61 A 45 45 0 0 0 16 61 V 195 A 45 45 0 0 0 61 240 H 195 A 45 45 0 0 0 240 195 V 134.6 L 121 203.3 A 50 50 0 0 1 52.7 135 Z"/>
+  <circle fill="#60CDFF" cx="96" cy="160" r="25"/>
+</g>
+</svg>

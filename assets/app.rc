@@ -1,0 +1,4 @@
+1 24 "app.manifest"
+1 ICON "brand/windows/wincast-app.ico"
+2 ICON "brand/windows/wincast-tray-dark-taskbar.ico"
+3 ICON "brand/windows/wincast-tray-light-taskbar.ico"

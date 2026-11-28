@@ -1,0 +1,302 @@
+import { Theme } from "../theme.slint";
+import { BackArrowIcon, ChevronDownIcon, TabIcon } from "icon_badge.slint";
+
+export component SearchBar inherits Rectangle {
+    in-out property <string> query;
+    in property <string> mode_label: "";
+    in property <string> folder_scope_label: "";
+    in property <string> placeholder_text: "Search apps, windows, files, commands...";
+    in property <bool> is_loading: false;
+    in property <bool> show_quick_ai_hint: true;
+    in property <bool> show_quick_ai_tab_cap: true;
+    in property <bool> show_file_filter: false;
+    in property <string> file_filter_label: "All";
+
+    callback query_changed(string);
+    callback escape_pressed();
+    callback back_clicked();
+    callback pop_folder_scope();
+    callback quick_ai_clicked();
+    callback cycle_file_filter();
+
+    public function focus_input() {
+        input.focus();
+    }
+
+    public function focus_and_select_all() {
+        input.focus();
+        input.select-all();
+    }
+
+    height: Theme.search_bar_height;
+    background: transparent;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+        alignment: stretch;
+
+        // Compact 28x28 Back button in sub-modes, or thin monochrome search icon in Root
+        if root.mode_label != "": Rectangle {
+            width: 28px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius_pill;
+            background: back_touch.has-hover ? Theme.row_selected_bg : Theme.accent_soft_bg;
+            border-width: 1px;
+            border-color: Theme.divider;
+
+            BackArrowIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                tint: back_touch.has-hover ? Theme.text_selected_primary : Theme.text_primary;
+            }
+
+            back_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.back_clicked(); }
+            }
+        }
+
+        if root.mode_label == "": Rectangle {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+
+            Path {
+                width: 16px;
+                height: 16px;
+                x: 1px;
+                y: 1px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 20;
+                viewbox-height: 20;
+                stroke: Theme.text_muted;
+                stroke-width: 1.65px;
+                fill: transparent;
+
+                MoveTo { x: 14.5; y: 8.5; }
+                ArcTo { x: 2.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
+                ArcTo { x: 14.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
+                MoveTo { x: 13.0; y: 13.0; }
+                LineTo { x: 17.5; y: 17.5; }
+            }
+        }
+
+        // Optional compact folder-scope chip when browsing inside a directory
+        if root.folder_scope_label != "": Rectangle {
+            width: min(170px, scope_row.preferred-width + 14px);
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius_pill;
+            background: scope_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg;
+            border-width: 1px;
+            border-color: Theme.badge_border;
+            clip: true;
+
+            scope_row := HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 6px;
+                spacing: 5px;
+                alignment: center;
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.folder_scope_label;
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: "×";
+                    font-size: 12px;
+                    color: Theme.text_muted;
+                    vertical-alignment: center;
+                }
+            }
+
+            scope_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.pop_folder_scope(); }
+            }
+        }
+
+        // Primary query input
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+
+            if root.query == "": Text {
+                width: 100%;
+                height: 100%;
+                text: root.placeholder_text;
+                font-family: Theme.font_sans;
+                font-size: Theme.font_query;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            input := TextInput {
+                width: 100%;
+                height: 100%;
+                text <=> root.query;
+                single-line: true;
+                font-family: Theme.font_sans;
+                font-size: Theme.font_query;
+                color: Theme.text_primary;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent_selection;
+                selection-foreground-color: Theme.text_selected_primary;
+
+                edited => { root.query_changed(self.text); }
+            }
+        }
+
+        // Clear button when query is non-empty
+        if root.query != "": Rectangle {
+            width: 22px;
+            height: 22px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 11px;
+            background: clear_touch.has-hover ? Theme.row_hover_bg : transparent;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "×";
+                font-size: 15px;
+                color: clear_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            clear_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.query = "";
+                    root.query_changed("");
+                    input.focus();
+                }
+            }
+        }
+
+        // File Search right-side Filter dropdown chip (Ctrl+F / click)
+        if root.show_file_filter: Rectangle {
+            width: filter_row.preferred-width + 16px;
+            height: 26px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius_pill;
+            background: filter_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill;
+            border-width: 1px;
+            border-color: Theme.border_pill;
+
+            filter_row := HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 7px;
+                spacing: 5px;
+                alignment: center;
+
+                Text {
+                    text: root.file_filter_label;
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                }
+
+                ChevronDownIcon {
+                    y: (parent.height - self.height) / 2;
+                    tint: Theme.text_secondary;
+                }
+            }
+
+            filter_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.cycle_file_filter(); }
+            }
+        }
+
+        // Right accessory: Quick AI [Tab] hint in Root when empty & enabled
+        if root.query == "" && root.mode_label == "" && root.show_quick_ai_hint && !root.show_file_filter: Rectangle {
+            width: ai_row.preferred-width + 8px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius_pill;
+            background: ai_touch.has-hover ? Theme.row_hover_bg : transparent;
+
+            ai_row := HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                spacing: 6px;
+                alignment: center;
+
+                Text {
+                    text: "Quick AI";
+                    font-family: Theme.font_sans;
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text_secondary;
+                    vertical-alignment: center;
+                }
+
+                if root.show_quick_ai_tab_cap: Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_keycap;
+                    background: Theme.keycap_bg;
+                    border-width: 1px;
+                    border-color: Theme.keycap_border;
+
+                    TabIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+            }
+
+            ai_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.quick_ai_clicked(); }
+            }
+        }
+    }
+
+    // Crisp hairline separator below SearchBar
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
+
+    // Non-shifting animated shimmer ONLY while actively loading (0% idle CPU)
+    if root.is_loading: Rectangle {
+        x: 0px;
+        y: parent.height - 1.5px;
+        width: parent.width;
+        height: 1.5px;
+        clip: true;
+
+        Rectangle {
+            width: 120px;
+            height: 1.5px;
+            y: 0px;
+            x: -120px + (parent.width + 120px) * (Math.mod(animation-tick() / 1ms, 950) / 950);
+            border-radius: 1px;
+            background: Theme.shimmer_fill;
+        }
+    }
+}

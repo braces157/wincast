@@ -1,0 +1,383 @@
+import { Theme, UiSettingsState } from "../theme.slint";
+
+component ShortcutCard inherits Rectangle {
+    border-radius: Theme.radius_row;
+    background: Theme.surface_card;
+    border-width: 1px;
+    border-color: Theme.divider;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+        @children
+    }
+}
+
+component KeybindRow inherits Rectangle {
+    in property <string> bind_id: "";
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <string> value: "";
+    in property <string> default_value: "";
+    in property <bool> is_recording: false;
+    in property <bool> show_divider: true;
+
+    callback start_record(string);
+    callback reset_bind(string);
+
+    min-height: 44px;
+    background: transparent;
+
+    if root.show_divider: Rectangle {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: Theme.divider;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.title;
+                font-family: Theme.font_sans;
+                font-size: 12.5px;
+                font-weight: 500;
+                color: Theme.text_primary;
+                overflow: elide;
+            }
+
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                font-family: Theme.font_sans;
+                font-size: 11px;
+                color: Theme.text_muted;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                if root.value != root.default_value && !root.is_recording: Rectangle {
+                    width: 24px;
+                    height: 26px;
+                    border-radius: Theme.radius_pill;
+                    background: reset_touch.has-hover ? Theme.row_hover_bg : transparent;
+                    border-width: 1px;
+                    border-color: reset_touch.has-hover ? Theme.divider : transparent;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "↺";
+                        font-size: 12px;
+                        color: Theme.text_muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    reset_touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.reset_bind(root.bind_id); }
+                    }
+                }
+
+                Rectangle {
+                    width: max(136px, kb_txt.preferred-width + 20px);
+                    height: 26px;
+                    border-radius: Theme.radius_pill;
+                    background: root.is_recording
+                        ? Theme.accent_soft_bg
+                        : (rec_touch.has-hover ? Theme.row_selected_bg : Theme.surface_input);
+                    border-width: 1px;
+                    border-color: root.is_recording
+                        ? Theme.accent
+                        : (rec_touch.has-hover ? Theme.border_pill : Theme.divider);
+
+                    kb_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.is_recording ? "Press keys…" : root.value;
+                        font-family: root.is_recording ? Theme.font_sans : Theme.font_mono;
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: root.is_recording ? Theme.accent : Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    rec_touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.start_record(root.bind_id); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsShortcutsTab inherits VerticalLayout {
+    in property <UiSettingsState> state;
+    in-out property <string> recording_keybind: "";
+
+    callback reset_keybind(string);
+
+    spacing: 12px;
+    alignment: start;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+
+            Text {
+                text: "Keyboard Shortcuts";
+                font-family: Theme.font_sans;
+                font-size: 13px;
+                font-weight: 600;
+                color: Theme.text_primary;
+            }
+
+            Text {
+                text: root.recording_keybind != ""
+                    ? "Press Tab, F1–F12, Shift+Enter, or Ctrl/Alt + key. Esc to cancel, Backspace to reset."
+                    : "Click any shortcut pill to record a new keybind.";
+                font-family: Theme.font_sans;
+                font-size: 11px;
+                color: root.recording_keybind != "" ? Theme.accent : Theme.text_muted;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+
+            Rectangle {
+                height: 26px;
+                width: reset_all_txt.preferred-width + 20px;
+                border-radius: Theme.radius_pill;
+                background: reset_all_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill;
+                border-width: 1px;
+                border-color: Theme.border_pill;
+
+                reset_all_txt := Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "Reset All";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: Theme.text_secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                reset_all_touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.recording_keybind = "";
+                        root.reset_keybind("all");
+                    }
+                }
+            }
+        }
+    }
+
+    Text {
+        text: "Launcher & Navigation";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    ShortcutCard {
+        KeybindRow {
+            show_divider: false;
+            bind_id: "toggle_actions";
+            title: "Open Action Panel";
+            subtitle: "Show secondary actions for the selected item";
+            value: root.state.kb_toggle_actions;
+            default_value: "Ctrl+K";
+            is_recording: root.recording_keybind == "toggle_actions";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "open_settings";
+            title: "Open / Close Settings";
+            subtitle: "Jump straight to Wincast preferences";
+            value: root.state.kb_open_settings;
+            default_value: "Ctrl+,";
+            is_recording: root.recording_keybind == "open_settings";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "cycle_file_filter";
+            title: "Cycle File Type Filter";
+            subtitle: "Switch All / Folders / Documents / Images / Code in Search Files";
+            value: root.state.kb_cycle_file_filter;
+            default_value: "Ctrl+F";
+            is_recording: root.recording_keybind == "cycle_file_filter";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "toggle_favorite";
+            title: "Pin / Unpin Favorite";
+            subtitle: "Add or remove the selected app or command from Favorites";
+            value: root.state.kb_toggle_favorite;
+            default_value: "Ctrl+D";
+            is_recording: root.recording_keybind == "toggle_favorite";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "assign_hotkey";
+            title: "Assign Global Hotkey";
+            subtitle: "Open Hotkeys settings to bind a system-wide key to the selected item";
+            value: root.state.kb_assign_hotkey;
+            default_value: "Ctrl+H";
+            is_recording: root.recording_keybind == "assign_hotkey";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+    }
+
+    Text {
+        text: "Apps & Files";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    ShortcutCard {
+        KeybindRow {
+            show_divider: false;
+            bind_id: "run_admin";
+            title: "Run as Administrator";
+            subtitle: "Launch the selected desktop app with UAC elevation";
+            value: root.state.kb_run_admin;
+            default_value: "Ctrl+Shift+Enter";
+            is_recording: root.recording_keybind == "run_admin";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "reveal_in_explorer";
+            title: "Reveal in Explorer";
+            subtitle: "Open the app or file location in File Explorer";
+            value: root.state.kb_reveal_in_explorer;
+            default_value: "Ctrl+E";
+            is_recording: root.recording_keybind == "reveal_in_explorer";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "copy_path";
+            title: "Copy Path";
+            subtitle: "Copy full path of the selected app or file";
+            value: root.state.kb_copy_path;
+            default_value: "Ctrl+Shift+C";
+            is_recording: root.recording_keybind == "copy_path";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "open_in_terminal";
+            title: "Open in Terminal";
+            subtitle: "Launch Windows Terminal in the selected folder";
+            value: root.state.kb_open_in_terminal;
+            default_value: "Ctrl+T";
+            is_recording: root.recording_keybind == "open_in_terminal";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "show_in_files";
+            title: "Show in Search Files";
+            subtitle: "Jump from a Root Search file hit into Search Files";
+            value: root.state.kb_show_in_files;
+            default_value: "Ctrl+Shift+F";
+            is_recording: root.recording_keybind == "show_in_files";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "delete_item";
+            title: "Delete / Move to Recycle Bin";
+            subtitle: "Delete selected file or clipboard entry";
+            value: root.state.kb_delete_item;
+            default_value: "Ctrl+Del";
+            is_recording: root.recording_keybind == "delete_item";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+    }
+
+    Text {
+        text: "Clipboard & Windows";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    ShortcutCard {
+        KeybindRow {
+            show_divider: false;
+            bind_id: "pin_item";
+            title: "Pin / Unpin Clipboard Entry";
+            subtitle: "Keep important clipboard items pinned at top";
+            value: root.state.kb_pin_item;
+            default_value: "Ctrl+Shift+P";
+            is_recording: root.recording_keybind == "pin_item";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "close_window";
+            title: "Close Window";
+            subtitle: "Close the selected open window";
+            value: root.state.kb_close_window;
+            default_value: "Ctrl+W";
+            is_recording: root.recording_keybind == "close_window";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+        KeybindRow {
+            bind_id: "quit_app";
+            title: "Quit Application";
+            subtitle: "Close all windows of the selected app";
+            value: root.state.kb_quit_app;
+            default_value: "Ctrl+Q";
+            is_recording: root.recording_keybind == "quit_app";
+            start_record(id) => { root.recording_keybind = (root.recording_keybind == id ? "" : id); }
+            reset_bind(id) => { root.reset_keybind(id); }
+        }
+    }
+}

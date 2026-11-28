@@ -1,0 +1,46 @@
+{
+  "brand": "WinCast",
+  "tagline": "Lightweight, free native launcher for Windows 11",
+  "brief": "WinCast is a native Rust + Slint command palette and launcher for Windows 11 — keyboard-first, zero idle CPU, Fluent Acrylic clarity, and completely free. The identity needs to feel crisp, featherlight, instant, and natively Windows without falling into magnifying-glass, rocket, or four-pane window clichés.",
+  "adjectives": [
+    "crisp",
+    "featherlight",
+    "instant",
+    "native"
+  ],
+  "criteria": "Success: unmistakable at 16 px in the Windows system tray, native Fluent geometry without imitating Microsoft's 4-pane grid or Raycast's rotated red diamond, works flat in one colour and reversed on obsidian dark.",
+  "industry": "software",
+  "nav": [
+    "Features",
+    "Extensions",
+    "Download"
+  ],
+  "brand_color": "#0052A3",
+  "accent_color": "#60CDFF",
+  "dark_color": "#18181C",
+  "greyscale": false,
+  "designer": "WinCast Identity",
+  "round": 2,
+  "concepts": [
+    {
+      "name": "Aperture Pane",
+      "symbol": "../masters/wincast-symbol-color.svg",
+      "lockup": "../masters/wincast-horizontal-color.svg",
+      "symbol_on_tile": "../masters/wincast-symbol-small-dark.svg",
+      "lockup_on_dark": "../masters/wincast-horizontal-dark.svg",
+      "tile_color": "#18181C",
+      "idea": "A Windows 11 Fluent rounded-square pane split cleanly by a 30° flaring spotlight emerging from a single focus core.",
+      "rationale": [
+        "Encodes both 'Win' (Fluent rounded pane) and 'Cast' (flaring spotlight beam) in just two flat geometric shapes",
+        "Matches DESIGN.md Quiet Obsidian (#18181C), Cast Cobalt (#0052A3), and Fluent Sky (#60CDFF) with zero gradients",
+        "Dedicated 16 px small-size cut and irradiation-thinned dark version keep Windows tray and taskbar icons razor-sharp"
+      ]
+    }
+  ],
+  "recommendation": "Aperture Pane (approved direction) — complete production identity kit including light/dark masters, 16 px tray cut, Windows multi-size .ico files, web icons, and brand guidelines.",
+  "next_steps": [
+    "Drop windows/wincast-app.ico into assets/tray_icon.ico when ready",
+    "Wire dark/light tray icons to system theme change events",
+    "Use masters/wincast-horizontal-*.svg in README and release pages"
+  ]
+}

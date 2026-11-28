@@ -1,0 +1,218 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, UiActionItem } from "../theme.slint";
+
+export component ActionPanel inherits Rectangle {
+    in property <bool> is_open: false;
+    in property <[UiActionItem]> actions;
+    in-out property <int> selected_action_index: 0;
+    in-out property <string> action_filter: "";
+
+    callback action_filter_changed(string);
+    callback execute_action(string);
+    callback close_requested();
+
+    public function focus_filter() {
+        filter_input.focus();
+    }
+
+    public function scroll_to_action(idx: int) {
+        if (root.actions.length == 0 || action_list.visible-height <= 0px) {
+            return;
+        }
+        let item_top = idx * 36px;
+        let item_bottom = item_top + 36px;
+        if (item_top < -action_list.content-y) {
+            action_list.content-y = -item_top;
+        } else if (item_bottom > -action_list.content-y + action_list.visible-height) {
+            action_list.content-y = -(item_bottom - action_list.visible-height);
+        }
+    }
+
+    changed selected_action_index => {
+        root.scroll_to_action(root.selected_action_index);
+    }
+
+    visible: root.opacity > 0.01;
+    opacity: root.is_open ? 1.0 : 0.0;
+    background: Theme.surface_scrim;
+    animate opacity { duration: 115ms; easing: ease-out; }
+
+    TouchArea {
+        clicked => {
+            root.close_requested();
+        }
+    }
+
+    panel := Rectangle {
+        width: 296px;
+        height: min(300px, max(108px, root.actions.length * 36px + 50px));
+        x: max(10px, parent.width - self.width - 10px);
+        y: max(8px, parent.height - self.height - 8px) + (root.is_open ? 0px : 8px);
+        border-radius: Theme.radius_panel;
+        background: Theme.surface_elevated;
+        border-width: 1px;
+        border-color: Theme.border_elevated;
+        clip: true;
+
+        animate y { duration: 130ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+
+        TouchArea {}
+
+        VerticalLayout {
+            spacing: 0px;
+
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                if root.actions.length == 0: Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "No matching actions";
+                    font-family: Theme.font_sans;
+                    font-size: Theme.font_body;
+                    color: Theme.text_muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                action_list := ListView {
+                    visible: root.actions.length > 0;
+                    width: 100%;
+                    height: 100%;
+
+                    for action[idx] in root.actions: Rectangle {
+                        width: action_list.visible-width;
+                        height: 36px;
+                        background: transparent;
+
+                        property <bool> is_selected: idx == root.selected_action_index;
+
+                        Rectangle {
+                            x: 6px;
+                            y: 2px;
+                            width: parent.width - 12px;
+                            height: parent.height - 4px;
+                            border-radius: Theme.radius_pill;
+                            background: is_selected
+                                ? (action.destructive ? Theme.destructive_selected_bg : Theme.row_selected_bg)
+                                : (act_touch.has-hover ? Theme.row_hover_bg : transparent);
+
+                            animate background { duration: 70ms; easing: ease-out; }
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    text: action.title;
+                                    font-family: Theme.font_sans;
+                                    font-size: 12.5px;
+                                    font-weight: is_selected ? 600 : 400;
+                                    color: action.destructive
+                                        ? Theme.destructive
+                                        : (is_selected ? Theme.text_selected_primary : Theme.text_primary);
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if action.shortcut != "": Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 18px;
+                                    width: sc_txt.preferred-width + 10px;
+                                    border-radius: Theme.radius_keycap;
+                                    background: Theme.keycap_bg;
+                                    border-width: 1px;
+                                    border-color: Theme.keycap_border;
+
+                                    sc_txt := Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: action.shortcut;
+                                        font-family: Theme.font_mono;
+                                        font-size: 9.5px;
+                                        color: Theme.text_secondary;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            act_touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.selected_action_index = idx;
+                                    root.execute_action(action.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            Rectangle {
+                height: 36px;
+                background: Theme.surface_subtle;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 6px;
+                    alignment: stretch;
+
+                    Text {
+                        text: "›";
+                        font-family: Theme.font_mono;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        clip: true;
+
+                        if root.action_filter == "": Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "Filter actions...";
+                            font-family: Theme.font_sans;
+                            font-size: Theme.font_body;
+                            color: Theme.text_muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        filter_input := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.action_filter;
+                            single-line: true;
+                            font-family: Theme.font_sans;
+                            font-size: Theme.font_body;
+                            color: Theme.text_primary;
+                            vertical-alignment: center;
+                            selection-background-color: Theme.accent_selection;
+                            selection-foreground-color: Theme.text_primary;
+
+                            edited => {
+                                root.action_filter_changed(self.text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

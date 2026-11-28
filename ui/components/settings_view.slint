@@ -1,0 +1,1582 @@
+import {
+    Theme, UiSettingsState, UiFavoriteItem, UiGlobalHotkeyItem,
+    UiAliasItem, UiQuicklinkItem, UiSnippetItem,
+} from "../theme.slint";
+import { BackArrowIcon, BrandMark } from "icon_badge.slint";
+import { SettingsShortcutsTab } from "settings_shortcuts_tab.slint";
+import { SettingsHotkeysTab } from "settings_hotkeys_tab.slint";
+import { SettingsLibraryTab } from "settings_library_tab.slint";
+
+component SettingsToggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.checked ? Theme.toggle_on_bg : Theme.toggle_off_bg;
+    animate background { duration: 110ms; easing: ease-out; }
+
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        x: root.checked ? 19px : 3px;
+        y: 3px;
+        background: root.checked ? Theme.toggle_on_knob : Theme.toggle_off_knob;
+        animate x { duration: 110ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component SettingsButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> destructive: false;
+    callback clicked();
+
+    height: 28px;
+    width: btn_txt.preferred-width + 22px;
+    border-radius: Theme.radius_pill;
+    background: root.destructive
+        ? (btn_touch.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        : root.primary
+        ? Theme.btn_primary_bg
+        : (btn_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+
+    btn_txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: root.destructive
+            ? Theme.destructive
+            : root.primary
+            ? Theme.btn_primary_fg
+            : Theme.text_primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    btn_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SettingsInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> password: false;
+    callback edited(string);
+
+    height: 30px;
+    border-radius: Theme.radius_pill;
+    background: Theme.surface_input;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.accent_border : Theme.divider;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+
+            if root.text == "": Text {
+                width: 100%;
+                height: 100%;
+                text: root.placeholder;
+                font-family: Theme.font_sans;
+                font-size: 12px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            field := TextInput {
+                width: 100%;
+                height: 100%;
+                text <=> root.text;
+                single-line: true;
+                input-type: root.password ? InputType.password : InputType.text;
+                font-family: Theme.font_sans;
+                font-size: 12px;
+                color: Theme.text_primary;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent_selection;
+                selection-foreground-color: Theme.text_selected_primary;
+
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+}
+
+component SegmentedChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 24px;
+    horizontal-stretch: 1;
+    border-radius: 5px;
+    background: root.active
+        ? Theme.surface_segment_active
+        : (seg_touch.has-hover ? Theme.row_hover_bg : transparent);
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    seg_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SettingsRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> show_divider: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        if root.show_divider: Rectangle {
+            height: 1px;
+            background: Theme.divider;
+        }
+
+        HorizontalLayout {
+            padding-top: 9px;
+            padding-bottom: 9px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.title;
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    overflow: elide;
+                }
+
+                if root.subtitle != "": Text {
+                    text: root.subtitle;
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_muted;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    @children
+                }
+            }
+        }
+    }
+}
+
+component SettingsCard inherits Rectangle {
+    border-radius: Theme.radius_panel;
+    background: Theme.surface_card;
+    border-width: 1px;
+    border-color: Theme.divider;
+
+    VerticalLayout {
+        spacing: 0px;
+        @children
+    }
+}
+
+component SidebarTab inherits Rectangle {
+    in property <string> label: "";
+    in property <image> icon;
+    in property <bool> use_brand: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 29px;
+    border-radius: Theme.radius_pill;
+    background: root.active
+        ? Theme.row_selected_bg
+        : (tab_touch.has-hover ? Theme.row_hover_bg : transparent);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 9px;
+        alignment: start;
+
+        if root.use_brand: BrandMark {
+            size: 14px;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if !root.use_brand: Image {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            font-family: Theme.font_sans;
+            font-size: 12.5px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    tab_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsView inherits Rectangle {
+    in-out property <int> active_tab: 0;
+    in-out property <UiSettingsState> state;
+    in property <string> status_text: "";
+    in-out property <string> recording_keybind: "";
+    in property <[UiFavoriteItem]> favorites;
+    in property <[UiGlobalHotkeyItem]> global_hotkeys;
+    in property <[UiAliasItem]> aliases;
+    in property <[UiQuicklinkItem]> quicklinks;
+    in property <[UiSnippetItem]> snippets;
+    in property <string> pending_hotkey_title: "";
+    in-out property <string> pending_alias_item_id: "";
+    in-out property <string> pending_alias_title: "";
+
+    // Local draft inputs so typing doesn't commit partial text on every keystroke
+    private property <string> draft_indexed_folders: "";
+    private property <string> draft_excluded_folders: "";
+    private property <string> draft_ai_model: "";
+    private property <string> draft_ai_base_url: "";
+    private property <string> draft_ai_system_prompt: "";
+    private property <string> draft_ai_api_key: "";
+
+    callback back_clicked();
+    callback state_changed(UiSettingsState);
+    callback reset_keybind(string);
+    callback remove_favorite(string);
+    callback remove_global_hotkey(string);
+    callback save_alias(string, string);
+    callback remove_alias(string);
+    callback cancel_pending_alias();
+    callback add_quicklink(string, string, string);
+    callback delete_quicklink(string);
+    callback add_snippet(string, string, string);
+    callback delete_snippet(string);
+    callback rebuild_file_index();
+    callback toggle_ntfs_service();
+    callback save_index_paths(string, string);
+    callback refresh_apps();
+    callback save_ai_config(int, string, string, string);
+    callback save_ai_api_key(string);
+    callback clear_ai_api_key();
+    callback open_data_folder();
+    callback clear_clipboard();
+    callback reset_frecency();
+
+    changed active_tab => {
+        pane_scroll.content-y = 0px;
+        root.recording_keybind = "";
+    }
+
+    public function scroll_by(delta: length) {
+        let max_s = max(0px, pane_scroll.content-height - pane_scroll.height);
+        pane_scroll.content-y = clamp(pane_scroll.content-y - delta, -max_s, 0px);
+    }
+
+    public function sync_drafts() {
+        root.draft_indexed_folders = root.state.indexed_folders;
+        root.draft_excluded_folders = root.state.excluded_folders;
+        root.draft_ai_model = root.state.ai_model;
+        root.draft_ai_base_url = root.state.ai_base_url;
+        root.draft_ai_system_prompt = root.state.ai_system_prompt;
+        root.draft_ai_api_key = "";
+        pane_scroll.content-y = 0px;
+    }
+
+    background: transparent;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top bar (46px)
+        Rectangle {
+            height: 46px;
+            background: transparent;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 16px;
+                spacing: 10px;
+                alignment: stretch;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_pill;
+                    background: back_touch.has-hover ? Theme.row_selected_bg : Theme.accent_soft_bg;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+
+                    BackArrowIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    back_touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.back_clicked(); }
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Settings";
+                    font-family: Theme.font_sans;
+                    font-size: 14.5px;
+                    font-weight: 600;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                }
+
+                if root.status_text != "": Text {
+                    text: root.status_text;
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: Theme.text_secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+        }
+
+        // Main two-column body: 168px sidebar + scrollable pane
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            HorizontalLayout {
+                spacing: 0px;
+
+                // Left Sidebar
+                Rectangle {
+                    width: 168px;
+                    background: Theme.surface_subtle;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 3px;
+                        alignment: start;
+
+                        SidebarTab {
+                            label: "General";
+                            icon: @image-url("../../assets/icons/settings.svg");
+                            active: root.active_tab == 0;
+                            clicked => { root.active_tab = 0; }
+                        }
+
+                        SidebarTab {
+                            label: "Appearance";
+                            icon: @image-url("../../assets/icons/theme.svg");
+                            active: root.active_tab == 1;
+                            clicked => { root.active_tab = 1; }
+                        }
+
+                        SidebarTab {
+                            label: "Hotkeys & Favs";
+                            icon: @image-url("../../assets/icons/pin.svg");
+                            active: root.active_tab == 2;
+                            clicked => { root.active_tab = 2; }
+                        }
+
+                        SidebarTab {
+                            label: "Shortcuts";
+                            icon: @image-url("../../assets/icons/tab.svg");
+                            active: root.active_tab == 3;
+                            clicked => { root.active_tab = 3; }
+                        }
+
+                        SidebarTab {
+                            label: "Library";
+                            icon: @image-url("../../assets/icons/quicklinks.svg");
+                            active: root.active_tab == 4;
+                            clicked => { root.active_tab = 4; }
+                        }
+
+                        SidebarTab {
+                            label: "Search & Files";
+                            icon: @image-url("../../assets/icons/files.svg");
+                            active: root.active_tab == 5;
+                            clicked => {
+                                root.active_tab = 5;
+                                root.draft_indexed_folders = root.state.indexed_folders;
+                                root.draft_excluded_folders = root.state.excluded_folders;
+                            }
+                        }
+
+                        SidebarTab {
+                            label: "AI";
+                            icon: @image-url("../../assets/icons/ai.svg");
+                            active: root.active_tab == 6;
+                            clicked => {
+                                root.active_tab = 6;
+                                root.draft_ai_model = root.state.ai_model;
+                                root.draft_ai_base_url = root.state.ai_base_url;
+                                root.draft_ai_system_prompt = root.state.ai_system_prompt;
+                            }
+                        }
+
+                        SidebarTab {
+                            label: "About";
+                            use_brand: true;
+                            active: root.active_tab == 7;
+                            clicked => { root.active_tab = 7; }
+                        }
+                    }
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.divider;
+                    }
+                }
+
+                // Right Scrollable Form (Flickable with explicit viewport-height + sleek scrollbar)
+                Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    pane_scroll := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: max(self.height, scroll_body.preferred-height);
+                        interactive: true;
+
+                        scroll_body := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 8px;
+                            padding: 16px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            // TAB 0: GENERAL
+                            if root.active_tab == 0: VerticalLayout {
+                                padding: 0px;
+                                spacing: 12px;
+                                alignment: start;
+
+                        Text {
+                            text: "General";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: stretch;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "Launcher Hotkey";
+                                        font-family: Theme.font_sans;
+                                        font-size: 12.5px;
+                                        font-weight: 500;
+                                        color: Theme.text_primary;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 0;
+                                        width: max(126px, custom_hk_txt.preferred-width + 20px);
+                                        height: 24px;
+                                        border-radius: Theme.radius_pill;
+                                        background: root.recording_keybind == "launcher_hotkey"
+                                            ? Theme.accent_soft_bg
+                                            : (custom_hk_ta.has-hover ? Theme.row_selected_bg : Theme.surface_input);
+                                        border-width: 1px;
+                                        border-color: root.recording_keybind == "launcher_hotkey" ? Theme.accent : Theme.divider;
+
+                                        custom_hk_txt := Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: root.recording_keybind == "launcher_hotkey"
+                                                ? "Press keys…"
+                                                : (root.state.hotkey_label != "" ? root.state.hotkey_label : "Record Custom");
+                                            font-family: root.recording_keybind == "launcher_hotkey" ? Theme.font_sans : Theme.font_mono;
+                                            font-size: 11px;
+                                            font-weight: 500;
+                                            color: root.recording_keybind == "launcher_hotkey" ? Theme.accent : Theme.text_primary;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        custom_hk_ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.recording_keybind = (root.recording_keybind == "launcher_hotkey" ? "" : "launcher_hotkey");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 30px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 3px;
+
+                                        SegmentedChip {
+                                            label: "Alt+Space";
+                                            active: root.state.hotkey_preset == 0;
+                                            clicked => { root.state.hotkey_preset = 0; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Ctrl+Space";
+                                            active: root.state.hotkey_preset == 1;
+                                            clicked => { root.state.hotkey_preset = 1; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Ctrl+Shift+Spc";
+                                            active: root.state.hotkey_preset == 2;
+                                            clicked => { root.state.hotkey_preset = 2; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Alt+Q";
+                                            active: root.state.hotkey_preset == 3;
+                                            clicked => { root.state.hotkey_preset = 3; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Ctrl+Alt+Spc";
+                                            active: root.state.hotkey_preset == 4;
+                                            clicked => { root.state.hotkey_preset = 4; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+
+                                if root.state.hotkey_error != "": Text {
+                                    text: root.state.hotkey_error;
+                                    font-family: Theme.font_sans;
+                                    font-size: 11px;
+                                    color: Theme.warning_text;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Launch at Windows Startup";
+                                subtitle: "Start Wincast quietly in the system tray when signing in";
+
+                                SettingsToggle {
+                                    checked: root.state.launch_at_startup;
+                                    toggled(v) => { root.state.launch_at_startup = v; root.state_changed(root.state); }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Preferred Monitor";
+                                subtitle: "Choose which display opens the launcher";
+
+                                Rectangle {
+                                    width: 210px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "Focused";
+                                            active: root.state.preferred_monitor == 0;
+                                            clicked => { root.state.preferred_monitor = 0; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Cursor";
+                                            active: root.state.preferred_monitor == 1;
+                                            clicked => { root.state.preferred_monitor = 1; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Primary";
+                                            active: root.state.preferred_monitor == 2;
+                                            clicked => { root.state.preferred_monitor = 2; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Reset Query on Hide";
+                                subtitle: "Return to Root Search and clear query after dismissing";
+
+                                SettingsToggle {
+                                    checked: root.state.reset_query_on_hide;
+                                    toggled(v) => { root.state.reset_query_on_hide = v; root.state_changed(root.state); }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "Clipboard History";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            SettingsRow {
+                                show_divider: false;
+                                title: "Record Clipboard History";
+                                subtitle: "Save copied text and screenshots locally in SQLite";
+
+                                SettingsToggle {
+                                    checked: root.state.clipboard_enabled;
+                                    toggled(v) => { root.state.clipboard_enabled = v; root.state_changed(root.state); }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Maximum Stored Items";
+                                subtitle: "Unpinned entries beyond this limit are pruned";
+
+                                Rectangle {
+                                    width: 192px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "50";
+                                            active: root.state.clipboard_max_items == 50;
+                                            clicked => { root.state.clipboard_max_items = 50; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "200";
+                                            active: root.state.clipboard_max_items == 200;
+                                            clicked => { root.state.clipboard_max_items = 200; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "500";
+                                            active: root.state.clipboard_max_items == 500;
+                                            clicked => { root.state.clipboard_max_items = 500; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "1000";
+                                            active: root.state.clipboard_max_items == 1000;
+                                            clicked => { root.state.clipboard_max_items = 1000; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 1: APPEARANCE
+                    if root.active_tab == 1: VerticalLayout {
+                        padding: 0px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        Text {
+                            text: "Appearance";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            SettingsRow {
+                                show_divider: false;
+                                title: "Theme";
+                                subtitle: "Follow Windows appearance or lock Dark / Light";
+
+                                Rectangle {
+                                    width: 210px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "System";
+                                            active: root.state.theme_mode == 0;
+                                            clicked => { root.state.theme_mode = 0; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Dark";
+                                            active: root.state.theme_mode == 1;
+                                            clicked => { root.state.theme_mode = 1; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Light";
+                                            active: root.state.theme_mode == 2;
+                                            clicked => { root.state.theme_mode = 2; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Window Size";
+                                subtitle: "Fixed dimensions across all modes (zero resizing jumps)";
+
+                                Rectangle {
+                                    width: 210px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "Compact";
+                                            active: root.state.window_size_preset == 0;
+                                            clicked => { root.state.window_size_preset = 0; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Default";
+                                            active: root.state.window_size_preset == 1;
+                                            clicked => { root.state.window_size_preset = 1; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Large";
+                                            active: root.state.window_size_preset == 2;
+                                            clicked => { root.state.window_size_preset = 2; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Surface Material";
+                                subtitle: "Acrylic translucency intensity behind the launcher";
+
+                                Rectangle {
+                                    width: 210px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "Frosted";
+                                            active: root.state.surface_opacity_mode == 0;
+                                            clicked => { root.state.surface_opacity_mode = 0; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Balanced";
+                                            active: root.state.surface_opacity_mode == 1;
+                                            clicked => { root.state.surface_opacity_mode = 1; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Solid";
+                                            active: root.state.surface_opacity_mode == 2;
+                                            clicked => { root.state.surface_opacity_mode = 2; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Show Quick AI [Tab] Hint";
+                                subtitle: "Display the Quick AI shortcut chip when Root Search is empty";
+
+                                SettingsToggle {
+                                    checked: root.state.show_quick_ai_hint;
+                                    toggled(v) => { root.state.show_quick_ai_hint = v; root.state_changed(root.state); }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 2: HOTKEYS & FAVORITES
+                    if root.active_tab == 2: SettingsHotkeysTab {
+                        favorites: root.favorites;
+                        global_hotkeys: root.global_hotkeys;
+                        aliases: root.aliases;
+                        recording_keybind <=> root.recording_keybind;
+                        pending_hotkey_title: root.pending_hotkey_title;
+                        pending_alias_item_id <=> root.pending_alias_item_id;
+                        pending_alias_title <=> root.pending_alias_title;
+                        remove_favorite(id) => { root.remove_favorite(id); }
+                        remove_global_hotkey(id) => { root.remove_global_hotkey(id); }
+                        save_alias(id, al) => { root.save_alias(id, al); }
+                        remove_alias(id) => { root.remove_alias(id); }
+                        cancel_pending_alias => { root.cancel_pending_alias(); }
+                    }
+
+                    // TAB 3: SHORTCUTS
+                    if root.active_tab == 3: SettingsShortcutsTab {
+                        state: root.state;
+                        recording_keybind <=> root.recording_keybind;
+                        reset_keybind(id) => { root.reset_keybind(id); }
+                    }
+
+                    // TAB 4: LIBRARY (QUICKLINKS & SNIPPETS)
+                    if root.active_tab == 4: SettingsLibraryTab {
+                        quicklinks: root.quicklinks;
+                        snippets: root.snippets;
+                        add_quicklink(n, k, t) => { root.add_quicklink(n, k, t); }
+                        delete_quicklink(id) => { root.delete_quicklink(id); }
+                        add_snippet(n, k, b) => { root.add_snippet(n, k, b); }
+                        delete_snippet(id) => { root.delete_snippet(id); }
+                    }
+
+                    // TAB 5: SEARCH & FILES
+                    if root.active_tab == 5: VerticalLayout {
+                        padding: 0px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        Text {
+                            text: "Root Search";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            SettingsRow {
+                                show_divider: false;
+                                title: "Include Files in Root Search";
+                                subtitle: "Show top file matches inline when typing 2+ characters";
+
+                                SettingsToggle {
+                                    checked: root.state.root_include_files;
+                                    toggled(v) => { root.state.root_include_files = v; root.state_changed(root.state); }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Max Inline Files";
+                                subtitle: "Maximum files shown in Root Search";
+
+                                Rectangle {
+                                    width: 144px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "3";
+                                            active: root.state.root_max_files == 3;
+                                            clicked => { root.state.root_max_files = 3; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "5";
+                                            active: root.state.root_max_files == 5;
+                                            clicked => { root.state.root_max_files = 5; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "8";
+                                            active: root.state.root_max_files == 8;
+                                            clicked => { root.state.root_max_files = 8; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Live Currency Conversion";
+                                subtitle: "Fetch exchange rates for calculator currency queries";
+
+                                SettingsToggle {
+                                    checked: root.state.live_currency_enabled;
+                                    toggled(v) => { root.state.live_currency_enabled = v; root.state_changed(root.state); }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "File Index";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: stretch;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: root.state.index_status_text != "" ? root.state.index_status_text : "Native Local Index";
+                                            font-family: Theme.font_sans;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            color: Theme.text_primary;
+                                            overflow: elide;
+                                        }
+
+                                        Text {
+                                            text: root.state.index_file_count_text;
+                                            font-family: Theme.font_sans;
+                                            font-size: 11px;
+                                            color: Theme.text_muted;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    SettingsButton {
+                                        label: "Rebuild Index";
+                                        clicked => { root.rebuild_file_index(); }
+                                    }
+
+                                    SettingsButton {
+                                        label: root.state.ntfs_service_active ? "Disable NTFS" : "Enable NTFS";
+                                        destructive: root.state.ntfs_service_active;
+                                        clicked => { root.toggle_ntfs_service(); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.divider; }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: "Indexed Folders (semicolon-separated, blank = default)";
+                                        font-family: Theme.font_sans;
+                                        font-size: 11px;
+                                        color: Theme.text_secondary;
+                                    }
+
+                                    SettingsInput {
+                                        text <=> root.draft_indexed_folders;
+                                        placeholder: "C:\\Users\\You;D:\\Projects";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: "Excluded Folder Names (semicolon-separated)";
+                                        font-family: Theme.font_sans;
+                                        font-size: 11px;
+                                        color: Theme.text_secondary;
+                                    }
+
+                                    SettingsInput {
+                                        text <=> root.draft_excluded_folders;
+                                        placeholder: "node_modules;.git;target;AppData";
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: end;
+
+                                    SettingsButton {
+                                        label: "Apply & Reindex";
+                                        primary: true;
+                                        clicked => {
+                                            root.state.indexed_folders = root.draft_indexed_folders;
+                                            root.state.excluded_folders = root.draft_excluded_folders;
+                                            root.save_index_paths(root.draft_indexed_folders, root.draft_excluded_folders);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: stretch;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Built-in Providers";
+                                font-family: Theme.font_sans;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Theme.text_primary;
+                                vertical-alignment: center;
+                            }
+
+                            SettingsButton {
+                                label: "Refresh Apps";
+                                clicked => { root.refresh_apps(); }
+                            }
+                        }
+
+                        SettingsCard {
+                            SettingsRow {
+                                show_divider: false;
+                                title: "Calculator & Unit Conversion";
+                                SettingsToggle {
+                                    checked: root.state.prov_calculator;
+                                    toggled(v) => { root.state.prov_calculator = v; root.state_changed(root.state); }
+                                }
+                            }
+                            SettingsRow {
+                                title: "Clipboard History";
+                                SettingsToggle {
+                                    checked: root.state.prov_clipboard;
+                                    toggled(v) => { root.state.prov_clipboard = v; root.state_changed(root.state); }
+                                }
+                            }
+                            SettingsRow {
+                                title: "Window Management";
+                                SettingsToggle {
+                                    checked: root.state.prov_window_commands;
+                                    toggled(v) => { root.state.prov_window_commands = v; root.state_changed(root.state); }
+                                }
+                            }
+                            SettingsRow {
+                                title: "Open Windows Switcher";
+                                SettingsToggle {
+                                    checked: root.state.prov_open_windows;
+                                    toggled(v) => { root.state.prov_open_windows = v; root.state_changed(root.state); }
+                                }
+                            }
+                            SettingsRow {
+                                title: "Quicklinks";
+                                SettingsToggle {
+                                    checked: root.state.prov_quicklinks;
+                                    toggled(v) => { root.state.prov_quicklinks = v; root.state_changed(root.state); }
+                                }
+                            }
+                            SettingsRow {
+                                title: "Snippets";
+                                SettingsToggle {
+                                    checked: root.state.prov_snippets;
+                                    toggled(v) => { root.state.prov_snippets = v; root.state_changed(root.state); }
+                                }
+                            }
+                            SettingsRow {
+                                title: "System Commands";
+                                SettingsToggle {
+                                    checked: root.state.prov_system_commands;
+                                    toggled(v) => { root.state.prov_system_commands = v; root.state_changed(root.state); }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 6: AI
+                    if root.active_tab == 6: VerticalLayout {
+                        padding: 0px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        Text {
+                            text: "AI Assistant";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: "Provider";
+                                    font-family: Theme.font_sans;
+                                    font-size: 11.5px;
+                                    font-weight: 500;
+                                    color: Theme.text_secondary;
+                                }
+
+                                Rectangle {
+                                    height: 30px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 3px;
+
+                                        SegmentedChip {
+                                            label: "Ollama";
+                                            active: root.state.ai_provider == 0;
+                                            clicked => { root.state.ai_provider = 0; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "OpenAI";
+                                            active: root.state.ai_provider == 1;
+                                            clicked => { root.state.ai_provider = 1; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Anthropic";
+                                            active: root.state.ai_provider == 2;
+                                            clicked => { root.state.ai_provider = 2; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Gemini";
+                                            active: root.state.ai_provider == 3;
+                                            clicked => { root.state.ai_provider = 3; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "DeepSeek";
+                                            active: root.state.ai_provider == 4;
+                                            clicked => { root.state.ai_provider = 4; root.state_changed(root.state); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Custom";
+                                            active: root.state.ai_provider == 5;
+                                            clicked => { root.state.ai_provider = 5; root.state_changed(root.state); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Model Name";
+                                        font-family: Theme.font_sans;
+                                        font-size: 11px;
+                                        color: Theme.text_secondary;
+                                    }
+                                    SettingsInput {
+                                        text <=> root.draft_ai_model;
+                                        placeholder: "workbuddy-ai/hy4flash / llama3.2 / gpt-4o-mini";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Base URL";
+                                        font-family: Theme.font_sans;
+                                        font-size: 11px;
+                                        color: Theme.text_secondary;
+                                    }
+                                    SettingsInput {
+                                        text <=> root.draft_ai_base_url;
+                                        placeholder: "http://127.0.0.1:3425/v1";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "System Prompt";
+                                        font-family: Theme.font_sans;
+                                        font-size: 11px;
+                                        color: Theme.text_secondary;
+                                    }
+                                    SettingsInput {
+                                        text <=> root.draft_ai_system_prompt;
+                                        placeholder: "Be concise and helpful.";
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: end;
+
+                                    SettingsButton {
+                                        label: "Save AI Settings";
+                                        primary: true;
+                                        clicked => {
+                                            root.state.ai_model = root.draft_ai_model;
+                                            root.state.ai_base_url = root.draft_ai_base_url;
+                                            root.state.ai_system_prompt = root.draft_ai_system_prompt;
+                                            root.save_ai_config(
+                                                root.state.ai_provider,
+                                                root.draft_ai_model,
+                                                root.draft_ai_base_url,
+                                                root.draft_ai_system_prompt
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "API Key (Windows Credential Manager)";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: stretch;
+
+                                    SettingsInput {
+                                        horizontal-stretch: 1;
+                                        text <=> root.draft_ai_api_key;
+                                        password: true;
+                                        placeholder: root.state.ai_has_api_key ? "•••••••••••••••• (stored securely)" : "Paste API key...";
+                                    }
+
+                                    Rectangle {
+                                        width: key_badge.preferred-width + 14px;
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: Theme.radius_pill;
+                                        background: Theme.badge_bg;
+                                        border-width: 1px;
+                                        border-color: Theme.badge_border;
+
+                                        key_badge := Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: root.state.ai_has_api_key ? "Saved" : "Not Set";
+                                            font-family: Theme.font_sans;
+                                            font-size: 10.5px;
+                                            font-weight: 500;
+                                            color: root.state.ai_has_api_key ? Theme.text_primary : Theme.text_muted;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 8px;
+
+                                    SettingsButton {
+                                        label: "Clear Key";
+                                        destructive: true;
+                                        clicked => {
+                                            root.draft_ai_api_key = "";
+                                            root.clear_ai_api_key();
+                                        }
+                                    }
+
+                                    SettingsButton {
+                                        label: "Save Key";
+                                        primary: true;
+                                        clicked => {
+                                            root.save_ai_api_key(root.draft_ai_api_key);
+                                            root.draft_ai_api_key = "";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // TAB 7: ABOUT
+                    if root.active_tab == 7: VerticalLayout {
+                        padding: 0px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsCard {
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                alignment: start;
+
+                                BrandMark {
+                                    size: 32px;
+                                    y: (parent.height - self.height) / 2;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "Wincast " + (root.state.app_version != "" ? root.state.app_version : "v0.1.0");
+                                        font-family: Theme.font_sans;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: Theme.text_primary;
+                                    }
+
+                                    Text {
+                                        text: "Native Rust + Slint + Win32 Acrylic launcher for Windows 11";
+                                        font-family: Theme.font_sans;
+                                        font-size: 11.5px;
+                                        color: Theme.text_muted;
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsCard {
+                            SettingsRow {
+                                show_divider: false;
+                                title: "Data Directory";
+                                subtitle: root.state.data_dir_path;
+
+                                SettingsButton {
+                                    label: "Open Folder";
+                                    clicked => { root.open_data_folder(); }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Maintenance";
+                                subtitle: "Clear stored clipboard entries or reset search frecency";
+
+                                HorizontalLayout {
+                                    horizontal-stretch: 0;
+                                    spacing: 6px;
+
+                                    SettingsButton {
+                                        label: "Clear Clipboard";
+                                        destructive: true;
+                                        clicked => { root.clear_clipboard(); }
+                                    }
+
+                                    SettingsButton {
+                                        label: "Reset Frecency";
+                                        destructive: true;
+                                        clicked => { root.reset_frecency(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "Keyboard Shortcuts";
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_primary;
+                        }
+
+                        SettingsCard {
+                            SettingsRow {
+                                show_divider: false;
+                                title: "Toggle Launcher";
+                                Text {
+                                    text: root.state.hotkey_label != "" ? root.state.hotkey_label : "Alt+Space";
+                                    font-family: Theme.font_mono;
+                                    font-size: 11px;
+                                    color: Theme.text_secondary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            SettingsRow { title: "Open / Close Settings"; Text { text: root.state.kb_open_settings; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                            SettingsRow { title: "Action Panel"; Text { text: root.state.kb_toggle_actions; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                            SettingsRow { title: "Run as Administrator"; Text { text: root.state.kb_run_admin; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                            SettingsRow { title: "Reveal in Explorer"; Text { text: root.state.kb_reveal_in_explorer; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                            SettingsRow { title: "Cycle File Type Filter"; Text { text: root.state.kb_cycle_file_filter; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                            SettingsRow { title: "Quick AI / Browse Folder"; Text { text: "Tab"; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                            SettingsRow { title: "Back / Clear / Dismiss"; Text { text: "Esc"; font-family: Theme.font_mono; font-size: 11px; color: Theme.text_secondary; vertical-alignment: center; } }
+                        }
+                    }
+                        }
+                    }
+
+                    // Theme-matched vertical scrollbar when content overflows
+                    if pane_scroll.content-height > pane_scroll.height: Rectangle {
+                        x: parent.width - 9px;
+                        y: 6px;
+                        width: 5px;
+                        height: parent.height - 12px;
+                        border-radius: 2.5px;
+                        background: Theme.scrollbar_track;
+
+                        Rectangle {
+                            property <length> max_scroll: max(1px, pane_scroll.content-height - pane_scroll.height);
+                            property <float> ratio: clamp((-pane_scroll.content-y) / self.max_scroll, 0.0, 1.0);
+                            property <length> thumb_h: max(28px, parent.height * (pane_scroll.height / pane_scroll.content-height));
+                            x: 0px;
+                            y: (parent.height - self.thumb_h) * self.ratio;
+                            width: 5px;
+                            height: self.thumb_h;
+                            border-radius: 2.5px;
+                            background: sb_touch.has-hover || sb_touch.pressed ? Theme.text_secondary : Theme.scrollbar_thumb;
+                        }
+
+                        sb_touch := TouchArea {
+                            mouse-cursor: pointer;
+                            moved => {
+                                if (self.pressed) {
+                                    let max_s = max(0px, pane_scroll.content-height - pane_scroll.height);
+                                    let frac = clamp(self.mouse-y / max(1px, parent.height), 0.0, 1.0);
+                                    pane_scroll.content-y = -max_s * frac;
+                                }
+                            }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down) {
+                                    let max_s = max(0px, pane_scroll.content-height - pane_scroll.height);
+                                    let frac = clamp(self.mouse-y / max(1px, parent.height), 0.0, 1.0);
+                                    pane_scroll.content-y = -max_s * frac;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom strip (34px)
+        Rectangle {
+            height: 34px;
+            background: Theme.surface_subtle;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                alignment: stretch;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 28px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: Theme.radius_keycap;
+                        background: Theme.keycap_bg;
+                        border-width: 1px;
+                        border-color: Theme.keycap_border;
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "Esc";
+                            font-family: Theme.font_mono;
+                            font-size: 9.5px;
+                            color: Theme.text_secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: "Back to Launcher";
+                        font-family: Theme.font_sans;
+                        font-size: 11.5px;
+                        color: Theme.text_muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 0;
+                    text: root.state.app_version != "" ? root.state.app_version : "v0.1.0";
+                    font-family: Theme.font_mono;
+                    font-size: 10.5px;
+                    color: Theme.text_muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

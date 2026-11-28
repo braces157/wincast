@@ -1,0 +1,655 @@
+import { Theme, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem } from "../theme.slint";
+
+component HkCard inherits Rectangle {
+    border-radius: Theme.radius_row;
+    background: Theme.surface_card;
+    border-width: 1px;
+    border-color: Theme.divider;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+        @children
+    }
+}
+
+component SmallActionBtn inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> destructive: false;
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 24px;
+    width: max(56px, t.preferred-width + 18px);
+    border-radius: Theme.radius_pill;
+    background: root.destructive
+        ? (ta.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        : root.primary
+        ? Theme.btn_primary_bg
+        : (ta.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+
+    t := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11px;
+        font-weight: 500;
+        color: root.destructive ? Theme.destructive : root.primary ? Theme.btn_primary_fg : Theme.text_primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component QuickBindRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <string> target_key: "";
+    in property <bool> is_recording: false;
+    in property <bool> show_divider: true;
+    callback start_bind(string);
+
+    min-height: 40px;
+    background: transparent;
+
+    if root.show_divider: Rectangle {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: Theme.divider;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 10px;
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 1px;
+
+            Text {
+                text: root.title;
+                font-family: Theme.font_sans;
+                font-size: 12.5px;
+                font-weight: 500;
+                color: Theme.text_primary;
+                overflow: elide;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                font-family: Theme.font_sans;
+                font-size: 10.5px;
+                color: Theme.text_muted;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+
+            Rectangle {
+                width: 124px;
+                height: 26px;
+                border-radius: Theme.radius_pill;
+                background: root.is_recording
+                    ? Theme.accent_soft_bg
+                    : (bind_ta.has-hover ? Theme.row_selected_bg : Theme.surface_input);
+                border-width: 1px;
+                border-color: root.is_recording ? Theme.accent : Theme.divider;
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.is_recording ? "Press keys…" : "Record Hotkey";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: root.is_recording ? Theme.accent : Theme.text_secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                bind_ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.start_bind(root.target_key); }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsHotkeysTab inherits VerticalLayout {
+    in property <[UiFavoriteItem]> favorites;
+    in property <[UiGlobalHotkeyItem]> global_hotkeys;
+    in property <[UiAliasItem]> aliases;
+    in-out property <string> recording_keybind: "";
+    in property <string> pending_hotkey_title: "";
+    in-out property <string> pending_alias_item_id: "";
+    in-out property <string> pending_alias_title: "";
+
+    private property <string> draft_alias: "";
+
+    callback remove_favorite(string);
+    callback remove_global_hotkey(string);
+    callback save_alias(string, string);
+    callback remove_alias(string);
+    callback cancel_pending_alias();
+
+    spacing: 12px;
+    alignment: start;
+
+    Text {
+        text: "Favorites, Global Hotkeys & Aliases";
+        font-family: Theme.font_sans;
+        font-size: 13px;
+        font-weight: 600;
+        color: Theme.text_primary;
+    }
+
+    // Active global hotkey recorder banner (when triggered from an App/Command/Window)
+    if root.pending_hotkey_title != "" && root.recording_keybind != "": Rectangle {
+        border-radius: Theme.radius_row;
+        background: Theme.accent_soft_bg;
+        border-width: 1px;
+        border-color: Theme.accent;
+
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+
+                Text {
+                    text: "Recording Global Hotkey for \"" + root.pending_hotkey_title + "\"";
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    color: Theme.text_primary;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Press Ctrl / Alt / Win + key (or F1–F12) to bind system-wide. Esc to cancel.";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                SmallActionBtn {
+                    label: "Cancel";
+                    clicked => { root.recording_keybind = ""; }
+                }
+            }
+        }
+    }
+
+    // Inline alias setter banner (when triggered via "Set Alias" from Action Panel)
+    if root.pending_alias_item_id != "": Rectangle {
+        border-radius: Theme.radius_row;
+        background: Theme.surface_card;
+        border-width: 1px;
+        border-color: Theme.accent_border;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            Text {
+                text: "Set Alias for \"" + root.pending_alias_title + "\"";
+                font-family: Theme.font_sans;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: Theme.text_primary;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 28px;
+                    border-radius: Theme.radius_pill;
+                    background: Theme.surface_input;
+                    border-width: 1px;
+                    border-color: alias_in.has-focus ? Theme.accent_border : Theme.divider;
+                    clip: true;
+
+                    if root.draft_alias == "": Text {
+                        x: 9px;
+                        width: parent.width - 18px;
+                        height: 100%;
+                        text: "Short keyword (e.g. c, v, term, music)";
+                        font-family: Theme.font_sans;
+                        font-size: 11.5px;
+                        color: Theme.text_muted;
+                        vertical-alignment: center;
+                    }
+
+                    alias_in := TextInput {
+                        x: 9px;
+                        width: parent.width - 18px;
+                        height: 100%;
+                        text <=> root.draft_alias;
+                        single-line: true;
+                        font-family: Theme.font_mono;
+                        font-size: 12px;
+                        color: Theme.text_primary;
+                        vertical-alignment: center;
+                    }
+                }
+
+                SmallActionBtn {
+                    label: "Save Alias";
+                    primary: true;
+                    clicked => {
+                        root.save_alias(root.pending_alias_item_id, root.draft_alias);
+                        root.draft_alias = "";
+                    }
+                }
+
+                SmallActionBtn {
+                    label: "Cancel";
+                    clicked => {
+                        root.draft_alias = "";
+                        root.cancel_pending_alias();
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Pinned Favorites
+    Text {
+        text: "Pinned Favorites (top of Root Search)";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    HkCard {
+        if root.favorites.length == 0: Rectangle {
+            height: 48px;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: 100%;
+                text: "No favorites yet. Select any app or command in Wincast and press Ctrl+D (or open Actions) to pin it.";
+                font-family: Theme.font_sans;
+                font-size: 11.5px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        for fav[idx] in root.favorites: Rectangle {
+            min-height: 40px;
+
+            if idx > 0: Rectangle {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                alignment: stretch;
+
+                Text {
+                    text: "★";
+                    font-size: 12px;
+                    color: Theme.text_secondary;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: fav.title;
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: fav.kind;
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_muted;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    SmallActionBtn {
+                        label: "Unpin";
+                        clicked => { root.remove_favorite(fav.id); }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Active System-Wide Global Hotkeys
+    Text {
+        text: "Active Global Hotkeys (work from any app)";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    HkCard {
+        if root.global_hotkeys.length == 0: Rectangle {
+            height: 48px;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: 100%;
+                text: "No custom global hotkeys yet. Press Ctrl+H on any app in Root Search, or quick-bind a command below.";
+                font-family: Theme.font_sans;
+                font-size: 11.5px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        for hk[idx] in root.global_hotkeys: Rectangle {
+            min-height: 42px;
+
+            if idx > 0: Rectangle {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: hk.title;
+                        font-family: Theme.font_sans;
+                        font-size: 12.5px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: hk.target_type;
+                        font-family: Theme.font_sans;
+                        font-size: 10.5px;
+                        color: Theme.text_muted;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        Rectangle {
+                            width: max(108px, hk_txt.preferred-width + 18px);
+                            height: 24px;
+                            border-radius: Theme.radius_pill;
+                            background: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
+                                ? Theme.accent_soft_bg : Theme.surface_input;
+                            border-width: 1px;
+                            border-color: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
+                                ? Theme.accent : Theme.divider;
+
+                            hk_txt := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
+                                    ? "Press keys…" : hk.shortcut;
+                                font-family: Theme.font_mono;
+                                font-size: 11px;
+                                color: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
+                                    ? Theme.accent : Theme.text_primary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    let k = "global:" + hk.target_type + ":" + hk.target_id;
+                                    root.recording_keybind = (root.recording_keybind == k ? "" : k);
+                                }
+                            }
+                        }
+
+                        SmallActionBtn {
+                            label: "Remove";
+                            destructive: true;
+                            clicked => { root.remove_global_hotkey(hk.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Quick-Bind Popular Commands & Window Snaps
+    Text {
+        text: "Quick-Bind Built-In Commands & Window Snaps";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    HkCard {
+        QuickBindRow {
+            show_divider: false;
+            title: "Clipboard History";
+            subtitle: "Jump straight into clipboard history from anywhere";
+            target_key: "global:command:mode:clipboard";
+            is_recording: root.recording_keybind == "global:command:mode:clipboard";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Search Files";
+            subtitle: "Open Wincast directly in File Search";
+            target_key: "global:command:mode:files";
+            is_recording: root.recording_keybind == "global:command:mode:files";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Ask AI";
+            subtitle: "Open AI Chat instantly from anywhere";
+            target_key: "global:command:mode:ai_chat";
+            is_recording: root.recording_keybind == "global:command:mode:ai_chat";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Window: Left Half";
+            subtitle: "Snap active window to left 50% of screen";
+            target_key: "global:window:wm:left_half";
+            is_recording: root.recording_keybind == "global:window:wm:left_half";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Window: Right Half";
+            subtitle: "Snap active window to right 50% of screen";
+            target_key: "global:window:wm:right_half";
+            is_recording: root.recording_keybind == "global:window:wm:right_half";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Window: Maximize";
+            subtitle: "Maximize active window cleanly";
+            target_key: "global:window:wm:maximize";
+            is_recording: root.recording_keybind == "global:window:wm:maximize";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Window: Center (70%)";
+            subtitle: "Center active window at 70% of monitor";
+            target_key: "global:window:wm:center_70";
+            is_recording: root.recording_keybind == "global:window:wm:center_70";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Window: Next Monitor";
+            subtitle: "Move active window to next display";
+            target_key: "global:window:wm:next_monitor";
+            is_recording: root.recording_keybind == "global:window:wm:next_monitor";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Play / Pause Media";
+            subtitle: "Toggle music/video playback globally";
+            target_key: "global:command:sys:media_play_pause";
+            is_recording: root.recording_keybind == "global:command:sys:media_play_pause";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Lock Screen";
+            subtitle: "Lock Windows immediately";
+            target_key: "global:command:sys:lock";
+            is_recording: root.recording_keybind == "global:command:sys:lock";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+    }
+
+    // 4. Custom Aliases
+    Text {
+        text: "Custom Aliases (short keywords for instant launch)";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    HkCard {
+        if root.aliases.length == 0: Rectangle {
+            height: 44px;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: 100%;
+                text: "No custom aliases yet. Open Actions on any app or command and choose \"Set Alias\" (e.g. \"v\" for VS Code).";
+                font-family: Theme.font_sans;
+                font-size: 11.5px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        for al[idx] in root.aliases: Rectangle {
+            min-height: 40px;
+
+            if idx > 0: Rectangle {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                alignment: stretch;
+
+                Rectangle {
+                    width: max(36px, al_kw.preferred-width + 14px);
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_keycap;
+                    background: Theme.keycap_bg;
+                    border-width: 1px;
+                    border-color: Theme.keycap_border;
+
+                    al_kw := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: al.alias;
+                        font-family: Theme.font_mono;
+                        font-size: 11px;
+                        color: Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: al.title;
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    SmallActionBtn {
+                        label: "Remove";
+                        clicked => { root.remove_alias(al.item_id); }
+                    }
+                }
+            }
+        }
+    }
+}

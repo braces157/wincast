@@ -1,0 +1,387 @@
+import { Theme, UiQuicklinkItem, UiSnippetItem } from "../theme.slint";
+
+component LibCard inherits Rectangle {
+    border-radius: Theme.radius_row;
+    background: Theme.surface_card;
+    border-width: 1px;
+    border-color: Theme.divider;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+        @children
+    }
+}
+
+component LibInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+
+    height: 28px;
+    border-radius: Theme.radius_pill;
+    background: Theme.surface_input;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.accent_border : Theme.divider;
+    clip: true;
+
+    if root.text == "": Text {
+        x: 9px;
+        width: parent.width - 18px;
+        height: 100%;
+        text: root.placeholder;
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        color: Theme.text_muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    inp := TextInput {
+        x: 9px;
+        width: parent.width - 18px;
+        height: 100%;
+        text <=> root.text;
+        single-line: true;
+        font-family: Theme.font_sans;
+        font-size: 12px;
+        color: Theme.text_primary;
+        vertical-alignment: center;
+    }
+}
+
+component LibBtn inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> destructive: false;
+    callback clicked();
+
+    height: 26px;
+    width: max(58px, bt.preferred-width + 18px);
+    border-radius: Theme.radius_pill;
+    background: root.destructive
+        ? (bta.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        : root.primary
+        ? Theme.btn_primary_bg
+        : (bta.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+
+    bt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11px;
+        font-weight: 500;
+        color: root.destructive ? Theme.destructive : root.primary ? Theme.btn_primary_fg : Theme.text_primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    bta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsLibraryTab inherits VerticalLayout {
+    in property <[UiQuicklinkItem]> quicklinks;
+    in property <[UiSnippetItem]> snippets;
+
+    private property <string> ql_name: "";
+    private property <string> ql_keyword: "";
+    private property <string> ql_template: "";
+
+    private property <string> sn_name: "";
+    private property <string> sn_keyword: "";
+    private property <string> sn_body: "";
+
+    callback add_quicklink(string, string, string);
+    callback delete_quicklink(string);
+    callback add_snippet(string, string, string);
+    callback delete_snippet(string);
+
+    spacing: 12px;
+    alignment: start;
+
+    Text {
+        text: "Quicklinks & Snippets";
+        font-family: Theme.font_sans;
+        font-size: 13px;
+        font-weight: 600;
+        color: Theme.text_primary;
+    }
+
+    // Add Quicklink Card
+    Text {
+        text: "Quicklinks (type keyword + query in Root Search)";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    LibCard {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                LibInput {
+                    horizontal-stretch: 2;
+                    text <=> root.ql_name;
+                    placeholder: "Name (e.g. YouTube)";
+                }
+                LibInput {
+                    horizontal-stretch: 1;
+                    text <=> root.ql_keyword;
+                    placeholder: "Keyword (e.g. yt)";
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                LibInput {
+                    horizontal-stretch: 1;
+                    text <=> root.ql_template;
+                    placeholder: "URL template (use {query}, e.g. https://youtube.com/results?search_query={query})";
+                }
+                LibBtn {
+                    label: "Add";
+                    primary: true;
+                    clicked => {
+                        if (root.ql_name != "" && root.ql_template != "") {
+                            root.add_quicklink(root.ql_name, root.ql_keyword, root.ql_template);
+                            root.ql_name = "";
+                            root.ql_keyword = "";
+                            root.ql_template = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        for ql[idx] in root.quicklinks: Rectangle {
+            min-height: 40px;
+
+            Rectangle {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                alignment: stretch;
+
+                if ql.keyword != "": Rectangle {
+                    width: max(32px, qk_t.preferred-width + 12px);
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_keycap;
+                    background: Theme.keycap_bg;
+                    border-width: 1px;
+                    border-color: Theme.keycap_border;
+
+                    qk_t := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: ql.keyword;
+                        font-family: Theme.font_mono;
+                        font-size: 10.5px;
+                        color: Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: ql.name;
+                        font-family: Theme.font_sans;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: ql.template;
+                        font-family: Theme.font_mono;
+                        font-size: 10.5px;
+                        color: Theme.text_muted;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    LibBtn {
+                        label: "Delete";
+                        destructive: true;
+                        clicked => { root.delete_quicklink(ql.id); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Add Snippet Card
+    Text {
+        text: "Snippets (supports {date}, {time}, {clipboard})";
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: Theme.text_secondary;
+    }
+
+    LibCard {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                LibInput {
+                    horizontal-stretch: 2;
+                    text <=> root.sn_name;
+                    placeholder: "Snippet name (e.g. Today's Date)";
+                }
+                LibInput {
+                    horizontal-stretch: 1;
+                    text <=> root.sn_keyword;
+                    placeholder: "Keyword (e.g. !date)";
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                LibInput {
+                    horizontal-stretch: 1;
+                    text <=> root.sn_body;
+                    placeholder: "Text to paste (e.g. Best regards, — {date})";
+                }
+                LibBtn {
+                    label: "Add";
+                    primary: true;
+                    clicked => {
+                        if (root.sn_name != "" && root.sn_body != "") {
+                            root.add_snippet(root.sn_name, root.sn_keyword, root.sn_body);
+                            root.sn_name = "";
+                            root.sn_keyword = "";
+                            root.sn_body = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.snippets.length == 0: Rectangle {
+            height: 36px;
+            Rectangle {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.divider;
+            }
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: 100%;
+                text: "No snippets yet. Add one above to paste reusable text anywhere.";
+                font-family: Theme.font_sans;
+                font-size: 11.5px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+            }
+        }
+
+        for sn[idx] in root.snippets: Rectangle {
+            min-height: 40px;
+
+            Rectangle {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                alignment: stretch;
+
+                if sn.keyword != "": Rectangle {
+                    width: max(36px, sk_t.preferred-width + 12px);
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_keycap;
+                    background: Theme.keycap_bg;
+                    border-width: 1px;
+                    border-color: Theme.keycap_border;
+
+                    sk_t := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: sn.keyword;
+                        font-family: Theme.font_mono;
+                        font-size: 10.5px;
+                        color: Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: sn.name;
+                        font-family: Theme.font_sans;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: sn.body;
+                        font-family: Theme.font_sans;
+                        font-size: 11px;
+                        color: Theme.text_muted;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    LibBtn {
+                        label: "Delete";
+                        destructive: true;
+                        clicked => { root.delete_snippet(sn.id); }
+                    }
+                }
+            }
+        }
+    }
+}

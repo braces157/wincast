@@ -1,0 +1,147 @@
+import { Theme } from "../theme.slint";
+
+export component BrandMark inherits Image {
+    in property <length> size: 20px;
+    width: root.size;
+    height: root.size;
+    source: root.size <= 22px
+        ? (Theme.dark_mode
+            ? @image-url("../../assets/brand/masters/wincast-symbol-small-dark.svg")
+            : @image-url("../../assets/brand/masters/wincast-symbol-small-color.svg"))
+        : (Theme.dark_mode
+            ? @image-url("../../assets/brand/masters/wincast-symbol-dark.svg")
+            : @image-url("../../assets/brand/masters/wincast-symbol-color.svg"));
+    image-fit: contain;
+}
+
+export component EnterIcon inherits Image {
+    width: 10px;
+    height: 10px;
+    source: @image-url("../../assets/icons/enter.svg");
+    colorize: Theme.text_secondary;
+}
+
+export component TabIcon inherits Image {
+    width: 10px;
+    height: 10px;
+    source: @image-url("../../assets/icons/tab.svg");
+    colorize: Theme.text_secondary;
+}
+
+export component SettingsIcon inherits Image {
+    in property <length> size: 13px;
+    in property <color> tint: Theme.text_secondary;
+    width: root.size;
+    height: root.size;
+    source: @image-url("../../assets/icons/settings.svg");
+    colorize: root.tint;
+}
+
+export component BackArrowIcon inherits Path {
+    in property <color> tint: Theme.text_primary;
+    width: 14px;
+    height: 14px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    stroke: root.tint;
+    stroke-width: 1.65px;
+    fill: transparent;
+
+    MoveTo { x: 10.0; y: 3.5; }
+    LineTo { x: 5.5; y: 8.0; }
+    LineTo { x: 10.0; y: 12.5; }
+}
+
+export component ChevronDownIcon inherits Path {
+    in property <color> tint: Theme.text_secondary;
+    width: 10px;
+    height: 10px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 12;
+    viewbox-height: 12;
+    stroke: root.tint;
+    stroke-width: 1.5px;
+    fill: transparent;
+
+    MoveTo { x: 2.5; y: 4.5; }
+    LineTo { x: 6.0; y: 8.0; }
+    LineTo { x: 9.5; y: 4.5; }
+}
+
+export component ModeIcon inherits Image {
+    in property <string> mode_label: "";
+    width: 13px;
+    height: 13px;
+    colorize: Theme.text_primary;
+    source: root.mode_label == "Clipboard" ? @image-url("../../assets/icons/clipboard.svg")
+        : root.mode_label == "Files" ? @image-url("../../assets/icons/files.svg")
+        : root.mode_label == "AI Chat" ? @image-url("../../assets/icons/ai.svg")
+        : root.mode_label == "Snippets" ? @image-url("../../assets/icons/snippets.svg")
+        : root.mode_label == "Quicklinks" ? @image-url("../../assets/icons/quicklinks.svg")
+        : root.mode_label == "Window" ? @image-url("../../assets/icons/window.svg")
+        : root.mode_label == "Settings" ? @image-url("../../assets/icons/settings.svg")
+        : @image-url("../../assets/icons/script.svg");
+}
+
+export component IconBadge inherits Rectangle {
+    in property <string> icon_key: "";
+    in property <bool> has_icon: false;
+    in property <image> icon;
+    in property <bool> is_selected: false;
+    in property <bool> is_thumbnail: false;
+
+    width: 22px;
+    height: 22px;
+    border-radius: root.is_thumbnail ? 4px : 0px;
+    background: root.is_thumbnail ? Theme.badge_bg : transparent;
+    border-width: root.is_thumbnail ? 1px : 0px;
+    border-color: root.is_thumbnail ? Theme.badge_border : transparent;
+    clip: root.is_thumbnail;
+
+    if root.has_icon: Image {
+        width: root.is_thumbnail ? 20px : 19px;
+        height: root.is_thumbnail ? 20px : 19px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        image-fit: contain;
+    }
+
+    if !root.has_icon: Image {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        colorize: root.icon_key == "trash"
+            ? Theme.destructive
+            : (root.is_selected ? Theme.text_selected_primary : Theme.text_secondary);
+        source: root.icon_key == "ai" ? @image-url("../../assets/icons/ai.svg")
+            : root.icon_key == "clipboard" ? @image-url("../../assets/icons/clipboard.svg")
+            : root.icon_key == "image" ? @image-url("../../assets/icons/image.svg")
+            : root.icon_key == "pin" ? @image-url("../../assets/icons/pin.svg")
+            : root.icon_key == "files" ? @image-url("../../assets/icons/files.svg")
+            : root.icon_key == "quicklinks" ? @image-url("../../assets/icons/quicklinks.svg")
+            : root.icon_key == "snippets" ? @image-url("../../assets/icons/snippets.svg")
+            : root.icon_key == "window" ? @image-url("../../assets/icons/window.svg")
+            : root.icon_key == "open_window" ? @image-url("../../assets/icons/open_window.svg")
+            : root.icon_key == "snap_left" ? @image-url("../../assets/icons/snap_left.svg")
+            : root.icon_key == "snap_right" ? @image-url("../../assets/icons/snap_right.svg")
+            : root.icon_key == "snap_top" ? @image-url("../../assets/icons/snap_top.svg")
+            : root.icon_key == "snap_bottom" ? @image-url("../../assets/icons/snap_bottom.svg")
+            : root.icon_key == "snap_center" ? @image-url("../../assets/icons/snap_center.svg")
+            : root.icon_key == "snap_max" ? @image-url("../../assets/icons/snap_max.svg")
+            : root.icon_key == "monitor" ? @image-url("../../assets/icons/monitor.svg")
+            : root.icon_key == "calculator" ? @image-url("../../assets/icons/calculator.svg")
+            : root.icon_key == "script" ? @image-url("../../assets/icons/script.svg")
+            : root.icon_key == "lock" ? @image-url("../../assets/icons/lock.svg")
+            : root.icon_key == "sleep" ? @image-url("../../assets/icons/sleep.svg")
+            : root.icon_key == "trash" ? @image-url("../../assets/icons/trash.svg")
+            : root.icon_key == "theme" ? @image-url("../../assets/icons/theme.svg")
+            : root.icon_key == "refresh" ? @image-url("../../assets/icons/refresh.svg")
+            : root.icon_key == "settings" ? @image-url("../../assets/icons/settings.svg")
+            : @image-url("../../assets/icons/script.svg");
+    }
+}

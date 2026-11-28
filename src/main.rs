@@ -1,0 +1,824 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+pub mod app_state;
+pub mod core;
+pub mod extensions;
+pub mod indexer;
+pub mod platform;
+pub mod providers;
+pub mod settings_ui;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, RwLock};
+
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{BackendSelector, ComponentHandle, Weak};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::core::PCWSTR;
+
+use crate::app_state::{
+    SharedRuntime, UiState, apply_query_response, enter_mode, execute_selected_action,
+    filter_actions, handle_back, handle_copy_preview, handle_cycle_file_filter,
+    handle_dispatch_key_chord, handle_escape, handle_platform_event, handle_pop_folder_scope,
+    handle_query_changed, handle_tab, handle_trigger_action_shortcut, hide_and_release_ui,
+    hide_immediately, sync_selection_ui, wake_launcher,
+};
+use crate::core::engine::{QueryWorker, SearchEngine};
+use crate::core::settings::AppSettings;
+use crate::core::storage::Storage;
+use crate::core::types::{SearchPrefs, ViewMode};
+use crate::extensions::ai_chat::AiChatProvider;
+use crate::extensions::host::ExtensionHost;
+use crate::extensions::script_commands::ScriptCommandsProvider;
+use crate::indexer::FileIndexManager;
+use crate::platform::icons::IconLoader;
+use crate::platform::message_loop::{LoopCommand, MessageLoopHandle, notify_existing_instance};
+use crate::platform::startup::is_launch_at_startup_enabled;
+use crate::platform::window_host::{
+    WindowHost, configure_window, set_backdrop_mode, system_uses_dark_mode,
+};
+use crate::providers::Provider;
+use crate::providers::apps::AppsProvider;
+use crate::providers::calculator::CalculatorProvider;
+use crate::providers::clipboard::ClipboardProvider;
+use crate::providers::files_search::FilesSearchProvider;
+use crate::providers::quicklinks::QuicklinksSnippetsProvider;
+use crate::providers::system_commands::SystemCommandsProvider;
+use crate::providers::utilities::UtilitiesProvider;
+use crate::providers::window_commands::WindowCommandsProvider;
+use crate::providers::windows_open::OpenWindowsProvider;
+use crate::settings_ui::{
+    ai_config_from_settings, apply_settings_to_runtime, build_ui_settings_state,
+    register_saved_global_hotkeys, wire_settings_callbacks,
+};
+
+fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
+    let data_dir = Storage::data_dir();
+    let mut settings = AppSettings::load(&storage);
+    settings.launch_at_startup = is_launch_at_startup_enabled();
+    let _ = storage.set_clipboard_limit(settings.clipboard_max_items);
+
+    let custom_roots: Vec<PathBuf> = settings.indexed_roots.iter().map(PathBuf::from).collect();
+    let file_index = Arc::new(FileIndexManager::start_configured(
+        data_dir.join("file_index.bin"),
+        custom_roots,
+        settings.excluded_dirs.clone(),
+    ));
+
+    let storage = Arc::new(Mutex::new(storage));
+    let apps = Arc::new(AppsProvider::new());
+    let open_windows = Arc::new(OpenWindowsProvider::new());
+    let rebuild_files_cb: Arc<dyn Fn() + Send + Sync> = {
+        let idx = Arc::clone(&file_index);
+        Arc::new(move || idx.trigger_rebuild())
+    };
+    let ntfs_status_cb: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let idx = Arc::clone(&file_index);
+        Arc::new(move || idx.is_ntfs_service_active())
+    };
+
+    let ai_config = Arc::new(RwLock::new(ai_config_from_settings(&settings)));
+    let providers: Vec<Arc<dyn Provider>> = vec![
+        Arc::new(CalculatorProvider::new(Arc::clone(&storage))),
+        Arc::new(UtilitiesProvider::new()),
+        apps.clone(),
+        open_windows.clone(),
+        Arc::new(WindowCommandsProvider::new()),
+        Arc::new(QuicklinksSnippetsProvider::new(Arc::clone(&storage))),
+        Arc::new(ClipboardProvider::new(Arc::clone(&storage))),
+        Arc::new(FilesSearchProvider::new(Arc::clone(&file_index))),
+        Arc::new(
+            SystemCommandsProvider::new(Some(apps.refresh_handle()), Some(rebuild_files_cb))
+                .with_ntfs_status(ntfs_status_cb),
+        ),
+        Arc::new(ScriptCommandsProvider::new(Vec::new())),
+        Arc::new(AiChatProvider::new_shared(Arc::clone(&ai_config))),
+    ];
+
+    let engine = Arc::new(SearchEngine::new(providers, Arc::clone(&storage)));
+    let disabled_set: HashSet<String> = settings.disabled_providers.iter().cloned().collect();
+    engine.set_prefs(SearchPrefs {
+        root_include_files: settings.root_include_files,
+        root_max_files: settings.root_max_files,
+        disabled_providers: disabled_set,
+        enable_live_currency_rates: settings.enable_live_currency_rates,
+        favorites: settings.favorites.clone(),
+        aliases: settings.aliases.clone(),
+        ..SearchPrefs::default()
+    });
+
+    let host = Arc::new(WindowHost::new(0));
+    let (w, h) = settings.window_size.dimensions();
+    host.set_launcher_size(w, h);
+    host.set_monitor_target(settings.monitor_preference.to_monitor_target());
+
+    Arc::new(SharedRuntime {
+        storage,
+        settings: RwLock::new(settings),
+        engine,
+        host,
+        icons: Arc::new(IconLoader::start(data_dir.join("icons"))),
+        apps,
+        open_windows,
+        file_index,
+        ext_host: Arc::new(ExtensionHost::default()),
+        ai_config,
+        ai_stream: Mutex::new(None),
+        msg_loop: Mutex::new(None),
+        worker: Mutex::new(None),
+    })
+}
+
+slint::include_modules!();
+
+type UiContext = (Arc<SharedRuntime>, Rc<RefCell<UiState>>, Weak<AppWindow>);
+
+thread_local! {
+    static UI_CTX: RefCell<Option<UiContext>> = const { RefCell::new(None) };
+}
+
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        let name = single_instance_mutex_name();
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self(handle))
+    }
+}
+
+fn single_instance_mutex_name() -> String {
+    if let Some(custom) = std::env::var_os("WINCAST_DATA_DIR")
+        && !custom.is_empty()
+    {
+        let digest = blake3::hash(custom.to_string_lossy().as_bytes()).to_hex();
+        return format!("Local\\Wincast_SingleInstance_{}", &digest[..12]);
+    }
+    "Local\\Wincast_SingleInstance".to_string()
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+pub(crate) fn with_ui_ctx(
+    f: impl FnOnce(&Arc<SharedRuntime>, &Rc<RefCell<UiState>>, &Weak<AppWindow>),
+) {
+    UI_CTX.with(|cell| {
+        if let Some((rt, ui, weak)) = cell.borrow().as_ref() {
+            f(rt, ui, weak);
+        }
+    });
+}
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--ntfs-service") {
+        return crate::indexer::service::run_windows_service_dispatcher();
+    }
+    if args.iter().any(|a| a == "--ntfs-server") {
+        return crate::indexer::service::run_foreground_ntfs_server();
+    }
+    if args.iter().any(|a| a == "--install-ntfs-service") {
+        return crate::indexer::service::install_and_start_service();
+    }
+    if args.iter().any(|a| a == "--uninstall-ntfs-service") {
+        return crate::indexer::service::uninstall_service();
+    }
+
+    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+        let _ = notify_existing_instance();
+        return Ok(());
+    };
+
+    let start_hidden = args.iter().any(|a| a == "--background" || a == "--minimized");
+
+    let _ = BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_window_attributes_hook(move |attrs| {
+            attrs
+                .with_transparent(true)
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_visible(!start_hidden)
+        })
+        .select();
+
+    let storage = Storage::open_default()?;
+    let rt = build_runtime(storage);
+    let ui = Rc::new(RefCell::new(UiState::new()));
+
+    let app = AppWindow::new()?;
+    let initial_settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let sys_dark = system_uses_dark_mode();
+    let dark = initial_settings.theme_mode.resolve_dark(sys_dark);
+    apply_settings_to_runtime(&rt, &app, &initial_settings, sys_dark);
+    app.set_settings_state(build_ui_settings_state(&rt, ""));
+
+    UI_CTX.with(|cell| {
+        *cell.borrow_mut() = Some((Arc::clone(&rt), Rc::clone(&ui), app.as_weak()));
+    });
+
+    let worker = QueryWorker::spawn(Arc::clone(&rt.engine), move |resp| {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_ui_ctx(|rt, ui, weak| apply_query_response(rt, ui, weak, resp));
+        });
+    });
+    *rt.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+
+    wire_callbacks(&app, &rt, &ui);
+    wire_settings_callbacks(&app, &rt, &ui);
+    wire_blur_handler(&app, &rt, &ui);
+
+    let msg_handle = MessageLoopHandle::start(move |evt| {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_ui_ctx(|rt, ui, weak| handle_platform_event(rt, ui, weak, evt));
+        });
+    })?;
+    apply_initial_loop_settings(&initial_settings, &rt, &msg_handle);
+    register_saved_global_hotkeys(&rt, &msg_handle);
+    *rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg_handle);
+
+    app.show()?;
+    bind_native_hwnd(&app, &rt, dark);
+    if start_hidden {
+        hide_immediately(&rt, &app);
+    }
+
+    let _ = slint::invoke_from_event_loop(move || {
+        with_ui_ctx(|rt, ui, weak| {
+            let Some(win) = weak.upgrade() else { return };
+            let cur_dark = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .theme_mode
+                .resolve_dark(system_uses_dark_mode());
+            bind_native_hwnd(&win, rt, cur_dark);
+            if start_hidden {
+                hide_immediately(rt, &win);
+            } else {
+                wake_launcher(rt, ui, &win);
+            }
+        });
+    });
+
+    let _ = slint::run_event_loop_until_quit();
+    rt.file_index.shutdown();
+    rt.ext_host.shutdown_all();
+    {
+        let guard = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = guard.as_ref() {
+            h.send(LoopCommand::Shutdown);
+        }
+    }
+    UI_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    Ok(())
+}
+
+fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>) {
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_query_changed(move |text| {
+            if let Some(win) = w.upgrade() {
+                handle_query_changed(&rt, &ui, &win, text.to_string());
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_select_index(move |idx| {
+            if let Some(win) = w.upgrade() {
+                ui.borrow_mut().selected_index = idx.max(0) as usize;
+                sync_selection_ui(&rt, &ui, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_activate_selected(move || execute_selected_action(&rt, &ui, &w, None));
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_execute_action(move |action_id| {
+            execute_selected_action(&rt, &ui, &w, Some(action_id.to_string()));
+        });
+    }
+    {
+        let (ui, w) = (Rc::clone(ui), app.as_weak());
+        app.on_toggle_action_panel(move || {
+            if let Some(win) = w.upgrade() {
+                let open = !win.get_action_panel_open();
+                win.set_action_panel_open(open);
+                if open {
+                    win.set_action_filter(slint::SharedString::new());
+                    filter_actions(&ui, &win, "");
+                } else {
+                    win.invoke_focus_input();
+                }
+            }
+        });
+    }
+    {
+        let (ui, w) = (Rc::clone(ui), app.as_weak());
+        app.on_action_filter_changed(move |text| {
+            if let Some(win) = w.upgrade() {
+                filter_actions(&ui, &win, text.as_str());
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_escape_pressed(move || {
+            if let Some(win) = w.upgrade() {
+                handle_escape(&rt, &ui, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_back_clicked(move || {
+            if let Some(win) = w.upgrade() {
+                handle_back(&rt, &ui, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_pop_folder_scope(move || {
+            if let Some(win) = w.upgrade() {
+                handle_pop_folder_scope(&rt, &ui, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_tab_pressed(move || {
+            if let Some(win) = w.upgrade() {
+                handle_tab(&rt, &ui, &w, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_cycle_file_filter(move || {
+            if let Some(win) = w.upgrade() {
+                handle_cycle_file_filter(&rt, &ui, &win);
+            }
+        });
+    }
+    {
+        let (ui, w) = (Rc::clone(ui), app.as_weak());
+        app.on_copy_preview_clicked(move || {
+            if let Some(win) = w.upgrade() {
+                handle_copy_preview(&ui, &w, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_fallback_search_files(move || {
+            if let Some(win) = w.upgrade() {
+                let q = win.get_query().to_string();
+                enter_mode(&rt, &ui, &win, ViewMode::Files, q);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_fallback_ask_ai(move || {
+            if let Some(win) = w.upgrade() {
+                let q = win.get_query().to_string();
+                enter_mode(&rt, &ui, &win, ViewMode::AiChat, q);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_trigger_action_shortcut(move |chord| {
+            handle_trigger_action_shortcut(&rt, &ui, &w, chord.as_str());
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_dispatch_key_chord(move |chord| {
+            handle_dispatch_key_chord(&rt, &ui, &w, chord.as_str())
+        });
+    }
+    {
+        let w = app.as_weak();
+        app.on_focus_search_input(move || {
+            if let Some(win) = w.upgrade() {
+                win.invoke_focus_input();
+            }
+        });
+    }
+}
+
+fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>) {
+    let host = Arc::clone(&rt.host);
+    let rt_blur = Arc::clone(rt);
+    let ui_blur = Rc::clone(ui);
+    let weak = app.as_weak();
+    app.window().on_winit_window_event(move |slint_win, event| {
+        if host.launcher_hwnd() == 0 {
+            let hwnd = slint_win.with_winit_window(hwnd_from_winit).unwrap_or(0);
+            if hwnd != 0 {
+                let settings = rt_blur.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let dark = settings.theme_mode.resolve_dark(system_uses_dark_mode());
+                configure_window(hwnd, dark);
+                set_backdrop_mode(hwnd, settings.surface_opacity.to_backdrop_mode());
+                host.set_launcher_hwnd(hwnd);
+                rt_blur.open_windows.set_launcher_hwnd(hwnd);
+            }
+        }
+        if matches!(event, WindowEvent::Focused(false)) && host.should_hide_on_blur() {
+            let settings_open = weak.upgrade().is_some_and(|w| w.get_settings_open());
+            if !settings_open {
+                host.mark_blur_hide();
+                if let Some(win) = weak.upgrade() {
+                    hide_and_release_ui(&rt_blur, &ui_blur, &win);
+                } else {
+                    host.hide_launcher();
+                }
+            }
+        }
+        EventResult::Propagate
+    });
+
+    let rt_close = Arc::clone(rt);
+    let ui_close = Rc::clone(ui);
+    let weak_close = app.as_weak();
+    app.window().on_close_requested(move || {
+        if let Some(win) = weak_close.upgrade() {
+            hide_and_release_ui(&rt_close, &ui_close, &win);
+        } else {
+            rt_close.host.hide_launcher();
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+}
+
+fn bind_native_hwnd(app: &AppWindow, rt: &Arc<SharedRuntime>, dark: bool) {
+    if rt.host.launcher_hwnd() != 0 {
+        return;
+    }
+    let hwnd = extract_hwnd(app);
+    if hwnd != 0 {
+        configure_window(hwnd, dark);
+        let opacity = rt
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .surface_opacity
+            .to_backdrop_mode();
+        set_backdrop_mode(hwnd, opacity);
+        rt.host.set_launcher_hwnd(hwnd);
+        rt.open_windows.set_launcher_hwnd(hwnd);
+    }
+}
+
+fn hwnd_from_winit(winit_win: &slint::winit_030::winit::window::Window) -> isize {
+    winit_win
+        .window_handle()
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn extract_hwnd(app: &AppWindow) -> isize {
+    app.window().with_winit_window(hwnd_from_winit).unwrap_or(0)
+}
+
+fn apply_initial_loop_settings(
+    settings: &AppSettings,
+    rt: &Arc<SharedRuntime>,
+    msg_loop: &MessageLoopHandle,
+) {
+    msg_loop.send(LoopCommand::SetClipboardPaused(!settings.clipboard_enabled));
+    msg_loop.send(LoopCommand::UpdateToggleHotkey {
+        modifiers: settings.hotkey_modifiers,
+        vk: settings.hotkey_vk,
+        label: settings.hotkey_label.clone(),
+    });
+    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(hotkeys) = storage.list_hotkeys() {
+        for hk in hotkeys {
+            if let Ok(id) = hk.id.parse::<i32>() {
+                msg_loop.send(LoopCommand::RegisterHotkey {
+                    id,
+                    modifiers: hk.modifiers,
+                    vk: hk.vk,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod visual_snapshots {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs::File;
+    use std::io::BufWriter;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use slint::platform::software_renderer::{
+        MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+    };
+    use slint::platform::{Platform, WindowAdapter, WindowEvent as SlintWindowEvent};
+    use slint::{PhysicalSize, SharedString};
+
+    use crate::core::engine::QueryResponse;
+    use crate::core::settings::ThemeMode;
+    use crate::settings_ui::{close_settings_view, open_settings_view};
+
+    struct SnapshotPlatform {
+        window: Rc<MinimalSoftwareWindow>,
+        clock_ms: Rc<Cell<u64>>,
+    }
+
+    impl Platform for SnapshotPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.window.clone())
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            Duration::from_millis(self.clock_ms.get())
+        }
+    }
+
+    fn save_composited_png(
+        path: &Path,
+        width: usize,
+        height: usize,
+        pixels: &[PremultipliedRgbaColor],
+        bg: [u8; 3],
+    ) {
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for px in pixels {
+            let inv_a = 255u16.saturating_sub(u16::from(px.alpha));
+            let r = px.red.saturating_add(((u16::from(bg[0]) * inv_a + 127) / 255) as u8);
+            let g = px.green.saturating_add(((u16::from(bg[1]) * inv_a + 127) / 255) as u8);
+            let b = px.blue.saturating_add(((u16::from(bg[2]) * inv_a + 127) / 255) as u8);
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        let file = File::create(path).expect("create snapshot png");
+        let mut encoder = png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("write png header");
+        writer.write_image_data(&rgba).expect("write png pixels");
+    }
+
+    fn render_shot(
+        sw: &Rc<MinimalSoftwareWindow>,
+        clock_ms: &Rc<Cell<u64>>,
+        out_path: &Path,
+        bg: [u8; 3],
+    ) {
+        for _ in 0..4 {
+            clock_ms.set(clock_ms.get() + 120);
+            slint::platform::update_timers_and_animations();
+        }
+        sw.request_redraw();
+        let size = sw.size();
+        let (w, h) = (size.width as usize, size.height as usize);
+        let mut buf = vec![PremultipliedRgbaColor::default(); w * h];
+        sw.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, w);
+        });
+        save_composited_png(out_path, w, h, &buf, bg);
+    }
+
+    fn run_sync_query(
+        rt: &Arc<SharedRuntime>,
+        ui: &Rc<RefCell<UiState>>,
+        win: &AppWindow,
+        raw: &str,
+    ) {
+        let mode = ui.borrow().mode.clone();
+        let query_gen = rt.engine.next_generation();
+        ui.borrow_mut().current_gen = query_gen;
+        let (routed_mode, effective_q) = rt.engine.route_query(raw, &mode);
+        let is_empty_query = effective_q.trim().is_empty();
+        let (results, favorite_count, suggestion_count) = rt
+            .engine
+            .query_with_meta(raw, mode.clone(), query_gen, crate::core::now_epoch_secs())
+            .unwrap_or_default();
+        let resp = QueryResponse {
+            generation: query_gen,
+            mode: routed_mode.clone(),
+            routed_query: (routed_mode != mode).then_some(effective_q),
+            is_empty_query,
+            favorite_count,
+            suggestion_count,
+            results,
+        };
+        apply_query_response(rt, ui, &win.as_weak(), resp);
+    }
+
+    fn assert_fixed_size(win: &AppWindow, host: &WindowHost, stage: &str) {
+        assert_eq!(win.get_window_width(), 750.0, "window_width drifted at {stage}");
+        assert_eq!(win.get_window_height(), 475.0, "window_height drifted at {stage}");
+        assert_eq!(host.launcher_size(), (750, 475), "host launcher_size drifted at {stage}");
+    }
+
+    #[test]
+    #[ignore]
+    fn render_visual_verification_snapshots() {
+        let out_dir = std::env::var_os("WINCAST_SNAPSHOT_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("wincast_visual_snapshots"));
+        std::fs::create_dir_all(&out_dir).expect("create snapshot dir");
+
+        let temp_base =
+            std::env::temp_dir().join(format!("wincast_vis_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_base);
+        std::fs::create_dir_all(&temp_base).unwrap();
+
+        // Index the repository itself (src + root Cargo.toml/DESIGN.md) for clean, PII-free previews.
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock_ms = Rc::new(Cell::new(0u64));
+        slint::platform::set_platform(Box::new(SnapshotPlatform {
+            window: sw.clone(),
+            clock_ms: clock_ms.clone(),
+        }))
+        .expect("set software platform");
+
+        let storage = Storage::open_in_memory().unwrap();
+        let _ = storage.upsert_hotkey(&crate::core::types::HotkeyBinding {
+            id: "100".into(),
+            target_type: "command".into(),
+            target_id: "mode:clipboard".into(),
+            modifiers: 0x4001,
+            vk: 0x56,
+            display: "Alt+V".into(),
+        });
+        let _ = storage.upsert_hotkey(&crate::core::types::HotkeyBinding {
+            id: "101".into(),
+            target_type: "window".into(),
+            target_id: "wm:left_half".into(),
+            modifiers: 0x4003,
+            vk: 0x25,
+            display: "Ctrl+Alt+Left".into(),
+        });
+
+        let mut settings = AppSettings {
+            favorites: vec!["mode:files".into(), "mode:clipboard".into()],
+            disabled_providers: vec!["windows_open".into()],
+            ..AppSettings::default()
+        };
+        settings.aliases.insert("mode:files".into(), "f".into());
+        settings.aliases.insert("mode:ai_chat".into(), "ai".into());
+
+        let file_index = Arc::new(FileIndexManager::start_for_roots(
+            temp_base.join("idx.bin"),
+            vec![repo_root.join("src"), repo_root.join("ui")],
+        ));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let (hits, _) = file_index.search("app.slint", 5, || false);
+            if !hits.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let storage = Arc::new(Mutex::new(storage));
+        let apps = Arc::new(AppsProvider::new());
+        let open_windows = Arc::new(OpenWindowsProvider::new());
+        let ai_config = Arc::new(RwLock::new(ai_config_from_settings(&settings)));
+        let providers: Vec<Arc<dyn Provider>> = vec![
+            Arc::new(CalculatorProvider::new(Arc::clone(&storage))),
+            Arc::new(UtilitiesProvider::new()),
+            apps.clone(),
+            open_windows.clone(),
+            Arc::new(WindowCommandsProvider::new()),
+            Arc::new(QuicklinksSnippetsProvider::new(Arc::clone(&storage))),
+            Arc::new(ClipboardProvider::new(Arc::clone(&storage))),
+            Arc::new(FilesSearchProvider::new(Arc::clone(&file_index))),
+            Arc::new(SystemCommandsProvider::new(None, None)),
+            Arc::new(ScriptCommandsProvider::new(Vec::new())),
+            Arc::new(AiChatProvider::new_shared(Arc::clone(&ai_config))),
+        ];
+        let engine = Arc::new(SearchEngine::new(providers, Arc::clone(&storage)));
+        let host = Arc::new(WindowHost::new(0));
+        host.set_launcher_size(750, 475);
+
+        let rt = Arc::new(SharedRuntime {
+            storage,
+            settings: RwLock::new(settings.clone()),
+            engine,
+            host,
+            icons: Arc::new(IconLoader::start(temp_base.join("icons"))),
+            apps,
+            open_windows,
+            file_index,
+            ext_host: Arc::new(ExtensionHost::default()),
+            ai_config,
+            ai_stream: Mutex::new(None),
+            msg_loop: Mutex::new(None),
+            worker: Mutex::new(None),
+        });
+        let ui = Rc::new(RefCell::new(UiState::new()));
+        let app = AppWindow::new().expect("create AppWindow");
+        sw.set_size(PhysicalSize::new(1500, 950));
+        sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+
+        apply_settings_to_runtime(&rt, &app, &settings, true);
+        app.set_settings_state(build_ui_settings_state(&rt, ""));
+        app.set_is_open(true);
+        app.show().expect("show software window");
+
+        const DARK_BG: [u8; 3] = [0x1B, 0x1E, 0x26];
+        const LIGHT_BG: [u8; 3] = [0xE6, 0xEA, 0xF0];
+
+        // Pre-warm shell icons for indexed source files.
+        for path in [repo_root.join("src\\main.rs"), repo_root.join("ui\\app.slint")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.icons.request(
+                path.to_string_lossy().to_string(),
+                Box::new(move |_| {
+                    let _ = tx.send(());
+                }),
+            );
+            let _ = rx.recv_timeout(Duration::from_millis(400));
+        }
+
+        // 1. Hero Root Search (Dark): Raycast-style Favorites + Commands
+        app.set_query(SharedString::new());
+        run_sync_query(&rt, &ui, &app, "");
+        assert_fixed_size(&app, &rt.host, "root_search_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("root-search-dark.png"), DARK_BG);
+
+        // 2. Search Files (Dark): Back button, filter chip, split list + code preview + metadata table
+        ui.borrow_mut().mode = ViewMode::Files;
+        app.set_query(SharedString::from("app.slint"));
+        run_sync_query(&rt, &ui, &app, "app.slint");
+        assert_fixed_size(&app, &rt.host, "search_files_dark");
+        assert!(app.get_is_split_mode());
+        assert!(app.get_show_preview());
+        render_shot(&sw, &clock_ms, &out_dir.join("search-files-dark.png"), DARK_BG);
+
+        // 3. Action Panel (Dark)
+        app.set_action_panel_open(true);
+        filter_actions(&ui, &app, "");
+        assert_fixed_size(&app, &rt.host, "action_panel_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("action-panel-dark.png"), DARK_BG);
+        app.set_action_panel_open(false);
+
+        // 4. Settings: Hotkeys & Favorites + Shortcuts (Dark)
+        open_settings_view(&rt, &app);
+        app.set_settings_tab(2);
+        assert_fixed_size(&app, &rt.host, "settings_hotkeys_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("settings-hotkeys-dark.png"), DARK_BG);
+
+        app.set_settings_tab(3);
+        assert_fixed_size(&app, &rt.host, "settings_shortcuts_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("settings-shortcuts-dark.png"), DARK_BG);
+
+        // 5. Light Mode: Settings Appearance + Search Files
+        {
+            let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
+            s.theme_mode = ThemeMode::Light;
+        }
+        app.set_dark_mode(false);
+        let mut st = build_ui_settings_state(&rt, "");
+        st.theme_mode = 2;
+        app.set_settings_state(st);
+        app.set_settings_tab(1);
+        assert_fixed_size(&app, &rt.host, "settings_appearance_light");
+        render_shot(&sw, &clock_ms, &out_dir.join("settings-appearance-light.png"), LIGHT_BG);
+
+        close_settings_view(&rt, &app);
+        assert_fixed_size(&app, &rt.host, "search_files_light");
+        render_shot(&sw, &clock_ms, &out_dir.join("search-files-light.png"), LIGHT_BG);
+
+        rt.file_index.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+}

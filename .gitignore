@@ -1,0 +1,11 @@
+/target
+*.db-wal
+*.db-shm
+*.db
+.env
+.env.*
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,0 +1,247 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, UiMetaRow } from "../theme.slint";
+
+export component PreviewPane inherits Rectangle {
+    in property <string> preview_title: "";
+    in property <string> preview_text: "";
+    in property <image> preview_image;
+    in property <bool> has_preview_image: false;
+    in property <bool> preview_loading: false;
+    in property <bool> preview_is_code: false;
+    in property <[UiMetaRow]> preview_meta;
+
+    callback copy_preview_clicked();
+
+    min-width: 240px;
+    background: Theme.surface_subtle;
+    clip: true;
+
+    // Crisp 1px vertical separator from ResultList (terminates cleanly at FooterBar divider)
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.divider;
+    }
+
+    VerticalLayout {
+        padding-left: 1px;
+        spacing: 0px;
+
+        // Fixed-height header with Copy action & reserved loading slot
+        Rectangle {
+            height: 36px;
+            background: transparent;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 10px;
+                spacing: 8px;
+                alignment: stretch;
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.preview_title != "" ? root.preview_title : "Inspector";
+                    font-family: Theme.font_sans;
+                    font-size: Theme.font_body;
+                    font-weight: 600;
+                    color: Theme.text_secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.preview_text != "" && !root.preview_loading: Rectangle {
+                    width: copy_txt.preferred-width + 14px;
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_pill;
+                    background: copy_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg;
+                    border-width: 1px;
+                    border-color: Theme.badge_border;
+
+                    copy_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "Copy";
+                        font-family: Theme.font_sans;
+                        font-size: 10.5px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    copy_touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.copy_preview_clicked(); }
+                    }
+                }
+
+                if root.preview_loading: Rectangle {
+                    width: 58px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_pill;
+                    background: Theme.accent_soft_bg;
+                    border-width: 1px;
+                    border-color: Theme.accent_border;
+                    clip: true;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "Loading";
+                        font-family: Theme.font_mono;
+                        font-size: 9.5px;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        y: parent.height - 2px;
+                        height: 2px;
+                        width: 22px;
+                        x: -22px + (parent.width + 22px) * (Math.mod(animation-tick() / 1ms, 900) / 900);
+                        background: Theme.accent;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+        }
+
+        // Scrollable inspector body: top visual/text/code preview + bottom metadata key-value table
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 12px;
+                alignment: start;
+
+                if root.has_preview_image: Rectangle {
+                    height: 184px;
+                    border-radius: Theme.radius_row;
+                    background: Theme.preview_media_bg;
+                    border-width: 1px;
+                    border-color: Theme.badge_border;
+                    clip: true;
+
+                    Image {
+                        x: 8px;
+                        y: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height - 16px;
+                        source: root.preview_image;
+                        image-fit: contain;
+                    }
+                }
+
+                if root.preview_text != "" && root.preview_is_code: Rectangle {
+                    border-radius: Theme.radius_row;
+                    background: Theme.surface_card;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+
+                    VerticalLayout {
+                        padding: 10px;
+
+                        Text {
+                            text: root.preview_text;
+                            font-family: Theme.font_mono;
+                            font-size: 11.5px;
+                            color: Theme.text_primary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.preview_text != "" && !root.preview_is_code: Text {
+                    text: root.preview_text;
+                    font-family: root.has_preview_image ? Theme.font_mono : Theme.font_sans;
+                    font-size: root.has_preview_image ? Theme.font_caption : 12.5px;
+                    color: root.has_preview_image ? Theme.text_secondary : Theme.text_primary;
+                    horizontal-alignment: root.has_preview_image ? center : left;
+                    wrap: word-wrap;
+                }
+
+                if root.preview_meta.length > 0: VerticalLayout {
+                    spacing: 0px;
+
+                    Text {
+                        text: "Information";
+                        font-family: Theme.font_sans;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.text_muted;
+                    }
+
+                    Rectangle { height: 6px; background: transparent; }
+
+                    for row in root.preview_meta: VerticalLayout {
+                        spacing: 0px;
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+
+                        HorizontalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 10px;
+                            alignment: stretch;
+
+                            Text {
+                                width: 68px;
+                                text: row.label;
+                                font-family: Theme.font_sans;
+                                font-size: 11.5px;
+                                color: Theme.text_muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: row.value;
+                                font-family: Theme.font_sans;
+                                font-size: 11.5px;
+                                color: Theme.text_primary;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                if !root.has_preview_image && root.preview_text == "" && root.preview_meta.length == 0 && !root.preview_loading: VerticalLayout {
+                    padding-top: 32px;
+                    alignment: center;
+
+                    Text {
+                        text: "Select an item to inspect its details.";
+                        font-family: Theme.font_sans;
+                        font-size: Theme.font_body;
+                        color: Theme.text_muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

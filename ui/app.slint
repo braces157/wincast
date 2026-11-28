@@ -1,0 +1,542 @@
+import {
+    Theme, UiResultItem, UiActionItem, UiMetaRow, UiSettingsState,
+    UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem, UiSnippetItem,
+} from "theme.slint";
+import { SearchBar } from "components/search_bar.slint";
+import { ResultList } from "components/result_list.slint";
+import { PreviewPane } from "components/preview_pane.slint";
+import { ActionPanel } from "components/action_panel.slint";
+import { FooterBar } from "components/footer_bar.slint";
+import { SettingsView } from "components/settings_view.slint";
+
+export {
+    UiResultItem, UiActionItem, UiMetaRow, UiSettingsState,
+    UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem, UiSnippetItem,
+}
+
+export component AppWindow inherits Window {
+    title: "Wincast";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: Theme.font_sans;
+
+    // Fixed window dimensions controlled solely by user Settings preset (zero jumps)
+    in property <length> window_width: 750px;
+    in property <length> window_height: 475px;
+    preferred-width: root.window_width;
+    preferred-height: root.window_height;
+    min-width: 680px;
+    min-height: 400px;
+
+    in property <bool> dark_mode: true;
+    in property <int> surface_opacity_mode: 1;
+    in-out property <bool> is_open: false;
+    in-out property <string> query;
+    in property <string> mode_label: "";
+    in property <string> folder_scope_label: "";
+    in property <string> placeholder_text: "Search apps, windows, files, commands...";
+    in property <bool> is_loading: false;
+    in property <bool> show_quick_ai_hint: true;
+    in property <bool> show_file_filter: false;
+    in property <string> file_filter_label: "All";
+    in property <[UiResultItem]> results;
+    in-out property <int> selected_index: 0;
+    in property <bool> is_split_mode: false;
+    in property <bool> show_preview: false;
+    in property <string> preview_title: "";
+    in property <string> preview_text: "";
+    in property <image> preview_image;
+    in property <bool> has_preview_image: false;
+    in property <bool> preview_loading: false;
+    in property <bool> preview_is_code: false;
+    in property <[UiMetaRow]> preview_meta;
+    in-out property <bool> action_panel_open: false;
+    in-out property <string> action_filter: "";
+    in property <[UiActionItem]> actions;
+    in-out property <int> selected_action_index: 0;
+    in property <string> primary_action_label: "Open";
+    in property <string> toast_message: "";
+    in property <bool> toast_is_warning: false;
+    in property <string> empty_hint: "Type to search apps, calculate math, or press Ctrl+K for actions";
+
+    // In-app Settings view state
+    in-out property <bool> settings_open: false;
+    in-out property <int> settings_tab: 0;
+    in property <string> settings_status: "";
+    in-out property <UiSettingsState> settings_state;
+    in-out property <string> recording_keybind: "";
+    in property <[UiFavoriteItem]> settings_favorites;
+    in property <[UiGlobalHotkeyItem]> settings_global_hotkeys;
+    in property <[UiAliasItem]> settings_aliases;
+    in property <[UiQuicklinkItem]> settings_quicklinks;
+    in property <[UiSnippetItem]> settings_snippets;
+    in property <string> pending_hotkey_title: "";
+    in-out property <string> pending_alias_item_id: "";
+    in-out property <string> pending_alias_title: "";
+
+    // Core launcher callbacks
+    callback query_changed(string);
+    callback activate_selected();
+    callback execute_action(string);
+    callback select_index(int);
+    callback toggle_action_panel();
+    callback action_filter_changed(string);
+    callback escape_pressed();
+    callback back_clicked();
+    callback pop_folder_scope();
+    callback tab_pressed();
+    callback cycle_file_filter();
+    callback copy_preview_clicked();
+    callback fallback_search_files();
+    callback fallback_ask_ai();
+    callback trigger_action_shortcut(string);
+    callback dispatch_key_chord(string) -> bool;
+    callback focus_search_input();
+
+    // Settings callbacks
+    callback toggle_settings();
+    callback open_settings();
+    callback settings_changed(UiSettingsState);
+    callback settings_record_keybind(string, string);
+    callback settings_reset_keybind(string);
+    callback settings_remove_favorite(string);
+    callback settings_remove_global_hotkey(string);
+    callback settings_save_alias(string, string);
+    callback settings_remove_alias(string);
+    callback settings_cancel_pending_alias();
+    callback settings_add_quicklink(string, string, string);
+    callback settings_delete_quicklink(string);
+    callback settings_add_snippet(string, string, string);
+    callback settings_delete_snippet(string);
+    callback settings_rebuild_file_index();
+    callback settings_toggle_ntfs_service();
+    callback settings_save_index_paths(string, string);
+    callback settings_refresh_apps();
+    callback settings_save_ai_config(int, string, string, string);
+    callback settings_save_ai_api_key(string);
+    callback settings_clear_ai_api_key();
+    callback settings_open_data_folder();
+    callback settings_clear_clipboard();
+    callback settings_reset_frecency();
+
+    public function focus_input() {
+        search_bar.focus_input();
+    }
+
+    public function focus_and_select_all() {
+        search_bar.focus_and_select_all();
+    }
+
+    public function sync_settings_drafts() {
+        settings_view.sync_drafts();
+    }
+
+    init => {
+        Theme.dark_mode = root.dark_mode;
+        Theme.surface_opacity_mode = root.surface_opacity_mode;
+    }
+
+    changed dark_mode => {
+        Theme.dark_mode = root.dark_mode;
+    }
+
+    changed surface_opacity_mode => {
+        Theme.surface_opacity_mode = root.surface_opacity_mode;
+    }
+
+    changed action_panel_open => {
+        if (root.action_panel_open) {
+            action_panel.focus_filter();
+        } else if (!root.settings_open) {
+            search_bar.focus_input();
+        }
+    }
+
+    changed settings_open => {
+        if (root.settings_open) {
+            settings_view.sync_drafts();
+            key_scope.focus();
+        } else {
+            root.recording_keybind = "";
+            search_bar.focus_input();
+        }
+    }
+
+    changed recording_keybind => {
+        if (root.recording_keybind != "") {
+            key_scope.focus();
+        }
+    }
+
+    pure function is_modifier_key(t: string) -> bool {
+        return t == Key.Shift || t == Key.ShiftR
+            || t == Key.Control || t == Key.ControlR
+            || t == Key.Alt || t == Key.AltGr
+            || t == Key.Meta || t == Key.MetaR
+            || t == Key.CapsLock;
+    }
+
+    pure function key_name_from_text(t: string) -> string {
+        // Slint encodes Shift/Control/Alt/Meta/CapsLock in \u{0010}..\u{0018}; never treat them as letters.
+        if (root.is_modifier_key(t)) { return ""; }
+        if (t == Key.Return) { return "return"; }
+        if (t == Key.Delete) { return "delete"; }
+        if (t == Key.Backspace) { return "backspace"; }
+        if (t == Key.Tab || t == Key.Backtab) { return "tab"; }
+        if (t == Key.Space || t == " ") { return "space"; }
+        if (t == Key.Insert) { return "insert"; }
+        if (t == Key.Home) { return "home"; }
+        if (t == Key.End) { return "end"; }
+        if (t == Key.F1) { return "f1"; }
+        if (t == Key.F2) { return "f2"; }
+        if (t == Key.F3) { return "f3"; }
+        if (t == Key.F4) { return "f4"; }
+        if (t == Key.F5) { return "f5"; }
+        if (t == Key.F6) { return "f6"; }
+        if (t == Key.F7) { return "f7"; }
+        if (t == Key.F8) { return "f8"; }
+        if (t == Key.F9) { return "f9"; }
+        if (t == Key.F10) { return "f10"; }
+        if (t == Key.F11) { return "f11"; }
+        if (t == Key.F12) { return "f12"; }
+        if (t == Key.UpArrow) { return "up"; }
+        if (t == Key.DownArrow) { return "down"; }
+        if (t == Key.LeftArrow) { return "left"; }
+        if (t == Key.RightArrow) { return "right"; }
+        if (t == "a" || t == "A") { return "a"; }
+        if (t == "b" || t == "B") { return "b"; }
+        if (t == "c" || t == "C") { return "c"; }
+        if (t == "d" || t == "D") { return "d"; }
+        if (t == "e" || t == "E") { return "e"; }
+        if (t == "f" || t == "F") { return "f"; }
+        if (t == "g" || t == "G") { return "g"; }
+        if (t == "h" || t == "H") { return "h"; }
+        if (t == "i" || t == "I") { return "i"; }
+        if (t == "j" || t == "J") { return "j"; }
+        if (t == "k" || t == "K") { return "k"; }
+        if (t == "l" || t == "L") { return "l"; }
+        if (t == "m" || t == "M") { return "m"; }
+        if (t == "n" || t == "N") { return "n"; }
+        if (t == "o" || t == "O") { return "o"; }
+        if (t == "p" || t == "P") { return "p"; }
+        if (t == "q" || t == "Q") { return "q"; }
+        if (t == "r" || t == "R") { return "r"; }
+        if (t == "s" || t == "S") { return "s"; }
+        if (t == "t" || t == "T") { return "t"; }
+        if (t == "u" || t == "U") { return "u"; }
+        if (t == "v" || t == "V") { return "v"; }
+        if (t == "w" || t == "W") { return "w"; }
+        if (t == "x" || t == "X") { return "x"; }
+        if (t == "y" || t == "Y") { return "y"; }
+        if (t == "z" || t == "Z") { return "z"; }
+        if (t == "0" || t == "1" || t == "2" || t == "3" || t == "4"
+            || t == "5" || t == "6" || t == "7" || t == "8" || t == "9"
+            || t == "," || t == "." || t == "/" || t == ";" || t == "'"
+            || t == "[" || t == "]" || t == "-" || t == "=" || t == "`" || t == "\\") {
+            return t;
+        }
+        return "";
+    }
+
+    pure function format_key_chord(event: KeyEvent) -> string {
+        let key = root.key_name_from_text(event.text);
+        if (key == "") { return ""; }
+        let is_standalone = key == "tab" || key == "delete" || key == "insert" || key == "home" || key == "end"
+            || key == "f1" || key == "f2" || key == "f3" || key == "f4"
+            || key == "f5" || key == "f6" || key == "f7" || key == "f8"
+            || key == "f9" || key == "f10" || key == "f11" || key == "f12";
+        let has_shift = event.modifiers.shift || event.text == Key.Backtab;
+        let is_shift_enter = has_shift && key == "return";
+        if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta && !is_standalone && !is_shift_enter) {
+            return "";
+        }
+        return (event.modifiers.control ? "ctrl+" : "")
+            + (event.modifiers.alt ? "alt+" : "")
+            + (has_shift ? "shift+" : "")
+            + (event.modifiers.meta ? "meta+" : "")
+            + key;
+    }
+
+    // Root keyboard router intercepts navigation & custom keybinds before child TextInputs
+    key_scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        capture-key-pressed(event) => {
+            // Live keybind recorder inside Settings -> Shortcuts
+            if (root.settings_open && root.recording_keybind != "") {
+                // Ignore lone modifier presses so holding Ctrl/Alt/Shift waits for the target key
+                if (root.is_modifier_key(event.text)) {
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.recording_keybind = "";
+                    return accept;
+                }
+                if (event.text == Key.Backspace && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift) {
+                    root.settings_reset_keybind(root.recording_keybind);
+                    root.recording_keybind = "";
+                    return accept;
+                }
+                let recorded = root.format_key_chord(event);
+                if (recorded != "") {
+                    root.settings_record_keybind(root.recording_keybind, recorded);
+                    root.recording_keybind = "";
+                } else {
+                    root.settings_record_keybind(root.recording_keybind, "");
+                }
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                root.escape_pressed();
+                return accept;
+            }
+            // Route custom/configurable keybinds dynamically (works for open_settings inside Settings too)
+            let chord = root.format_key_chord(event);
+            if (chord != "" && root.dispatch_key_chord(chord)) {
+                return accept;
+            }
+            // Keyboard scroll inside Settings without hijacking text inputs
+            if (root.settings_open) {
+                if (event.text == Key.PageDown) {
+                    settings_view.scroll_by(180px);
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    settings_view.scroll_by(-180px);
+                    return accept;
+                }
+                return reject;
+            }
+            if (event.text == Key.Backspace && !root.action_panel_open && root.query == "" && (root.folder_scope_label != "" || root.mode_label != "")) {
+                if (root.folder_scope_label != "") {
+                    root.pop_folder_scope();
+                } else {
+                    root.back_clicked();
+                }
+                return accept;
+            }
+            if (event.text == Key.Tab) {
+                root.tab_pressed();
+                return accept;
+            }
+            if (event.text == Key.PageUp && !root.action_panel_open && root.results.length > 0) {
+                root.selected_index = max(0, root.selected_index - 5);
+                root.select_index(root.selected_index);
+                return accept;
+            }
+            if (event.text == Key.PageDown && !root.action_panel_open && root.results.length > 0) {
+                root.selected_index = min(root.results.length - 1, root.selected_index + 5);
+                root.select_index(root.selected_index);
+                return accept;
+            }
+            if (event.modifiers.alt && !root.action_panel_open && root.results.length > 0) {
+                let quick = event.text == "1" ? 0 : event.text == "2" ? 1 : event.text == "3" ? 2
+                    : event.text == "4" ? 3 : event.text == "5" ? 4 : event.text == "6" ? 5
+                    : event.text == "7" ? 6 : event.text == "8" ? 7 : event.text == "9" ? 8 : -1;
+                if (quick >= 0 && quick < root.results.length) {
+                    root.selected_index = quick;
+                    root.select_index(quick);
+                    root.activate_selected();
+                    return accept;
+                }
+            }
+            if (event.text == Key.UpArrow || (event.modifiers.control && !event.modifiers.shift && (event.text == "p" || event.text == "P"))) {
+                if (root.action_panel_open) {
+                    if (root.actions.length > 0) {
+                        root.selected_action_index = root.selected_action_index > 0
+                            ? root.selected_action_index - 1
+                            : root.actions.length - 1;
+                    }
+                } else if (root.results.length > 0) {
+                    root.selected_index = root.selected_index > 0
+                        ? root.selected_index - 1
+                        : root.results.length - 1;
+                    root.select_index(root.selected_index);
+                }
+                return accept;
+            }
+            if (event.text == Key.DownArrow || (event.modifiers.control && !event.modifiers.shift && (event.text == "n" || event.text == "N"))) {
+                if (root.action_panel_open) {
+                    if (root.actions.length > 0) {
+                        root.selected_action_index = root.selected_action_index + 1 < root.actions.length
+                            ? root.selected_action_index + 1
+                            : 0;
+                    }
+                } else if (root.results.length > 0) {
+                    root.selected_index = root.selected_index + 1 < root.results.length
+                        ? root.selected_index + 1
+                        : 0;
+                    root.select_index(root.selected_index);
+                }
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (root.action_panel_open) {
+                    if (root.actions.length > 0 && root.selected_action_index >= 0 && root.selected_action_index < root.actions.length) {
+                        root.execute_action(root.actions[root.selected_action_index].id);
+                    }
+                } else {
+                    root.activate_selected();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        // Translucent Acrylic shell with Raycast cubic-bezier(.23, 1, .32, 1) motion
+        shell := Rectangle {
+            x: 0px;
+            y: root.is_open ? 0px : 6px;
+            width: 100%;
+            height: 100%;
+            opacity: root.is_open ? 1.0 : 0.0;
+            border-radius: Theme.radius_window;
+            background: Theme.surface_window;
+            border-width: 1px;
+            border-color: Theme.border_window;
+            clip: true;
+
+            animate opacity { duration: 135ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
+            animate y { duration: 150ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
+
+            // Main launcher surface
+            VerticalLayout {
+                visible: !root.settings_open;
+                width: 100%;
+                height: 100%;
+                spacing: 0px;
+
+                search_bar := SearchBar {
+                    query <=> root.query;
+                    mode_label: root.mode_label;
+                    folder_scope_label: root.folder_scope_label;
+                    placeholder_text: root.placeholder_text;
+                    is_loading: root.is_loading;
+                    show_quick_ai_hint: root.show_quick_ai_hint;
+                    show_quick_ai_tab_cap: root.settings_state.kb_toggle_actions != "Tab"
+                        && root.settings_state.kb_open_settings != "Tab"
+                        && root.settings_state.kb_run_admin != "Tab"
+                        && root.settings_state.kb_reveal_in_explorer != "Tab";
+                    show_file_filter: root.show_file_filter;
+                    file_filter_label: root.file_filter_label;
+                    query_changed(text) => { root.query_changed(text); }
+                    escape_pressed => { root.escape_pressed(); }
+                    back_clicked => { root.back_clicked(); }
+                    pop_folder_scope => { root.pop_folder_scope(); }
+                    quick_ai_clicked => { root.tab_pressed(); }
+                    cycle_file_filter => { root.cycle_file_filter(); }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: 0px;
+
+                        ResultList {
+                            horizontal-stretch: 1;
+                            min-width: 280px;
+                            results: root.results;
+                            selected_index <=> root.selected_index;
+                            empty_hint: root.empty_hint;
+                            mode_label: root.mode_label;
+                            query: root.query;
+                            select_index(idx) => { root.select_index(idx); }
+                            activate_selected => { root.activate_selected(); }
+                            fallback_search_files => { root.fallback_search_files(); }
+                            fallback_ask_ai => { root.fallback_ask_ai(); }
+                        }
+
+                        // Persistent 48% split inspector in split modes (never shown in Root Search)
+                        if root.is_split_mode: PreviewPane {
+                            width: parent.width * 0.48;
+                            preview_title: root.preview_title;
+                            preview_text: root.preview_text;
+                            preview_image: root.preview_image;
+                            has_preview_image: root.has_preview_image;
+                            preview_loading: root.preview_loading;
+                            preview_is_code: root.preview_is_code;
+                            preview_meta: root.preview_meta;
+                            copy_preview_clicked => { root.copy_preview_clicked(); }
+                        }
+                    }
+                }
+
+                FooterBar {
+                    mode_label: root.mode_label;
+                    primary_action_label: root.primary_action_label;
+                    toast_message: root.toast_message;
+                    toast_is_warning: root.toast_is_warning;
+                    action_panel_open: root.action_panel_open;
+                    has_selection: root.results.length > 0;
+                    actions_shortcut: root.settings_state.kb_toggle_actions;
+                    settings_shortcut: root.settings_state.kb_open_settings;
+                    activate_selected => { root.activate_selected(); }
+                    toggle_action_panel => { root.toggle_action_panel(); }
+                    open_settings => { root.open_settings(); }
+                }
+            }
+
+            // In-app Settings view inside the exact same fixed window (zero jump)
+            settings_view := SettingsView {
+                visible: root.settings_open;
+                width: 100%;
+                height: 100%;
+                active_tab <=> root.settings_tab;
+                state <=> root.settings_state;
+                status_text: root.settings_status;
+                recording_keybind <=> root.recording_keybind;
+                favorites: root.settings_favorites;
+                global_hotkeys: root.settings_global_hotkeys;
+                aliases: root.settings_aliases;
+                quicklinks: root.settings_quicklinks;
+                snippets: root.settings_snippets;
+                pending_hotkey_title: root.pending_hotkey_title;
+                pending_alias_item_id <=> root.pending_alias_item_id;
+                pending_alias_title <=> root.pending_alias_title;
+                back_clicked => { root.toggle_settings(); }
+                state_changed(s) => { root.settings_changed(s); }
+                reset_keybind(id) => { root.settings_reset_keybind(id); }
+                remove_favorite(id) => { root.settings_remove_favorite(id); }
+                remove_global_hotkey(id) => { root.settings_remove_global_hotkey(id); }
+                save_alias(id, al) => { root.settings_save_alias(id, al); }
+                remove_alias(id) => { root.settings_remove_alias(id); }
+                cancel_pending_alias => { root.settings_cancel_pending_alias(); }
+                add_quicklink(n, k, t) => { root.settings_add_quicklink(n, k, t); }
+                delete_quicklink(id) => { root.settings_delete_quicklink(id); }
+                add_snippet(n, k, b) => { root.settings_add_snippet(n, k, b); }
+                delete_snippet(id) => { root.settings_delete_snippet(id); }
+                rebuild_file_index => { root.settings_rebuild_file_index(); }
+                toggle_ntfs_service => { root.settings_toggle_ntfs_service(); }
+                save_index_paths(inc, exc) => { root.settings_save_index_paths(inc, exc); }
+                refresh_apps => { root.settings_refresh_apps(); }
+                save_ai_config(prov, model, url, prompt) => { root.settings_save_ai_config(prov, model, url, prompt); }
+                save_ai_api_key(k) => { root.settings_save_ai_api_key(k); }
+                clear_ai_api_key => { root.settings_clear_ai_api_key(); }
+                open_data_folder => { root.settings_open_data_folder(); }
+                clear_clipboard => { root.settings_clear_clipboard(); }
+                reset_frecency => { root.settings_reset_frecency(); }
+            }
+
+            // Action panel overlay anchored cleanly above docked FooterBar
+            action_panel := ActionPanel {
+                is_open: root.action_panel_open && !root.settings_open;
+                x: 0px;
+                y: Theme.search_bar_height;
+                width: parent.width;
+                height: max(0px, parent.height - Theme.search_bar_height - Theme.footer_bar_height);
+                actions: root.actions;
+                selected_action_index <=> root.selected_action_index;
+                action_filter <=> root.action_filter;
+                action_filter_changed(text) => { root.action_filter_changed(text); }
+                execute_action(id) => { root.execute_action(id); }
+                close_requested => { root.toggle_action_panel(); }
+            }
+        }
+    }
+}
