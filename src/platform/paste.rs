@@ -297,9 +297,11 @@ fn png_bytes_to_dibv5(png_bytes: &[u8]) -> Result<Vec<u8>> {
     let raw = &buf[..info.buffer_size()];
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
-        png::ColorType::Rgb => raw.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Rgb => {
+            raw.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+        }
         png::ColorType::GrayscaleAlpha => {
-            raw.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
+            raw.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
         }
         png::ColorType::Grayscale => raw.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         other => return Err(anyhow!("unsupported PNG color type: {other:?}")),
@@ -332,7 +334,7 @@ fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         )
     };
     out.extend_from_slice(hdr);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     out

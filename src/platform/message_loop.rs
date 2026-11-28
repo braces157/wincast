@@ -423,8 +423,10 @@ fn read_clipboard_update(fmts: &ClipFormats) -> Option<PlatformEvent> {
     if is_format_present(CF_UNICODETEXT.0 as u32) {
         let raw = read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES)?;
         let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .take_while(|&c| c != 0)
             .collect();
         let text = String::from_utf16_lossy(&units);

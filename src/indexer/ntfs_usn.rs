@@ -300,8 +300,10 @@ pub fn parse_usn_records_v2(buf: &[u8]) -> Vec<UsnRecord> {
             let end = start.saturating_add(name_len);
             if end <= off + rec_len {
                 let units: Vec<u16> = buf[start..end]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 out.push(UsnRecord {
                     frn,

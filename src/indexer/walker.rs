@@ -631,8 +631,10 @@ pub fn parse_notify_buffer(buf: &[u8]) -> Vec<(u32, String)> {
             break;
         }
         let units: Vec<u16> = buf[name_start..name_end]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         out.push((action, String::from_utf16_lossy(&units)));
         if next_entry == 0 {

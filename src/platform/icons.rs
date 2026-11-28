@@ -217,13 +217,13 @@ fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<RgbaIcon> {
 fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
     let mut any_alpha = false;
     let mut any_rgb = false;
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         any_alpha |= px[3] != 0;
         any_rgb |= (px[0] | px[1] | px[2]) != 0;
     }
     if !any_alpha && any_rgb {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
