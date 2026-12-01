@@ -1,15 +1,15 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAKED,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
@@ -78,6 +78,7 @@ pub enum BackdropMode {
 pub struct WindowHost {
     launcher_hwnd: AtomicIsize,
     previous_hwnd: AtomicIsize,
+    current_dpi: AtomicU32,
     logical_open: AtomicBool,
     pause_blur_hide: AtomicBool,
     fixed_size: Mutex<(i32, i32)>,
@@ -91,6 +92,7 @@ impl WindowHost {
         Self {
             launcher_hwnd: AtomicIsize::new(launcher_hwnd),
             previous_hwnd: AtomicIsize::new(0),
+            current_dpi: AtomicU32::new(0),
             logical_open: AtomicBool::new(false),
             pause_blur_hide: AtomicBool::new(false),
             fixed_size: Mutex::new((DEFAULT_WIDTH, DEFAULT_HEIGHT)),
@@ -102,6 +104,24 @@ impl WindowHost {
 
     pub fn set_launcher_hwnd(&self, hwnd: isize) {
         self.launcher_hwnd.store(hwnd, Ordering::SeqCst);
+        if hwnd != 0 {
+            // SAFETY: Win32 MonitorFromWindow accepts any HWND value and falls back
+            // safely to the primary monitor with MONITOR_DEFAULTTONEAREST.
+            let hmon = unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+            let (_, dpi) = monitor_work_area_and_dpi(hmon);
+            self.current_dpi.store(dpi, Ordering::SeqCst);
+        }
+    }
+
+    pub fn set_current_dpi(&self, dpi: u32) {
+        if dpi >= 96 {
+            self.current_dpi.store(dpi, Ordering::SeqCst);
+        }
+    }
+
+    pub fn scale_factor_override(&self) -> Option<f32> {
+        let dpi = self.current_dpi.load(Ordering::SeqCst);
+        (dpi >= 96).then(|| dpi as f32 / 96.0)
     }
 
     pub fn launcher_hwnd(&self) -> isize {
@@ -219,6 +239,7 @@ impl WindowHost {
 
         let hmon = select_target_monitor(self.monitor_target(), fg, has_real_fg);
         let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
+        self.current_dpi.store(dpi, Ordering::SeqCst);
         let (logical_w, logical_h) = self.launcher_size();
         let (x, y, w, h) = compute_placed_rect(work_area, dpi, logical_w, logical_h);
 
@@ -272,6 +293,7 @@ impl WindowHost {
         let hwnd = HWND(hwnd_raw as *mut c_void);
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
+        self.current_dpi.store(dpi, Ordering::SeqCst);
         let (logical_w, logical_h) = self.launcher_size();
         let (x, y, w, h) = compute_placed_rect(work_area, dpi, logical_w, logical_h);
         unsafe {
@@ -286,6 +308,7 @@ pub fn configure_window(hwnd: isize, dark_mode: bool) {
     }
     let hwnd_win = HWND(hwnd as *mut c_void);
     let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    let border_none: u32 = DWMWA_COLOR_NONE;
     let disable_transitions = BOOL::from(true);
 
     unsafe {
@@ -294,6 +317,12 @@ pub fn configure_window(hwnd: isize, dark_mode: bool) {
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd_win,
+            DWMWA_BORDER_COLOR,
+            (&border_none as *const u32).cast(),
+            size_of::<u32>() as u32,
         );
         let _ = DwmSetWindowAttribute(
             hwnd_win,
