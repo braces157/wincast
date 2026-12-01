@@ -95,12 +95,16 @@ impl AppsProvider {
     }
 
     pub fn find_name_by_id(&self, app_id: &str) -> Option<String> {
+        self.find_entry_by_id(app_id).map(|e| e.name)
+    }
+
+    pub fn find_entry_by_id(&self, app_id: &str) -> Option<AppEntry> {
         self.entries
             .read()
             .ok()?
             .iter()
             .find(|e| e.id == app_id)
-            .map(|e| e.name.clone())
+            .cloned()
     }
 }
 

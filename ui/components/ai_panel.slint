@@ -1,0 +1,244 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, UiAiBlock } from "../theme.slint";
+import { IconBadge } from "icon_badge.slint";
+
+component AiActionChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 29px;
+    width: chip_txt.preferred-width + 20px;
+    border-radius: 7px;
+    background: c_touch.pressed
+        ? Theme.row_pressed_bg
+        : (c_touch.has-hover ? Theme.row_selected_bg : Theme.surface_card);
+    border-width: 1px;
+    border-color: c_touch.has-hover ? Theme.border_pill : Theme.divider;
+    animate background { duration: 90ms; easing: ease-out; }
+    animate border-color { duration: 90ms; easing: ease-out; }
+
+    chip_txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 12px;
+        font-weight: root.primary ? 600 : 500;
+        color: root.primary ? Theme.text_selected_primary : Theme.text_primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    c_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AiPanel inherits Rectangle {
+    in property <string> prompt: "";
+    in property <string> query: "";
+    in property <string> response: "";
+    in property <[UiAiBlock]> blocks;
+    in property <bool> is_streaming: false;
+    in property <string> model_badge: "";
+
+    callback copy_answer();
+    callback paste_answer();
+    callback regenerate();
+    callback clear_answer();
+
+    background: transparent;
+    clip: true;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // AI Header Bar
+        Rectangle {
+            height: 48px;
+            background: Theme.surface_subtle;
+
+            HorizontalLayout {
+                padding-left: 22px;
+                padding-right: 22px;
+                spacing: 10px;
+                alignment: stretch;
+
+                IconBadge {
+                    y: (parent.height - self.height) / 2;
+                    tile_size: 26px;
+                    tile_radius: 7px;
+                    icon_key: "ai";
+                }
+
+                Text {
+                    text: "Wincast AI";
+                    font-family: Theme.font_sans;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: Theme.text_selected_primary;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.is_streaming ? "· streaming response…" : "· answered";
+                    font-family: Theme.font_sans;
+                    font-size: 12px;
+                    color: root.is_streaming ? Theme.accent : Theme.text_primary;
+                    opacity: root.is_streaming ? 1.0 : 0.78;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.model_badge != "": Rectangle {
+                    width: m_txt.preferred-width + 16px;
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: Theme.surface_card;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+
+                    m_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.model_badge;
+                        font-family: Theme.font_mono;
+                        font-size: 10.5px;
+                        color: Theme.text_secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+        }
+
+        // Scrollable AI Response Canvas
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 18px;
+                padding-bottom: 22px;
+                spacing: 12px;
+                alignment: start;
+
+                // Show prompt context card ONLY if user has started typing a different follow-up
+                if root.prompt != "" && root.prompt != root.query: Rectangle {
+                    border-radius: Theme.radius_pill;
+                    background: Theme.surface_card;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+
+                        Text {
+                            text: root.prompt;
+                            font-family: Theme.font_sans;
+                            font-size: 12.5px;
+                            font-weight: 500;
+                            color: Theme.text_secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Structured prose & monospace code blocks
+                for blk in root.blocks: VerticalLayout {
+                    if blk.is_code: Rectangle {
+                        border-radius: Theme.radius_panel;
+                        background: Theme.surface_input;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+
+                            Text {
+                                text: blk.text;
+                                font-family: Theme.font_mono;
+                                font-size: 12.5px;
+                                color: Theme.dark_mode ? #CFE3FF : #1E3A8A;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if !blk.is_code: Text {
+                        text: blk.text;
+                        font-family: Theme.font_sans;
+                        font-size: 14px;
+                        color: Theme.text_primary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.blocks.length == 0 && root.response != "": Text {
+                    text: root.response;
+                    font-family: Theme.font_sans;
+                    font-size: 14px;
+                    color: Theme.text_primary;
+                    wrap: word-wrap;
+                }
+
+                if root.response == "" && root.is_streaming: Text {
+                    text: "Thinking…";
+                    font-family: Theme.font_sans;
+                    font-size: 14px;
+                    color: Theme.text_muted;
+                }
+
+                if !root.is_streaming && root.response != "": HorizontalLayout {
+                    padding-top: 6px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    AiActionChip {
+                        label: "Copy Answer";
+                        primary: true;
+                        clicked => { root.copy_answer(); }
+                    }
+
+                    AiActionChip {
+                        label: "Paste to Active App";
+                        clicked => { root.paste_answer(); }
+                    }
+
+                    AiActionChip {
+                        label: "Regenerate";
+                        clicked => { root.regenerate(); }
+                    }
+
+                    AiActionChip {
+                        label: "Clear";
+                        clicked => { root.clear_answer(); }
+                    }
+                }
+            }
+        }
+    }
+}

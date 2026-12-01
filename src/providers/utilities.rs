@@ -404,7 +404,7 @@ pub fn parse_color(raw: &str) -> Option<(u8, u8, u8)> {
     None
 }
 
-fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     let rf = r as f64 / 255.0;
     let gf = g as f64 / 255.0;
     let bf = b as f64 / 255.0;

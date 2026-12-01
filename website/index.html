@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WinCast · The keyboard-first launcher for Windows</title>
+  <meta name="description" content="WinCast is a fast, keyboard-first launcher for Windows. Open apps, find files and run commands without touching the mouse.">
+  <meta name="theme-color" content="#0D0D10">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="assets/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="nav" id="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#top" aria-label="WinCast home">
+        <img src="assets/wincast-horizontal-dark.svg" alt="WinCast" width="150" height="49" decoding="async">
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#shortcuts">Shortcuts</a>
+        <a href="#extensions">Extensions</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <a class="btn btn-sm" href="#download">Download</a>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <canvas class="field" aria-hidden="true"></canvas>
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="hero-copy">
+        <h1 class="hero-title">
+          <span class="line">Your whole PC,</span>
+          <span class="line"><span class="hk" aria-label="Alt plus Space"><span class="cap" data-cap>Alt</span><span class="cap cap-wide" data-cap>Space</span></span> away.</span>
+        </h1>
+        <p class="hero-sub">WinCast is a fast, keyboard-first launcher for Windows. Open apps, find files and run commands without touching the mouse.</p>
+        <div class="hero-cta">
+          <a class="btn" href="#download">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z" fill="currentColor"/></svg>
+            Download for Windows
+          </a>
+          <p class="hint">Free for Windows 10 and 11</p>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="desktop" id="desktop">
+          <div class="wallpaper" aria-hidden="true">
+            <div class="wall-bloom"></div>
+            <svg class="wall-mark" viewBox="0 0 256 256" overflow="visible">
+              <defs>
+                <linearGradient id="beamGrad" x1="98" y1="158" x2="900" y2="-650" gradientUnits="userSpaceOnUse">
+                  <stop offset="0" stop-color="#60CDFF" stop-opacity="0.48"/>
+                  <stop offset="0.5" stop-color="#60CDFF" stop-opacity="0.1"/>
+                  <stop offset="1" stop-color="#60CDFF" stop-opacity="0"/>
+                </linearGradient>
+                <radialGradient id="coreHalo" cx="98" cy="158" r="56" gradientUnits="userSpaceOnUse">
+                  <stop offset="0" stop-color="#60CDFF" stop-opacity="0.55"/>
+                  <stop offset="0.45" stop-color="#60CDFF" stop-opacity="0.16"/>
+                  <stop offset="1" stop-color="#60CDFF" stop-opacity="0"/>
+                </radialGradient>
+              </defs>
+              <polygon class="wall-beam" points="98,158 1830,-842 1098,-1574" fill="url(#beamGrad)"/>
+              <circle cx="98" cy="158" r="56" fill="url(#coreHalo)"/>
+              <path class="wall-pane" d="M 122.83 26 H 69 A 43 43 0 0 0 26 69 V 187 A 43 43 0 0 0 69 230 H 187 A 43 43 0 0 0 230 187 V 133.17 L 120.25 196.54 A 44.5 44.5 0 0 1 59.46 135.75 Z"/>
+              <circle class="wall-core" cx="98" cy="158" r="22"/>
+            </svg>
+          </div>
+
+          <div class="win win-a win-vscode" aria-hidden="true">
+            <div class="win-bar">
+              <span class="win-title">
+                <span class="win-app-ic" data-icon="app-vscode"></span>
+                <span>result_list.slint — wincast</span>
+              </span>
+              <span class="win-ctrls"><i>&#x2013;</i><i>&#x25A1;</i><i>&#x2715;</i></span>
+            </div>
+            <div class="vsc-body">
+              <div class="vsc-rail"><span></span><span class="on"></span><span></span><span></span></div>
+              <div class="vsc-tree">
+                <div class="vsc-node dim">WINCAST</div>
+                <div class="vsc-node">src/</div>
+                <div class="vsc-node indent">app_state.rs</div>
+                <div class="vsc-node">ui/</div>
+                <div class="vsc-node indent on">result_list.slint</div>
+                <div class="vsc-node indent">theme.slint</div>
+                <div class="vsc-node">Cargo.toml</div>
+              </div>
+              <div class="vsc-code">
+                <div class="vsc-tabs"><span class="on">result_list.slint</span><span>app_state.rs</span></div>
+                <div class="vsc-lines">
+                  <div><em class="kw">export component</em> <em class="ty">ResultList</em> {</div>
+                  <div>&nbsp;&nbsp;<em class="kw">in property</em> &lt;[UiResultItem]&gt; results;</div>
+                  <div>&nbsp;&nbsp;<em class="kw">in-out property</em> &lt;int&gt; selected_index: <em class="num">0</em>;</div>
+                  <div>&nbsp;&nbsp;list := <em class="ty">Flickable</em> {</div>
+                  <div>&nbsp;&nbsp;&nbsp;&nbsp;<em class="kw">animate</em> y { duration: <em class="num">85ms</em>; }</div>
+                  <div>&nbsp;&nbsp;&nbsp;&nbsp;<em class="kw">for</em> item[idx] <em class="kw">in</em> root.results:</div>
+                  <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<em class="ty">IconBadge</em> { icon: item.icon; }</div>
+                  <div>&nbsp;&nbsp;}</div>
+                  <div>}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="win win-b win-term" aria-hidden="true">
+            <div class="win-bar">
+              <span class="win-title">
+                <span class="win-app-ic" data-icon="app-terminal"></span>
+                <span class="term-tab">PowerShell</span>
+              </span>
+              <span class="win-ctrls"><i>&#x2013;</i><i>&#x25A1;</i><i>&#x2715;</i></span>
+            </div>
+            <div class="term-body">
+              <div><span class="t-path">PS D:\wincast&gt;</span> cargo build --release</div>
+              <div class="t-muted">&nbsp;&nbsp;&nbsp;Compiling wincast v0.2.0 (D:\wincast)</div>
+              <div class="t-ok">&nbsp;&nbsp;&nbsp;&nbsp;Finished `release` profile in 1.84s</div>
+              <div class="t-gap"><span class="t-path">PS D:\wincast&gt;</span> cargo test --quiet</div>
+              <div class="t-ok">test result: ok. 72 passed; 0 failed</div>
+              <div class="t-gap"><span class="t-path">PS D:\wincast&gt;</span> <span class="t-cur"></span></div>
+            </div>
+          </div>
+
+          <div class="desk-launcher">
+            <div class="launcher launcher-hero" data-launcher="hero" data-interactive="true"></div>
+          </div>
+
+          <div class="taskbar" aria-hidden="true">
+            <div class="tb-apps">
+              <span class="tb tb-start" data-icon="app-win11"></span>
+              <span class="tb tb-search"><span class="tb-search-ic" data-icon="ui-search"></span><span>Search</span></span>
+              <span class="tb" data-icon="app-explorer"></span>
+              <span class="tb" data-icon="app-chrome"></span>
+              <span class="tb tb-run" data-icon="app-vscode"></span>
+              <span class="tb tb-run" data-icon="app-terminal"></span>
+              <span class="tb" data-icon="app-figma"></span>
+              <span class="tb" data-icon="app-spotify"></span>
+              <span class="tb tb-on"><img src="assets/favicon.svg" alt="" width="20" height="20"></span>
+            </div>
+            <div class="tb-right">
+              <div class="tb-tray">
+                <span class="tray-ic" data-icon="ui-chevron-up"></span>
+                <span class="tray-ic" data-icon="ui-wifi"></span>
+                <span class="tray-ic" data-icon="ui-volume"></span>
+                <span class="tray-ic" data-icon="ui-battery"></span>
+              </div>
+              <div class="tb-clock"><span data-clock>1:21 PM</span><span data-date>12/1/2026</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="stage-note">Go ahead, it works. Press <kbd>/</kbd> or click the bar to try “vs”, “100 usd in eur”, “doc”, “clip”, or click any dock tile.</p>
+      </div>
+    </section>
+
+    <section class="features" id="features">
+      <div class="features-head">
+        <h2 class="sec-title">What you can do from the bar</h2>
+        <p class="features-sub">Scroll or click any workflow. Every preview below is live.</p>
+      </div>
+
+      <div class="features-grid">
+        <div class="features-steps" id="features-steps">
+          <div class="steps-rail" aria-hidden="true"><div class="steps-rail-fill" id="steps-rail-fill"></div></div>
+          <article class="step current" data-scene="launch" tabindex="0">
+            <span class="step-dot" aria-hidden="true"></span>
+            <div class="step-meta"><span class="step-num">01</span><code class="q">Alt + Space</code></div>
+            <h3>Launch anything with a live inspector</h3>
+            <p>Apps, favorites dock tiles, and commands show up instantly with frecency stats and quick actions. Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for contextual actions.</p>
+          </article>
+          <article class="step" data-scene="files" tabindex="0">
+            <span class="step-dot" aria-hidden="true"></span>
+            <div class="step-meta"><span class="step-num">02</span><code class="q">f · app.slint</code></div>
+            <h3>Find files before you finish typing</h3>
+            <p>A native NTFS drive index surfaces files in under a millisecond, paired with a live code preview and file metadata pane right inside the bar.</p>
+          </article>
+          <article class="step" data-scene="clip" tabindex="0">
+            <span class="step-dot" aria-hidden="true"></span>
+            <div class="step-meta"><span class="step-num">03</span><code class="q">Ctrl + Shift + V</code></div>
+            <h3>Get back what you copied an hour ago</h3>
+            <p>Filter clipboard history by Text, Images, Colors, or Links. Inspect HEX/RGB/HSL swatches, code snippets, and screenshots before pasting straight back.</p>
+          </article>
+          <article class="step" data-scene="snap" tabindex="0">
+            <span class="step-dot" aria-hidden="true"></span>
+            <div class="step-meta"><span class="step-num">04</span><code class="q">Ctrl + Alt + ←</code></div>
+            <h3>Put windows exactly where you want</h3>
+            <p>Snap, center, and maximize the focused window with a command or global hotkey. Hover the layouts to watch windows snap live.</p>
+          </article>
+          <article class="step" data-scene="calc" tabindex="0">
+            <span class="step-dot" aria-hidden="true"></span>
+            <div class="step-meta"><span class="step-num">05</span><code class="q">100 usd in vnd</code></div>
+            <h3>Do math, units, and multi-currency inline</h3>
+            <p>Type expressions, unit conversions, or currencies into the bar. See Hex, Binary, and multi-currency breakdowns live, then copy on Enter.</p>
+          </article>
+          <article class="step" data-scene="ai" tabindex="0">
+            <span class="step-dot" aria-hidden="true"></span>
+            <div class="step-meta"><span class="step-num">06</span><code class="q">Tab · Ask AI</code></div>
+            <h3>Ask AI without opening a browser</h3>
+            <p>Hit Tab from anywhere to stream structured answers with code blocks from OpenAI, Anthropic, Gemini, or local Ollama, then paste straight into your active app.</p>
+          </article>
+        </div>
+
+        <div class="features-stage">
+          <div class="stage-sticky">
+            <div class="stage-shell" id="feature-showcase" data-active-scene="launch">
+              <div class="stage-aura" aria-hidden="true"></div>
+              <div class="stage-viewport" id="showcase-viewport"></div>
+              <div class="stage-hud" id="showcase-hud" aria-hidden="true"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="hotkeys" id="shortcuts">
+      <div class="hotkeys-copy">
+        <h2>Every shortcut and surface is yours to tune</h2>
+        <p>Press any default shortcut to watch the matching keys light up, or click <strong>Appearance</strong> inside the Settings window to preview Mica, Acrylic, Solid, and all 6 accent themes.</p>
+      </div>
+      <div class="settings" aria-label="WinCast settings preview">
+        <div class="set-bar">
+          <span class="set-back" aria-hidden="true" data-icon="ui-chevron-left"></span>
+          <span class="set-title">Settings</span>
+          <span class="set-ctrl" aria-hidden="true"><span>&#x2013;</span><span>&#x25A1;</span><span>&#x2715;</span></span>
+        </div>
+        <div class="set-body">
+          <div class="set-nav" role="tablist" aria-label="Settings tabs">
+            <span class="set-nav-static"><i class="sn-ic" data-icon="cmd-settings"></i>General</span>
+            <button type="button" class="set-nav-btn" data-set-tab="appearance"><i class="sn-ic" data-icon="cmd-theme"></i>Appearance</button>
+            <button type="button" class="set-nav-btn on" data-set-tab="hotkeys"><i class="sn-ic" data-icon="cmd-pin"></i>Hotkeys &amp; Favs</button>
+            <span class="set-nav-static"><i class="sn-ic" data-icon="cmd-tab"></i>Shortcuts</span>
+            <span class="set-nav-static"><i class="sn-ic" data-icon="cmd-quicklinks"></i>Library</span>
+            <span class="set-nav-static"><i class="sn-ic" data-icon="cmd-files"></i>Search &amp; Files</span>
+            <span class="set-nav-static"><i class="sn-ic" data-icon="cmd-ai"></i>AI</span>
+            <span class="set-nav-static"><img class="sn-brand" src="assets/favicon.svg" alt="" width="15" height="15">About</span>
+          </div>
+          <div class="set-main" data-set-panel="hotkeys">
+            <h3>Active Global Hotkeys</h3>
+            <ul class="shortcut-list">
+              <li><span>Open Wincast</span><span class="keys"><kbd data-key="Alt">Alt</kbd><kbd data-key=" ">Space</kbd></span></li>
+              <li><span>Show actions</span><span class="keys"><kbd data-key="Control">Ctrl</kbd><kbd data-key="k">K</kbd></span></li>
+              <li><span>Clipboard history</span><span class="keys"><kbd data-key="Control">Ctrl</kbd><kbd data-key="Shift">Shift</kbd><kbd data-key="v">V</kbd></span></li>
+              <li><span>Snap window left</span><span class="keys"><kbd data-key="Control">Ctrl</kbd><kbd data-key="Alt">Alt</kbd><kbd data-key="ArrowLeft">←</kbd></span></li>
+              <li><span>Snap window right</span><span class="keys"><kbd data-key="Control">Ctrl</kbd><kbd data-key="Alt">Alt</kbd><kbd data-key="ArrowRight">→</kbd></span></li>
+              <li><span>Ask AI</span><span class="keys"><kbd data-key="Tab">Tab</kbd></span></li>
+              <li><span>Close and go back</span><span class="keys"><kbd data-key="Escape">Esc</kbd></span></li>
+            </ul>
+          </div>
+          <div class="set-main" data-set-panel="appearance" hidden>
+            <h3>Window Material</h3>
+            <div class="set-mat-grid">
+              <button type="button" class="set-mat-card active" data-material="mica">
+                <span class="set-mat-prev set-mat-mica"><i></i></span>
+                <strong>Mica</strong>
+                <span>Subtle desktop tint</span>
+              </button>
+              <button type="button" class="set-mat-card" data-material="acrylic">
+                <span class="set-mat-prev set-mat-acrylic"><i></i></span>
+                <strong>Acrylic</strong>
+                <span>Frosted translucent blur</span>
+              </button>
+              <button type="button" class="set-mat-card" data-material="solid">
+                <span class="set-mat-prev set-mat-solid"><i></i></span>
+                <strong>Solid</strong>
+                <span>Crisp opaque canvas</span>
+              </button>
+            </div>
+            <div class="set-app-row">
+              <div>
+                <strong>Accent Color</strong>
+                <span>6 curated presets for toggles and active indicators</span>
+              </div>
+              <div class="set-swatches">
+                <button type="button" class="set-swatch active" data-accent-hex="#60CDFF" style="--sw:linear-gradient(135deg,#60CDFF,#2563EB)" aria-label="Fluent Sky"></button>
+                <button type="button" class="set-swatch" data-accent-hex="#6E8BFF" style="--sw:linear-gradient(135deg,#6E8BFF,#A77BFF)" aria-label="Indigo"></button>
+                <button type="button" class="set-swatch" data-accent-hex="#B28CFF" style="--sw:linear-gradient(135deg,#B28CFF,#F472B6)" aria-label="Orchid"></button>
+                <button type="button" class="set-swatch" data-accent-hex="#FF7A59" style="--sw:linear-gradient(135deg,#FF7A59,#FFB84D)" aria-label="Coral"></button>
+                <button type="button" class="set-swatch" data-accent-hex="#3DDC97" style="--sw:linear-gradient(135deg,#3DDC97,#2DD4BF)" aria-label="Emerald"></button>
+                <button type="button" class="set-swatch" data-accent-hex="#E8E8EE" style="--sw:linear-gradient(135deg,#E8E8EE,#64748B)" aria-label="Mono"></button>
+              </div>
+            </div>
+            <div class="set-app-row">
+              <div>
+                <strong>Window Size</strong>
+                <span>Compact 780×490, Default 920×580, or Large 1040×640</span>
+              </div>
+              <span class="set-app-val">920 × 580</span>
+            </div>
+          </div>
+        </div>
+        <div class="set-foot" aria-hidden="true">
+          <span><kbd>Esc</kbd> Back to Launcher · Ctrl+, to toggle</span>
+          <span class="set-ver">v0.2.0</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="exts" id="extensions">
+      <div class="exts-head">
+        <h2>Extensions</h2>
+        <a class="text-link" href="#">Browse all extensions →</a>
+      </div>
+      <ul class="ext-index" id="ext-index"></ul>
+      <p class="exts-foot">Want something that isn't here? <a class="text-link" href="#">Read the extension docs</a> and build it.</p>
+    </section>
+
+    <section class="specs">
+      <div class="specs-copy">
+        <h2>Small, fast and out of your way</h2>
+        <p>WinCast is written in native Rust with Slint and Win32 DWM Mica. There is no Electron, no Chromium runtime, and zero idle CPU drain in the background.</p>
+      </div>
+      <dl class="spec">
+        <div><dt>Written in</dt><i class="dots"></i><dd>Rust</dd></div>
+        <div><dt>UI &amp; backdrop</dt><i class="dots"></i><dd>Slint + Win32 DWM Mica</dd></div>
+        <div><dt>Standalone binary</dt><i class="dots"></i><dd>12.8 MB</dd></div>
+        <div><dt>Default canvas</dt><i class="dots"></i><dd>920 × 580 (3 presets)</dd></div>
+        <div><dt>Icon pipeline</dt><i class="dots"></i><dd>128px native Win32 + SVG</dd></div>
+        <div><dt>File index</dt><i class="dots"></i><dd>Native NTFS USN journal</dd></div>
+        <div><dt>Runs on</dt><i class="dots"></i><dd>Windows 10 and 11</dd></div>
+        <div><dt>Data leaving your PC</dt><i class="dots"></i><dd>None by default</dd></div>
+      </dl>
+    </section>
+
+    <section class="faq" id="faq">
+      <h2>FAQ</h2>
+      <div class="faq-list">
+        <details>
+          <summary>Is WinCast free?</summary>
+          <p>Yes. The core desktop launcher, native NTFS file search, clipboard history, window manager, calculator, quicklinks, snippets, and local Ollama AI support are free with no account required.</p>
+        </details>
+        <details>
+          <summary>Which versions of Windows are supported?</summary>
+          <p>WinCast runs natively on 64-bit Windows 10 and Windows 11. On Windows 11, it automatically uses native DWM Mica and Acrylic backdrop materials with Dark and Light system theme sync.</p>
+        </details>
+        <details>
+          <summary>Can I change the summon hotkey or replace Alt+Space?</summary>
+          <p>Yes. Open Settings with Ctrl+, to switch between Alt+Space, Ctrl+Space, or custom global hotkeys, and assign dedicated shortcuts to your favorite apps, commands, and window layouts.</p>
+        </details>
+        <details>
+          <summary>How do I build an extension or script command?</summary>
+          <p>Drop any PowerShell, Python, Node, or batch script with metadata headers into your Wincast scripts folder for instant zero-boilerplate commands, or build full interactive list and detail views over JSON-RPC stdio.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="get" id="download">
+      <svg class="get-mark" viewBox="0 0 256 256" aria-hidden="true">
+        <path fill="#FFFFFF" d="M 122.83 26 H 69 A 43 43 0 0 0 26 69 V 187 A 43 43 0 0 0 69 230 H 187 A 43 43 0 0 0 230 187 V 133.17 L 120.25 196.54 A 44.5 44.5 0 0 1 59.46 135.75 Z"/>
+        <circle fill="#60CDFF" cx="98" cy="158" r="22"/>
+      </svg>
+      <div class="get-inner">
+        <div>
+          <h2>Get WinCast</h2>
+          <p class="get-meta">v0.2.0 · Windows 10 and 11 · Free</p>
+          <a class="btn" href="#">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z" fill="currentColor"/></svg>
+            Download installer
+          </a>
+        </div>
+        <div class="winget">
+          <p>Or install from the terminal</p>
+          <div class="cmd">
+            <code>winget install WinCast</code>
+            <button class="copy" type="button" data-copy="winget install WinCast">Copy</button>
+          </div>
+          <a class="text-link" href="#">Release notes →</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <img src="assets/wincast-horizontal-dark.svg" alt="WinCast" width="120" height="39" loading="lazy" decoding="async">
+    <nav aria-label="Footer">
+      <a href="#">GitHub</a>
+      <a href="#">Docs</a>
+      <a href="#">Changelog</a>
+      <a href="#">Privacy</a>
+    </nav>
+    <p>© 2026 WinCast</p>
+  </footer>
+
+  <script src="icons.js" defer></script>
+  <script src="main.js" defer></script>
+  <script src="showcase.js" defer></script>
+  <script src="field.js" defer></script>
+</body>
+</html>

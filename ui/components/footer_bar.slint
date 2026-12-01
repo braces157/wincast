@@ -1,14 +1,14 @@
 import { Theme } from "../theme.slint";
-import { BrandMark, EnterIcon, SettingsIcon } from "icon_badge.slint";
+import { BrandMark, SettingsIcon } from "icon_badge.slint";
+import { EnterKeycap, Keycap } from "keycap.slint";
 
-// Docked 40px Raycast-grade FooterBar with crisp top 1px divider
 export component FooterBar inherits Rectangle {
     in property <string> mode_label: "";
+    in property <string> breadcrumb_text: "";
     in property <string> primary_action_label: "Open";
-    in property <string> toast_message: "";
-    in property <bool> toast_is_warning: false;
     in property <bool> action_panel_open: false;
     in property <bool> has_selection: false;
+    in property <bool> show_actions_button: true;
     in property <string> actions_shortcut: "Ctrl+K";
     in property <string> settings_shortcut: "Ctrl+,";
 
@@ -17,7 +17,7 @@ export component FooterBar inherits Rectangle {
     callback open_settings();
 
     height: Theme.footer_bar_height;
-    background: Theme.surface_subtle;
+    background: Theme.surface_footer;
 
     // Top 1px hairline so PreviewPane's vertical divider terminates cleanly
     Rectangle {
@@ -29,168 +29,130 @@ export component FooterBar inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
+        padding-left: 14px;
         padding-right: 12px;
         padding-top: 1px;
         spacing: 8px;
         alignment: stretch;
 
-        // Left slot: inline toast pill OR BrandMark + context label + Settings button
-        Rectangle {
+        // Left slot: BrandMark + Wincast + breadcrumb + Settings button
+        HorizontalLayout {
             horizontal-stretch: 1;
             min-width: 0px;
-            clip: true;
+            spacing: 8px;
+            alignment: start;
 
-            if root.toast_message != "": Rectangle {
-                x: 0px;
+            BrandMark {
+                size: 18px;
                 y: (parent.height - self.height) / 2;
-                height: 26px;
-                width: min(parent.width, toast_row.preferred-width + 18px);
-                border-radius: 13px;
-                background: root.toast_is_warning ? Theme.warning_bg : Theme.toast_bg;
-                border-width: 1px;
-                border-color: root.toast_is_warning ? Theme.warning_border : Theme.toast_border;
-
-                toast_row := HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 11px;
-                    spacing: 6px;
-                    alignment: start;
-
-                    Text {
-                        text: root.toast_is_warning ? "!" : "✓";
-                        font-size: Theme.font_caption;
-                        font-weight: 700;
-                        color: root.toast_is_warning ? Theme.warning_text : Theme.text_primary;
-                        vertical-alignment: center;
-                    }
-
-                    Text {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        text: root.toast_message;
-                        font-family: Theme.font_sans;
-                        font-size: Theme.font_caption;
-                        font-weight: 500;
-                        color: root.toast_is_warning ? Theme.warning_text : Theme.text_primary;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
             }
 
-            if root.toast_message == "": HorizontalLayout {
-                width: 100%;
-                height: 100%;
-                spacing: 8px;
-                alignment: start;
+            Text {
+                horizontal-stretch: 0;
+                text: root.mode_label != "" ? root.mode_label : "Wincast";
+                font-family: Theme.font_sans;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: Theme.text_secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
 
-                BrandMark {
-                    size: 15px;
-                    y: (parent.height - self.height) / 2;
-                }
+            if root.breadcrumb_text != "": Text {
+                horizontal-stretch: 0;
+                text: root.breadcrumb_text;
+                font-family: Theme.font_sans;
+                font-size: 12px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
 
-                Text {
-                    horizontal-stretch: 0;
-                    text: root.mode_label != "" ? root.mode_label : "Wincast";
-                    font-family: Theme.font_sans;
-                    font-size: 12px;
-                    font-weight: 500;
-                    color: Theme.text_muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
+            Rectangle {
+                width: 1px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                background: Theme.divider;
+            }
 
-                Rectangle {
-                    width: 1px;
-                    height: 14px;
-                    y: (parent.height - self.height) / 2;
-                    background: Theme.divider;
-                }
+            // Settings gear button with hover Ctrl+, hint
+            Rectangle {
+                width: settings_row.preferred-width;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.radius_pill;
+                background: settings_touch.pressed
+                    ? Theme.row_pressed_bg
+                    : (settings_touch.has-hover ? Theme.row_hover_bg : transparent);
+                animate background { duration: 90ms; easing: ease-out; }
 
-                // Settings gear button with hover Ctrl+, hint
-                Rectangle {
-                    width: settings_row.preferred-width;
-                    height: 24px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: Theme.radius_pill;
-                    background: settings_touch.has-hover ? Theme.row_hover_bg : transparent;
+                settings_row := HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 5px;
+                    alignment: center;
 
-                    settings_row := HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        spacing: 5px;
-                        alignment: center;
-
-                        SettingsIcon {
-                            size: 13px;
-                            y: (parent.height - self.height) / 2;
-                            tint: settings_touch.has-hover ? Theme.text_primary : Theme.text_muted;
-                        }
-
-                        if settings_touch.has-hover: Text {
-                            text: "Settings  " + root.settings_shortcut;
-                            font-family: Theme.font_sans;
-                            font-size: 11px;
-                            color: Theme.text_secondary;
-                            vertical-alignment: center;
-                        }
+                    SettingsIcon {
+                        size: 13px;
+                        y: (parent.height - self.height) / 2;
+                        tint: settings_touch.has-hover ? Theme.text_primary : Theme.text_muted;
                     }
 
-                    settings_touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.open_settings(); }
+                    if settings_touch.has-hover: Text {
+                        text: "Settings " + root.settings_shortcut;
+                        font-family: Theme.font_sans;
+                        font-size: 11px;
+                        color: Theme.text_secondary;
+                        vertical-alignment: center;
                     }
+                }
+
+                settings_touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open_settings(); }
                 }
             }
         }
 
-        // Right slot: Primary Action + Actions popover trigger (flush right, never steals left width)
+        // Right slot: Primary Action + Actions popover trigger
         Rectangle {
             horizontal-stretch: 0;
             width: right_actions.preferred-width;
             background: transparent;
 
             right_actions := HorizontalLayout {
-                spacing: 10px;
+                spacing: 8px;
                 alignment: end;
 
                 Rectangle {
                     width: primary_row.preferred-width;
-                    height: 26px;
+                    height: 28px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: Theme.radius_pill;
-                    background: primary_touch.has-hover ? Theme.row_hover_bg : transparent;
+                    border-radius: 7px;
+                    background: primary_touch.pressed
+                        ? Theme.row_pressed_bg
+                        : (primary_touch.has-hover ? Theme.row_hover_bg : transparent);
                     opacity: root.has_selection ? 1.0 : 0.45;
 
+                    animate background { duration: 90ms; easing: ease-out; }
+
                     primary_row := HorizontalLayout {
-                        padding-left: 6px;
+                        padding-left: 8px;
                         padding-right: 6px;
-                        spacing: 6px;
+                        spacing: 7px;
                         alignment: center;
 
                         Text {
                             text: root.primary_action_label;
                             font-family: Theme.font_sans;
-                            font-size: 12px;
-                            font-weight: 600;
+                            font-size: 12.5px;
+                            font-weight: 500;
                             color: Theme.text_selected_primary;
                             vertical-alignment: center;
                         }
 
-                        Rectangle {
-                            width: 19px;
-                            height: 18px;
+                        EnterKeycap {
                             y: (parent.height - self.height) / 2;
-                            border-radius: Theme.radius_keycap;
-                            background: Theme.keycap_bg;
-                            border-width: 1px;
-                            border-color: Theme.keycap_border;
-
-                            EnterIcon {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                            }
                         }
                     }
 
@@ -201,57 +163,43 @@ export component FooterBar inherits Rectangle {
                     }
                 }
 
-                Rectangle {
+                if root.show_actions_button: Rectangle {
                     width: 1px;
-                    height: 14px;
+                    height: 16px;
                     y: (parent.height - self.height) / 2;
                     background: Theme.divider;
                 }
 
-                Rectangle {
+                if root.show_actions_button: Rectangle {
                     width: actions_row.preferred-width;
-                    height: 26px;
+                    height: 28px;
                     y: (parent.height - self.height) / 2;
                     border-radius: Theme.radius_pill;
                     background: root.action_panel_open
-                        ? Theme.accent_soft_bg
-                        : (actions_touch.has-hover ? Theme.row_hover_bg : transparent);
+                        ? Theme.row_selected_bg
+                        : (actions_touch.pressed
+                            ? Theme.row_pressed_bg
+                            : (actions_touch.has-hover ? Theme.row_hover_bg : transparent));
+                    animate background { duration: 90ms; easing: ease-out; }
 
                     actions_row := HorizontalLayout {
-                        padding-left: 6px;
+                        padding-left: 8px;
                         padding-right: 6px;
-                        spacing: 5px;
+                        spacing: 6px;
                         alignment: center;
 
                         Text {
                             text: "Actions";
                             font-family: Theme.font_sans;
-                            font-size: 12px;
+                            font-size: 12.5px;
                             font-weight: 500;
                             color: root.action_panel_open ? Theme.text_selected_primary : Theme.text_secondary;
                             vertical-alignment: center;
                         }
 
-                        Rectangle {
-                            width: max(36px, actions_kb_txt.preferred-width + 12px);
-                            height: 18px;
+                        Keycap {
                             y: (parent.height - self.height) / 2;
-                            border-radius: Theme.radius_keycap;
-                            background: Theme.keycap_bg;
-                            border-width: 1px;
-                            border-color: Theme.keycap_border;
-
-                            actions_kb_txt := Text {
-                                width: 100%;
-                                height: 100%;
-                                text: root.actions_shortcut != "" ? root.actions_shortcut : "Ctrl+K";
-                                font-family: Theme.font_mono;
-                                font-size: 9.5px;
-                                font-weight: 500;
-                                color: Theme.text_secondary;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                            label: root.actions_shortcut != "" ? root.actions_shortcut : "Ctrl+K";
                         }
                     }
 

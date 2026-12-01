@@ -33,8 +33,8 @@ use windows::core::{BOOL, w};
 
 const TRAY_DEBOUNCE: Duration = Duration::from_millis(150);
 const SHOW_BLUR_GRACE: Duration = Duration::from_millis(120);
-const DEFAULT_WIDTH: i32 = 750;
-const DEFAULT_HEIGHT: i32 = 475;
+const DEFAULT_WIDTH: i32 = 920;
+const DEFAULT_HEIGHT: i32 = 580;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherSize {
@@ -51,9 +51,9 @@ pub enum LauncherSize {
 impl LauncherSize {
     pub fn logical_dimensions(self) -> (i32, i32) {
         match self {
-            Self::Compact => (680, 430),
+            Self::Compact => (780, 490),
             Self::Default | Self::Normal | Self::SplitPreview => (DEFAULT_WIDTH, DEFAULT_HEIGHT),
-            Self::Large => (840, 540),
+            Self::Large => (1040, 640),
             Self::Custom(w, h) => (w.clamp(560, 1400), h.clamp(320, 1000)),
         }
     }
@@ -532,9 +532,9 @@ mod tests {
     #[test]
     fn centered_rect_100_dpi_dead_center() {
         let (x, y, w, h) = compute_centered_rect((0, 0, 1920, 1040), 96, LauncherSize::Default);
-        assert_eq!((w, h), (750, 475));
-        assert_eq!(x, (1920 - 750) / 2);
-        assert_eq!(y, (1040 - 475) / 2);
+        assert_eq!((w, h), (920, 580));
+        assert_eq!(x, (1920 - 920) / 2);
+        assert_eq!(y, (1040 - 580) / 2);
     }
 
     #[test]
@@ -547,24 +547,24 @@ mod tests {
             LauncherSize::Normal.logical_dimensions(),
             LauncherSize::Default.logical_dimensions()
         );
-        assert_eq!(LauncherSize::Compact.logical_dimensions(), (680, 430));
-        assert_eq!(LauncherSize::Large.logical_dimensions(), (840, 540));
+        assert_eq!(LauncherSize::Compact.logical_dimensions(), (780, 490));
+        assert_eq!(LauncherSize::Large.logical_dimensions(), (1040, 640));
     }
 
     #[test]
     fn centered_rect_150_dpi_large() {
         let (x, y, w, h) = compute_centered_rect((0, 0, 2560, 1400), 144, LauncherSize::Large);
-        assert_eq!((w, h), (1260, 810));
-        assert_eq!(x, (2560 - 1260) / 2);
-        assert_eq!(y, (1400 - 810) / 2);
+        assert_eq!((w, h), (1560, 960));
+        assert_eq!(x, (2560 - 1560) / 2);
+        assert_eq!(y, (1400 - 960) / 2);
     }
 
     #[test]
     fn centered_rect_negative_monitor_and_compact() {
         let (x, y, w, h) = compute_centered_rect((-1080, 48, 0, 1920), 120, LauncherSize::Compact);
-        assert_eq!((w, h), (850, 538));
-        assert_eq!(x, -1080 + (1080 - 850) / 2);
-        assert_eq!(y, 48 + (1872 - 538) / 2);
+        assert_eq!((w, h), (975, 613));
+        assert_eq!(x, -1080 + (1080 - 975) / 2);
+        assert_eq!(y, 48 + (1872 - 613) / 2);
     }
 
     #[test]

@@ -166,7 +166,11 @@ impl Provider for QuicklinksSnippetsProvider {
                     .find(|s| s.id == snip_id)
                     .ok_or_else(|| anyhow!("Snippet not found: {snip_id}"))?
             };
-            let clip = env.clipboard_text.clone().or_else(read_clipboard_text);
+            let clip = if snippet.body.contains("{clipboard}") {
+                env.clipboard_text.clone().or_else(read_clipboard_text)
+            } else {
+                env.clipboard_text.clone()
+            };
             let expanded = expand_snippet(&snippet.body, clip.as_deref());
             return match action_id {
                 "" | "paste" => Ok(ExecOutcome::PasteText(expanded)),

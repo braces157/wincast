@@ -42,8 +42,9 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Result<Self> {
+        let owner = crate::platform::message_loop::clipboard_owner_hwnd();
         for attempt in 0..5 {
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Self);
             }
             if attempt < 4 {

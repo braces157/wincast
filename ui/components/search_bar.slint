@@ -1,11 +1,12 @@
 import { Theme } from "../theme.slint";
-import { BackArrowIcon, ChevronDownIcon, TabIcon } from "icon_badge.slint";
+import { BackArrowIcon, ChevronDownIcon, IconBadge, SearchLensIcon } from "icon_badge.slint";
+import { TabKeycap } from "keycap.slint";
 
 export component SearchBar inherits Rectangle {
     in-out property <string> query;
     in property <string> mode_label: "";
     in property <string> folder_scope_label: "";
-    in property <string> placeholder_text: "Search apps, windows, files, commands...";
+    in property <string> placeholder_text: "Search apps, files, commands, or math…";
     in property <bool> is_loading: false;
     in property <bool> show_quick_ai_hint: true;
     in property <bool> show_quick_ai_tab_cap: true;
@@ -28,25 +29,37 @@ export component SearchBar inherits Rectangle {
         input.select-all();
     }
 
+    private property <string> mode_icon_key: root.mode_label == "Clipboard" ? "clipboard"
+        : root.mode_label == "Files" ? "files"
+        : root.mode_label == "AI Chat" ? "ai"
+        : root.mode_label == "Snippets" ? "snippets"
+        : root.mode_label == "Quicklinks" ? "quicklinks"
+        : root.mode_label == "Window" ? "window"
+        : root.mode_label == "Settings" ? "settings"
+        : "script";
+
     height: Theme.search_bar_height;
     background: transparent;
     clip: true;
 
     HorizontalLayout {
-        padding-left: 14px;
+        padding-left: 16px;
         padding-right: 14px;
         spacing: 10px;
         alignment: stretch;
 
-        // Compact 28x28 Back button in sub-modes, or thin monochrome search icon in Root
+        // Back button + colored mode scope chip in sub-modes, or crisp search lens in Root
         if root.mode_label != "": Rectangle {
             width: 28px;
             height: 28px;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius_pill;
-            background: back_touch.has-hover ? Theme.row_selected_bg : Theme.accent_soft_bg;
+            background: back_touch.pressed
+                ? Theme.row_pressed_bg
+                : (back_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
             border-width: 1px;
             border-color: Theme.divider;
+            animate background { duration: 90ms; easing: ease-out; }
 
             BackArrowIcon {
                 x: (parent.width - self.width) / 2;
@@ -60,36 +73,56 @@ export component SearchBar inherits Rectangle {
             }
         }
 
+        if root.mode_label != "": Rectangle {
+            width: mode_scope_row.preferred-width + 12px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 7px;
+            background: Theme.surface_pill;
+            border-width: 1px;
+            border-color: Theme.divider;
+
+            mode_scope_row := HorizontalLayout {
+                padding-left: 5px;
+                padding-right: 7px;
+                spacing: 6px;
+                alignment: center;
+
+                IconBadge {
+                    tile_size: 18px;
+                    tile_radius: 5px;
+                    y: (parent.height - self.height) / 2;
+                    icon_key: root.mode_icon_key;
+                }
+
+                Text {
+                    text: root.mode_label;
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
         if root.mode_label == "": Rectangle {
-            width: 18px;
-            height: 18px;
+            width: 20px;
+            height: 20px;
             y: (parent.height - self.height) / 2;
 
-            Path {
-                width: 16px;
-                height: 16px;
+            SearchLensIcon {
+                size: 18px;
                 x: 1px;
                 y: 1px;
-                viewbox-x: 0;
-                viewbox-y: 0;
-                viewbox-width: 20;
-                viewbox-height: 20;
-                stroke: Theme.text_muted;
-                stroke-width: 1.65px;
-                fill: transparent;
-
-                MoveTo { x: 14.5; y: 8.5; }
-                ArcTo { x: 2.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
-                ArcTo { x: 14.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
-                MoveTo { x: 13.0; y: 13.0; }
-                LineTo { x: 17.5; y: 17.5; }
+                tint: Theme.text_muted;
             }
         }
 
         // Optional compact folder-scope chip when browsing inside a directory
         if root.folder_scope_label != "": Rectangle {
             width: min(170px, scope_row.preferred-width + 14px);
-            height: 24px;
+            height: 26px;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius_pill;
             background: scope_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg;
@@ -98,7 +131,7 @@ export component SearchBar inherits Rectangle {
             clip: true;
 
             scope_row := HorizontalLayout {
-                padding-left: 7px;
+                padding-left: 8px;
                 padding-right: 6px;
                 spacing: 5px;
                 alignment: center;
@@ -164,17 +197,17 @@ export component SearchBar inherits Rectangle {
 
         // Clear button when query is non-empty
         if root.query != "": Rectangle {
-            width: 22px;
-            height: 22px;
+            width: 24px;
+            height: 24px;
             y: (parent.height - self.height) / 2;
-            border-radius: 11px;
+            border-radius: 12px;
             background: clear_touch.has-hover ? Theme.row_hover_bg : transparent;
 
             Text {
                 width: 100%;
                 height: 100%;
                 text: "×";
-                font-size: 15px;
+                font-size: 16px;
                 color: clear_touch.has-hover ? Theme.text_primary : Theme.text_muted;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -193,23 +226,26 @@ export component SearchBar inherits Rectangle {
         // File Search right-side Filter dropdown chip (Ctrl+F / click)
         if root.show_file_filter: Rectangle {
             width: filter_row.preferred-width + 16px;
-            height: 26px;
+            height: 28px;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius_pill;
-            background: filter_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill;
+            background: filter_touch.pressed
+                ? Theme.row_pressed_bg
+                : (filter_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
             border-width: 1px;
             border-color: Theme.border_pill;
+            animate background { duration: 90ms; easing: ease-out; }
 
             filter_row := HorizontalLayout {
-                padding-left: 9px;
-                padding-right: 7px;
+                padding-left: 10px;
+                padding-right: 8px;
                 spacing: 5px;
                 alignment: center;
 
                 Text {
                     text: root.file_filter_label;
                     font-family: Theme.font_sans;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     font-weight: 500;
                     color: Theme.text_primary;
                     vertical-alignment: center;
@@ -227,42 +263,47 @@ export component SearchBar inherits Rectangle {
             }
         }
 
-        // Right accessory: Quick AI [Tab] hint in Root when empty & enabled
-        if root.query == "" && root.mode_label == "" && root.show_quick_ai_hint && !root.show_file_filter: Rectangle {
-            width: ai_row.preferred-width + 8px;
-            height: 24px;
+        // Restrained ghost Ask AI trigger (zero loud neon border)
+        if root.mode_label == "" && root.show_quick_ai_hint && !root.show_file_filter: Rectangle {
+            width: ai_row.preferred-width + 10px;
+            height: 28px;
             y: (parent.height - self.height) / 2;
-            border-radius: Theme.radius_pill;
-            background: ai_touch.has-hover ? Theme.row_hover_bg : transparent;
+            border-radius: 7px;
+            background: ai_touch.pressed
+                ? Theme.row_pressed_bg
+                : (ai_touch.has-hover ? Theme.row_hover_bg : transparent);
+            border-width: 1px;
+            border-color: ai_touch.has-hover ? Theme.divider : transparent;
+
+            animate background { duration: 95ms; easing: ease-out; }
+            animate border-color { duration: 95ms; easing: ease-out; }
 
             ai_row := HorizontalLayout {
-                padding-left: 4px;
-                padding-right: 4px;
+                padding-left: 6px;
+                padding-right: 5px;
                 spacing: 6px;
                 alignment: center;
 
+                Image {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("../../assets/icons/crafted/ai.svg");
+                    image-fit: contain;
+                    image-rendering: smooth;
+                }
+
                 Text {
-                    text: "Quick AI";
+                    text: "Ask AI";
                     font-family: Theme.font_sans;
-                    font-size: 12px;
+                    font-size: 12.5px;
                     font-weight: 500;
-                    color: Theme.text_secondary;
+                    color: ai_touch.has-hover ? Theme.text_selected_primary : Theme.text_secondary;
                     vertical-alignment: center;
                 }
 
-                if root.show_quick_ai_tab_cap: Rectangle {
-                    width: 18px;
-                    height: 18px;
+                if root.show_quick_ai_tab_cap: TabKeycap {
                     y: (parent.height - self.height) / 2;
-                    border-radius: Theme.radius_keycap;
-                    background: Theme.keycap_bg;
-                    border-width: 1px;
-                    border-color: Theme.keycap_border;
-
-                    TabIcon {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                    }
                 }
             }
 
@@ -285,18 +326,18 @@ export component SearchBar inherits Rectangle {
     // Non-shifting animated shimmer ONLY while actively loading (0% idle CPU)
     if root.is_loading: Rectangle {
         x: 0px;
-        y: parent.height - 1.5px;
+        y: parent.height - 2px;
         width: parent.width;
-        height: 1.5px;
+        height: 2px;
         clip: true;
 
         Rectangle {
-            width: 120px;
-            height: 1.5px;
+            width: 140px;
+            height: 2px;
             y: 0px;
-            x: -120px + (parent.width + 120px) * (Math.mod(animation-tick() / 1ms, 950) / 950);
+            x: -140px + (parent.width + 140px) * (Math.mod(animation-tick() / 1ms, 900) / 900);
             border-radius: 1px;
-            background: Theme.shimmer_fill;
+            background: @linear-gradient(90deg, transparent 0%, Theme.accent 50%, Theme.accent_2 100%);
         }
     }
 }

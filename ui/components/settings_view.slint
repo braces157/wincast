@@ -6,6 +6,7 @@ import { BackArrowIcon, BrandMark } from "icon_badge.slint";
 import { SettingsShortcutsTab } from "settings_shortcuts_tab.slint";
 import { SettingsHotkeysTab } from "settings_hotkeys_tab.slint";
 import { SettingsLibraryTab } from "settings_library_tab.slint";
+import { SettingsAppearanceTab } from "settings_appearance_tab.slint";
 
 component SettingsToggle inherits Rectangle {
     in-out property <bool> checked: false;
@@ -46,12 +47,15 @@ component SettingsButton inherits Rectangle {
     width: btn_txt.preferred-width + 22px;
     border-radius: Theme.radius_pill;
     background: root.destructive
-        ? (btn_touch.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        ? (btn_touch.pressed || btn_touch.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
         : root.primary
         ? Theme.btn_primary_bg
-        : (btn_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
+        : (btn_touch.pressed
+            ? Theme.row_pressed_bg
+            : (btn_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill));
     border-width: root.primary ? 0px : 1px;
     border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+    animate background { duration: 90ms; easing: ease-out; }
 
     btn_txt := Text {
         width: 100%;
@@ -138,6 +142,7 @@ component SegmentedChip inherits Rectangle {
     background: root.active
         ? Theme.surface_segment_active
         : (seg_touch.has-hover ? Theme.row_hover_bg : transparent);
+    animate background { duration: 105ms; easing: ease-out; }
 
     Text {
         width: 100%;
@@ -236,29 +241,39 @@ component SidebarTab inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
-    height: 29px;
+    height: 32px;
     border-radius: Theme.radius_pill;
     background: root.active
         ? Theme.row_selected_bg
-        : (tab_touch.has-hover ? Theme.row_hover_bg : transparent);
+        : (tab_touch.pressed ? Theme.row_pressed_bg : (tab_touch.has-hover ? Theme.row_hover_bg : transparent));
+    animate background { duration: 95ms; easing: ease-out; }
+
+    if root.active: Rectangle {
+        x: 4px;
+        y: (parent.height - 14px) / 2;
+        width: 2.5px;
+        height: 14px;
+        border-radius: 1.25px;
+        background: Theme.accent;
+    }
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 12px;
         padding-right: 10px;
         spacing: 9px;
         alignment: start;
 
         if root.use_brand: BrandMark {
-            size: 14px;
+            size: 15px;
             y: (parent.height - self.height) / 2;
         }
 
         if !root.use_brand: Image {
-            width: 14px;
-            height: 14px;
+            width: 15px;
+            height: 15px;
             y: (parent.height - self.height) / 2;
             source: root.icon;
-            colorize: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+            colorize: root.active ? Theme.accent : Theme.text_secondary;
         }
 
         Text {
@@ -266,7 +281,7 @@ component SidebarTab inherits Rectangle {
             min-width: 0px;
             text: root.label;
             font-family: Theme.font_sans;
-            font-size: 12.5px;
+            font-size: 13px;
             font-weight: root.active ? 600 : 400;
             color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
             vertical-alignment: center;
@@ -367,9 +382,12 @@ export component SettingsView inherits Rectangle {
                     height: 28px;
                     y: (parent.height - self.height) / 2;
                     border-radius: Theme.radius_pill;
-                    background: back_touch.has-hover ? Theme.row_selected_bg : Theme.accent_soft_bg;
+                    background: back_touch.pressed
+                        ? Theme.row_pressed_bg
+                        : (back_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
                     border-width: 1px;
                     border-color: Theme.divider;
+                    animate background { duration: 90ms; easing: ease-out; }
 
                     BackArrowIcon {
                         x: (parent.width - self.width) / 2;
@@ -421,77 +439,119 @@ export component SettingsView inherits Rectangle {
 
                 // Left Sidebar
                 Rectangle {
-                    width: 168px;
-                    background: Theme.surface_subtle;
+                    width: 186px;
+                    background: Theme.surface_pane;
 
                     VerticalLayout {
                         padding: 10px;
-                        spacing: 3px;
-                        alignment: start;
+                        spacing: 2px;
+                        alignment: stretch;
 
-                        SidebarTab {
-                            label: "General";
-                            icon: @image-url("../../assets/icons/settings.svg");
-                            active: root.active_tab == 0;
-                            clicked => { root.active_tab = 0; }
-                        }
+                        VerticalLayout {
+                            vertical-stretch: 1;
+                            spacing: 2px;
+                            alignment: start;
 
-                        SidebarTab {
-                            label: "Appearance";
-                            icon: @image-url("../../assets/icons/theme.svg");
-                            active: root.active_tab == 1;
-                            clicked => { root.active_tab = 1; }
-                        }
+                            SidebarTab {
+                                label: "General";
+                                icon: @image-url("../../assets/icons/settings.svg");
+                                active: root.active_tab == 0;
+                                clicked => { root.active_tab = 0; }
+                            }
 
-                        SidebarTab {
-                            label: "Hotkeys & Favs";
-                            icon: @image-url("../../assets/icons/pin.svg");
-                            active: root.active_tab == 2;
-                            clicked => { root.active_tab = 2; }
-                        }
+                            SidebarTab {
+                                label: "Appearance";
+                                icon: @image-url("../../assets/icons/theme.svg");
+                                active: root.active_tab == 1;
+                                clicked => { root.active_tab = 1; }
+                            }
 
-                        SidebarTab {
-                            label: "Shortcuts";
-                            icon: @image-url("../../assets/icons/tab.svg");
-                            active: root.active_tab == 3;
-                            clicked => { root.active_tab = 3; }
-                        }
+                            SidebarTab {
+                                label: "Hotkeys & Favs";
+                                icon: @image-url("../../assets/icons/pin.svg");
+                                active: root.active_tab == 2;
+                                clicked => { root.active_tab = 2; }
+                            }
 
-                        SidebarTab {
-                            label: "Library";
-                            icon: @image-url("../../assets/icons/quicklinks.svg");
-                            active: root.active_tab == 4;
-                            clicked => { root.active_tab = 4; }
-                        }
+                            SidebarTab {
+                                label: "Shortcuts";
+                                icon: @image-url("../../assets/icons/tab.svg");
+                                active: root.active_tab == 3;
+                                clicked => { root.active_tab = 3; }
+                            }
 
-                        SidebarTab {
-                            label: "Search & Files";
-                            icon: @image-url("../../assets/icons/files.svg");
-                            active: root.active_tab == 5;
-                            clicked => {
-                                root.active_tab = 5;
-                                root.draft_indexed_folders = root.state.indexed_folders;
-                                root.draft_excluded_folders = root.state.excluded_folders;
+                            Text {
+                                text: "FEATURES";
+                                font-family: Theme.font_sans;
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: Theme.text_muted;
+                                vertical-alignment: bottom;
+                                height: 24px;
+                            }
+
+                            SidebarTab {
+                                label: "Library";
+                                icon: @image-url("../../assets/icons/quicklinks.svg");
+                                active: root.active_tab == 4;
+                                clicked => { root.active_tab = 4; }
+                            }
+
+                            SidebarTab {
+                                label: "Search & Files";
+                                icon: @image-url("../../assets/icons/files.svg");
+                                active: root.active_tab == 5;
+                                clicked => {
+                                    root.active_tab = 5;
+                                    root.draft_indexed_folders = root.state.indexed_folders;
+                                    root.draft_excluded_folders = root.state.excluded_folders;
+                                }
+                            }
+
+                            SidebarTab {
+                                label: "AI";
+                                icon: @image-url("../../assets/icons/ai.svg");
+                                active: root.active_tab == 6;
+                                clicked => {
+                                    root.active_tab = 6;
+                                    root.draft_ai_model = root.state.ai_model;
+                                    root.draft_ai_base_url = root.state.ai_base_url;
+                                    root.draft_ai_system_prompt = root.state.ai_system_prompt;
+                                }
+                            }
+
+                            Rectangle { height: 6px; background: transparent; }
+
+                            SidebarTab {
+                                label: "About";
+                                use_brand: true;
+                                active: root.active_tab == 7;
+                                clicked => { root.active_tab = 7; }
                             }
                         }
 
-                        SidebarTab {
-                            label: "AI";
-                            icon: @image-url("../../assets/icons/ai.svg");
-                            active: root.active_tab == 6;
-                            clicked => {
-                                root.active_tab = 6;
-                                root.draft_ai_model = root.state.ai_model;
-                                root.draft_ai_base_url = root.state.ai_base_url;
-                                root.draft_ai_system_prompt = root.state.ai_system_prompt;
-                            }
-                        }
+                        // Version + live status footer in sidebar
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 6px;
+                            padding-bottom: 2px;
+                            alignment: space-between;
 
-                        SidebarTab {
-                            label: "About";
-                            use_brand: true;
-                            active: root.active_tab == 7;
-                            clicked => { root.active_tab = 7; }
+                            Text {
+                                text: "v" + (root.state.app_version != "" ? root.state.app_version : "0.2.0");
+                                font-family: Theme.font_mono;
+                                font-size: 10.5px;
+                                color: Theme.text_muted;
+                            }
+
+                            Text {
+                                text: "● Ready";
+                                font-family: Theme.font_sans;
+                                font-size: 10.5px;
+                                font-weight: 500;
+                                color: Theme.status_green;
+                            }
                         }
                     }
 
@@ -753,131 +813,10 @@ export component SettingsView inherits Rectangle {
                         }
                     }
 
-                    // TAB 1: APPEARANCE
-                    if root.active_tab == 1: VerticalLayout {
-                        padding: 0px;
-                        spacing: 12px;
-                        alignment: start;
-
-                        Text {
-                            text: "Appearance";
-                            font-family: Theme.font_sans;
-                            font-size: 13px;
-                            font-weight: 600;
-                            color: Theme.text_primary;
-                        }
-
-                        SettingsCard {
-                            SettingsRow {
-                                show_divider: false;
-                                title: "Theme";
-                                subtitle: "Follow Windows appearance or lock Dark / Light";
-
-                                Rectangle {
-                                    width: 210px;
-                                    height: 28px;
-                                    border-radius: Theme.radius_pill;
-                                    background: Theme.surface_input;
-
-                                    HorizontalLayout {
-                                        padding: 2px;
-                                        spacing: 2px;
-
-                                        SegmentedChip {
-                                            label: "System";
-                                            active: root.state.theme_mode == 0;
-                                            clicked => { root.state.theme_mode = 0; root.state_changed(root.state); }
-                                        }
-                                        SegmentedChip {
-                                            label: "Dark";
-                                            active: root.state.theme_mode == 1;
-                                            clicked => { root.state.theme_mode = 1; root.state_changed(root.state); }
-                                        }
-                                        SegmentedChip {
-                                            label: "Light";
-                                            active: root.state.theme_mode == 2;
-                                            clicked => { root.state.theme_mode = 2; root.state_changed(root.state); }
-                                        }
-                                    }
-                                }
-                            }
-
-                            SettingsRow {
-                                title: "Window Size";
-                                subtitle: "Fixed dimensions across all modes (zero resizing jumps)";
-
-                                Rectangle {
-                                    width: 210px;
-                                    height: 28px;
-                                    border-radius: Theme.radius_pill;
-                                    background: Theme.surface_input;
-
-                                    HorizontalLayout {
-                                        padding: 2px;
-                                        spacing: 2px;
-
-                                        SegmentedChip {
-                                            label: "Compact";
-                                            active: root.state.window_size_preset == 0;
-                                            clicked => { root.state.window_size_preset = 0; root.state_changed(root.state); }
-                                        }
-                                        SegmentedChip {
-                                            label: "Default";
-                                            active: root.state.window_size_preset == 1;
-                                            clicked => { root.state.window_size_preset = 1; root.state_changed(root.state); }
-                                        }
-                                        SegmentedChip {
-                                            label: "Large";
-                                            active: root.state.window_size_preset == 2;
-                                            clicked => { root.state.window_size_preset = 2; root.state_changed(root.state); }
-                                        }
-                                    }
-                                }
-                            }
-
-                            SettingsRow {
-                                title: "Surface Material";
-                                subtitle: "Acrylic translucency intensity behind the launcher";
-
-                                Rectangle {
-                                    width: 210px;
-                                    height: 28px;
-                                    border-radius: Theme.radius_pill;
-                                    background: Theme.surface_input;
-
-                                    HorizontalLayout {
-                                        padding: 2px;
-                                        spacing: 2px;
-
-                                        SegmentedChip {
-                                            label: "Frosted";
-                                            active: root.state.surface_opacity_mode == 0;
-                                            clicked => { root.state.surface_opacity_mode = 0; root.state_changed(root.state); }
-                                        }
-                                        SegmentedChip {
-                                            label: "Balanced";
-                                            active: root.state.surface_opacity_mode == 1;
-                                            clicked => { root.state.surface_opacity_mode = 1; root.state_changed(root.state); }
-                                        }
-                                        SegmentedChip {
-                                            label: "Solid";
-                                            active: root.state.surface_opacity_mode == 2;
-                                            clicked => { root.state.surface_opacity_mode = 2; root.state_changed(root.state); }
-                                        }
-                                    }
-                                }
-                            }
-
-                            SettingsRow {
-                                title: "Show Quick AI [Tab] Hint";
-                                subtitle: "Display the Quick AI shortcut chip when Root Search is empty";
-
-                                SettingsToggle {
-                                    checked: root.state.show_quick_ai_hint;
-                                    toggled(v) => { root.state.show_quick_ai_hint = v; root.state_changed(root.state); }
-                                }
-                            }
-                        }
+                    // TAB 1: APPEARANCE (extracted deep component)
+                    if root.active_tab == 1: SettingsAppearanceTab {
+                        state <=> root.state;
+                        state_changed(s) => { root.state_changed(s); }
                     }
 
                     // TAB 2: HOTKEYS & FAVORITES
@@ -1386,7 +1325,7 @@ export component SettingsView inherits Rectangle {
                                     spacing: 2px;
 
                                     Text {
-                                        text: "Wincast " + (root.state.app_version != "" ? root.state.app_version : "v0.1.0");
+                                        text: "Wincast " + (root.state.app_version != "" ? root.state.app_version : "v0.2.0");
                                         font-family: Theme.font_sans;
                                         font-size: 14px;
                                         font-weight: 600;
@@ -1569,7 +1508,7 @@ export component SettingsView inherits Rectangle {
 
                 Text {
                     horizontal-stretch: 0;
-                    text: root.state.app_version != "" ? root.state.app_version : "v0.1.0";
+                    text: root.state.kb_open_settings + " to toggle";
                     font-family: Theme.font_mono;
                     font-size: 10.5px;
                     color: Theme.text_muted;

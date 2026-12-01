@@ -1,16 +1,17 @@
 import { Theme } from "../theme.slint";
 
 export component BrandMark inherits Image {
-    in property <length> size: 20px;
+    in property <length> size: 18px;
     width: root.size;
     height: root.size;
+    image-rendering: smooth;
     source: root.size <= 22px
         ? (Theme.dark_mode
-            ? @image-url("../../assets/brand/masters/wincast-symbol-small-dark.svg")
-            : @image-url("../../assets/brand/masters/wincast-symbol-small-color.svg"))
+            ? @image-url("../../assets/brand/masters/wincast-symbol-36-dark.svg")
+            : @image-url("../../assets/brand/masters/wincast-symbol-36-color.svg"))
         : (Theme.dark_mode
-            ? @image-url("../../assets/brand/masters/wincast-symbol-dark.svg")
-            : @image-url("../../assets/brand/masters/wincast-symbol-color.svg"));
+            ? @image-url("../../assets/brand/masters/wincast-symbol-64-dark.svg")
+            : @image-url("../../assets/brand/masters/wincast-symbol-64-color.svg"));
     image-fit: contain;
 }
 
@@ -46,7 +47,7 @@ export component BackArrowIcon inherits Path {
     viewbox-width: 16;
     viewbox-height: 16;
     stroke: root.tint;
-    stroke-width: 1.65px;
+    stroke-width: 1.75px;
     fill: transparent;
 
     MoveTo { x: 10.0; y: 3.5; }
@@ -71,11 +72,33 @@ export component ChevronDownIcon inherits Path {
     LineTo { x: 9.5; y: 4.5; }
 }
 
+export component SearchLensIcon inherits Path {
+    in property <color> tint: Theme.text_muted;
+    in property <length> size: 16px;
+    width: root.size;
+    height: root.size;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    stroke: root.tint;
+    stroke-width: 1.75px;
+    fill: transparent;
+
+    MoveTo { x: 14.5; y: 8.5; }
+    ArcTo { x: 2.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
+    ArcTo { x: 14.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
+    MoveTo { x: 13.0; y: 13.0; }
+    LineTo { x: 17.5; y: 17.5; }
+}
+
 export component ModeIcon inherits Image {
     in property <string> mode_label: "";
-    width: 13px;
-    height: 13px;
-    colorize: Theme.text_primary;
+    in property <length> size: 14px;
+    in property <color> tint: #FFFFFF;
+    width: root.size;
+    height: root.size;
+    colorize: root.tint;
     source: root.mode_label == "Clipboard" ? @image-url("../../assets/icons/clipboard.svg")
         : root.mode_label == "Files" ? @image-url("../../assets/icons/files.svg")
         : root.mode_label == "AI Chat" ? @image-url("../../assets/icons/ai.svg")
@@ -92,41 +115,87 @@ export component IconBadge inherits Rectangle {
     in property <image> icon;
     in property <bool> is_selected: false;
     in property <bool> is_thumbnail: false;
+    in property <bool> has_swatch: false;
+    in property <color> swatch_color: transparent;
+    in property <length> tile_size: 28px;
+    in property <length> tile_radius: 8px;
 
-    width: 22px;
-    height: 22px;
-    border-radius: root.is_thumbnail ? 4px : 0px;
-    background: root.is_thumbnail ? Theme.badge_bg : transparent;
-    border-width: root.is_thumbnail ? 1px : 0px;
-    border-color: root.is_thumbnail ? Theme.badge_border : transparent;
-    clip: root.is_thumbnail;
+    private property <bool> is_crafted: !root.has_icon && !root.has_swatch && (
+        root.icon_key == "ai"
+        || root.icon_key == "files"
+        || root.icon_key == "clipboard"
+        || root.icon_key == "pin"
+        || root.icon_key == "quicklinks"
+        || root.icon_key == "snippets"
+        || root.icon_key == "calculator"
+        || root.icon_key == "window"
+        || root.icon_key == "settings"
+        || root.icon_key == "script"
+        || root.icon_key == "trash"
+        || root.icon_key == "image"
+    );
 
-    if root.has_icon: Image {
-        width: root.is_thumbnail ? 20px : 19px;
-        height: root.is_thumbnail ? 20px : 19px;
+    private property <bool> needs_housing: root.has_swatch || root.is_thumbnail || (!root.has_icon && !root.is_crafted);
+
+    width: root.tile_size;
+    height: root.tile_size;
+    border-radius: root.tile_radius;
+    background: root.has_swatch
+        ? root.swatch_color
+        : root.is_thumbnail
+        ? Theme.badge_bg
+        : (!root.has_icon && !root.is_crafted)
+        ? (Theme.dark_mode
+            ? @linear-gradient(155deg, #2D323E 0%, #191C24 100%)
+            : @linear-gradient(155deg, #3B4252 0%, #232834 100%))
+        : transparent;
+    border-width: root.needs_housing ? 1px : 0px;
+    border-color: root.has_swatch
+        ? (Theme.dark_mode ? rgba(255, 255, 255, 0.22) : rgba(15, 23, 42, 0.22))
+        : Theme.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.14);
+    clip: root.needs_housing;
+
+    // 1. Native Win32 app & file icons rendered directly at full HiDPI clarity (zero double-boxing)
+    if root.has_icon && !root.has_swatch: Image {
+        width: root.is_thumbnail ? (root.tile_size - 2px) : root.tile_size;
+        height: root.is_thumbnail ? (root.tile_size - 2px) : root.tile_size;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         source: root.icon;
         image-fit: contain;
+        image-rendering: smooth;
     }
 
-    if !root.has_icon: Image {
-        width: 16px;
-        height: 16px;
+    // 2. Bespoke multi-layered 64x64 sculpted icons for core Wincast tools
+    if root.is_crafted: Image {
+        width: root.tile_size;
+        height: root.tile_size;
+        x: 0px;
+        y: 0px;
+        image-fit: contain;
+        image-rendering: smooth;
+        source: root.icon_key == "ai" ? @image-url("../../assets/icons/crafted/ai.svg")
+            : root.icon_key == "files" ? @image-url("../../assets/icons/crafted/files.svg")
+            : root.icon_key == "clipboard" ? @image-url("../../assets/icons/crafted/clipboard.svg")
+            : root.icon_key == "pin" ? @image-url("../../assets/icons/crafted/pin.svg")
+            : root.icon_key == "quicklinks" ? @image-url("../../assets/icons/crafted/quicklinks.svg")
+            : root.icon_key == "snippets" ? @image-url("../../assets/icons/crafted/snippets.svg")
+            : root.icon_key == "calculator" ? @image-url("../../assets/icons/crafted/calculator.svg")
+            : root.icon_key == "window" ? @image-url("../../assets/icons/crafted/window.svg")
+            : root.icon_key == "settings" ? @image-url("../../assets/icons/crafted/settings.svg")
+            : root.icon_key == "trash" ? @image-url("../../assets/icons/crafted/trash.svg")
+            : root.icon_key == "image" ? @image-url("../../assets/icons/crafted/image.svg")
+            : @image-url("../../assets/icons/crafted/script.svg");
+    }
+
+    // 3. Restrained machined titanium tiles for secondary utility & snap glyphs
+    if !root.has_icon && !root.has_swatch && !root.is_crafted: Image {
+        width: root.tile_size * 0.54;
+        height: root.tile_size * 0.54;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        colorize: root.icon_key == "trash"
-            ? Theme.destructive
-            : (root.is_selected ? Theme.text_selected_primary : Theme.text_secondary);
-        source: root.icon_key == "ai" ? @image-url("../../assets/icons/ai.svg")
-            : root.icon_key == "clipboard" ? @image-url("../../assets/icons/clipboard.svg")
-            : root.icon_key == "image" ? @image-url("../../assets/icons/image.svg")
-            : root.icon_key == "pin" ? @image-url("../../assets/icons/pin.svg")
-            : root.icon_key == "files" ? @image-url("../../assets/icons/files.svg")
-            : root.icon_key == "quicklinks" ? @image-url("../../assets/icons/quicklinks.svg")
-            : root.icon_key == "snippets" ? @image-url("../../assets/icons/snippets.svg")
-            : root.icon_key == "window" ? @image-url("../../assets/icons/window.svg")
-            : root.icon_key == "open_window" ? @image-url("../../assets/icons/open_window.svg")
+        colorize: #E2E8F0;
+        source: root.icon_key == "open_window" ? @image-url("../../assets/icons/open_window.svg")
             : root.icon_key == "snap_left" ? @image-url("../../assets/icons/snap_left.svg")
             : root.icon_key == "snap_right" ? @image-url("../../assets/icons/snap_right.svg")
             : root.icon_key == "snap_top" ? @image-url("../../assets/icons/snap_top.svg")
@@ -134,14 +203,10 @@ export component IconBadge inherits Rectangle {
             : root.icon_key == "snap_center" ? @image-url("../../assets/icons/snap_center.svg")
             : root.icon_key == "snap_max" ? @image-url("../../assets/icons/snap_max.svg")
             : root.icon_key == "monitor" ? @image-url("../../assets/icons/monitor.svg")
-            : root.icon_key == "calculator" ? @image-url("../../assets/icons/calculator.svg")
-            : root.icon_key == "script" ? @image-url("../../assets/icons/script.svg")
             : root.icon_key == "lock" ? @image-url("../../assets/icons/lock.svg")
             : root.icon_key == "sleep" ? @image-url("../../assets/icons/sleep.svg")
-            : root.icon_key == "trash" ? @image-url("../../assets/icons/trash.svg")
             : root.icon_key == "theme" ? @image-url("../../assets/icons/theme.svg")
             : root.icon_key == "refresh" ? @image-url("../../assets/icons/refresh.svg")
-            : root.icon_key == "settings" ? @image-url("../../assets/icons/settings.svg")
             : @image-url("../../assets/icons/script.svg");
     }
 }

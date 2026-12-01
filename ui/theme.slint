@@ -12,6 +12,34 @@ export struct UiResultItem {
     is_calculator: bool,
     is_favorite: bool,
     alias: string,
+    swatch_color: color,
+    has_swatch: bool,
+}
+
+export struct UiDockItem {
+    id: string,
+    provider_id: string,
+    title: string,
+    icon: image,
+    has_icon: bool,
+    icon_key: string,
+    slot_hint: string,
+}
+
+export struct UiStatItem {
+    value: string,
+    label: string,
+}
+
+export struct UiPreviewChip {
+    label: string,
+    kind: string,
+    payload: string,
+}
+
+export struct UiAiBlock {
+    text: string,
+    is_code: bool,
 }
 
 export struct UiActionItem {
@@ -75,6 +103,10 @@ export struct UiSettingsState {
     theme_mode: int,
     window_size_preset: int,
     surface_opacity_mode: int,
+    accent_preset: int,
+    compact_density: bool,
+    show_root_preview: bool,
+    show_favorites_dock: bool,
     show_quick_ai_hint: bool,
 
     // Tab 2: Search & Files
@@ -124,99 +156,165 @@ export struct UiSettingsState {
 
 export global Theme {
     in-out property <bool> dark_mode: true;
-    // 0 = Frosted, 1 = Balanced, 2 = Solid
+    // 0 = Acrylic (Frosted), 1 = Mica (Balanced), 2 = Solid
     in-out property <int> surface_opacity_mode: 1;
+    // 0 = Fluent Sky (Wincast), 1 = Indigo, 2 = Orchid, 3 = Coral, 4 = Emerald, 5 = Mono
+    in-out property <int> accent_preset: 0;
+    in-out property <bool> compact_density: false;
 
-    // Achromatic Zinc dark/light glass palette (zero blue/purple cast)
+    // Luminous Obsidian / Authentic Windows 11 Fluent Porcelain surfaces
     out property <color> surface_window: root.dark_mode
-        ? (root.surface_opacity_mode == 0 ? rgba(20, 20, 22, 0.82)
-            : root.surface_opacity_mode == 2 ? rgba(20, 20, 22, 0.98)
-            : rgba(20, 20, 22, 0.91))
-        : (root.surface_opacity_mode == 0 ? rgba(248, 248, 250, 0.85)
-            : root.surface_opacity_mode == 2 ? rgba(248, 248, 250, 0.99)
-            : rgba(248, 248, 250, 0.93));
-    out property <color> surface_elevated: root.dark_mode ? rgba(24, 24, 27, 0.98) : rgba(255, 255, 255, 0.98);
-    out property <color> surface_pill: root.dark_mode ? rgba(36, 36, 40, 0.86) : rgba(240, 240, 244, 0.94);
-    out property <color> surface_subtle: root.dark_mode ? rgba(255, 255, 255, 0.025) : rgba(9, 9, 11, 0.028);
-    out property <color> surface_card: root.dark_mode ? rgba(255, 255, 255, 0.035) : rgba(9, 9, 11, 0.03);
-    out property <color> surface_input: root.dark_mode ? rgba(0, 0, 0, 0.28) : rgba(9, 9, 11, 0.055);
-    out property <color> surface_segment_active: root.dark_mode ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.96);
-    out property <color> surface_scrim: root.dark_mode ? rgba(0, 0, 0, 0.36) : rgba(9, 9, 11, 0.14);
-    out property <color> preview_media_bg: root.dark_mode ? rgba(12, 14, 20, 0.55) : rgba(9, 9, 11, 0.05);
+        ? (root.surface_opacity_mode == 0 ? rgba(19, 20, 27, 0.78)
+            : root.surface_opacity_mode == 2 ? rgba(20, 21, 26, 0.99)
+            : rgba(20, 21, 27, 0.89))
+        : (root.surface_opacity_mode == 0 ? rgba(238, 241, 247, 0.84)
+            : root.surface_opacity_mode == 2 ? rgba(240, 243, 248, 0.99)
+            : rgba(238, 241, 247, 0.94));
+    out property <color> surface_pane: root.dark_mode ? rgba(0, 0, 0, 0.16) : rgba(226, 232, 240, 0.45);
+    out property <color> surface_footer: root.dark_mode ? rgba(0, 0, 0, 0.26) : rgba(226, 232, 240, 0.62);
+    out property <color> surface_elevated: root.dark_mode ? #1B1C24 : #FFFFFF;
+    out property <color> surface_pill: root.dark_mode ? rgba(255, 255, 255, 0.065) : rgba(255, 255, 255, 0.78);
+    out property <color> surface_subtle: root.dark_mode ? rgba(255, 255, 255, 0.028) : rgba(255, 255, 255, 0.45);
+    out property <color> surface_card: root.dark_mode ? rgba(255, 255, 255, 0.04) : rgba(255, 255, 255, 0.86);
+    out property <color> surface_input: root.dark_mode ? rgba(0, 0, 0, 0.30) : rgba(15, 23, 42, 0.065);
+    out property <color> surface_segment_active: root.dark_mode ? rgba(255, 255, 255, 0.12) : #FFFFFF;
+    out property <color> surface_scrim: root.dark_mode ? rgba(0, 0, 0, 0.56) : rgba(15, 23, 42, 0.26);
+    out property <color> preview_media_bg: root.dark_mode ? rgba(11, 13, 20, 0.65) : rgba(255, 255, 255, 0.82);
 
-    // Specular neutral glass borders
-    out property <color> border_window: root.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(9, 9, 11, 0.14);
-    out property <color> border_elevated: root.dark_mode ? rgba(255, 255, 255, 0.14) : rgba(9, 9, 11, 0.14);
-    out property <color> border_pill: root.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(9, 9, 11, 0.14);
-    out property <color> scrollbar_track: root.dark_mode ? rgba(255, 255, 255, 0.05) : rgba(9, 9, 11, 0.05);
-    out property <color> scrollbar_thumb: root.dark_mode ? rgba(255, 255, 255, 0.30) : rgba(9, 9, 11, 0.28);
-    out property <color> divider: root.dark_mode ? rgba(255, 255, 255, 0.08) : rgba(9, 9, 11, 0.09);
+    // Specular glass borders & hairlines
+    out property <color> border_window: root.dark_mode ? rgba(255, 255, 255, 0.13) : rgba(15, 23, 42, 0.14);
+    out property <color> border_elevated: root.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(15, 23, 42, 0.16);
+    out property <color> border_pill: root.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.14);
+    out property <color> scrollbar_track: root.dark_mode ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04);
+    out property <color> scrollbar_thumb: root.dark_mode ? rgba(255, 255, 255, 0.24) : rgba(15, 23, 42, 0.22);
+    out property <color> divider: root.dark_mode ? rgba(255, 255, 255, 0.075) : rgba(15, 23, 42, 0.10);
 
-    // Three-level achromatic luminance hierarchy (WCAG 2.1 AA >= 4.5:1 across Dark & Light Acrylic)
-    out property <color> text_primary: root.dark_mode ? rgba(240, 240, 242, 1.0) : rgba(20, 20, 24, 1.0);
-    out property <color> text_secondary: root.dark_mode ? rgba(168, 168, 178, 1.0) : rgba(72, 72, 82, 1.0);
-    out property <color> text_muted: root.dark_mode ? rgba(138, 138, 148, 1.0) : rgba(88, 88, 98, 1.0);
-    out property <color> text_selected_primary: root.dark_mode ? rgba(255, 255, 255, 1.0) : rgba(9, 9, 11, 1.0);
-    out property <color> text_selected_secondary: root.dark_mode ? rgba(196, 196, 204, 1.0) : rgba(58, 58, 66, 1.0);
+    // Three-level luminance hierarchy (WCAG 2.1 AA >= 4.5:1 across Dark & Light glass)
+    out property <color> text_primary: root.dark_mode ? #F2F3F7 : #14151B;
+    out property <color> text_secondary: root.dark_mode ? #B0B4C0 : #3E4250;
+    out property <color> text_muted: root.dark_mode ? #8D91A0 : #525768;
+    out property <color> text_selected_primary: root.dark_mode ? #FFFFFF : #0B0C10;
+    out property <color> text_selected_secondary: root.dark_mode ? #CBD0DC : #333745;
 
-    // Monochrome selection & interactive surfaces
-    out property <color> accent: root.dark_mode ? rgba(244, 244, 245, 1.0) : rgba(24, 24, 27, 1.0);
-    out property <color> accent_soft_bg: root.dark_mode ? rgba(255, 255, 255, 0.08) : rgba(9, 9, 11, 0.06);
-    out property <color> accent_border: root.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(9, 9, 11, 0.15);
-    out property <color> accent_selection: root.dark_mode ? rgba(255, 255, 255, 0.18) : rgba(9, 9, 11, 0.14);
-    out property <color> shimmer_fill: root.dark_mode ? rgba(255, 255, 255, 0.45) : rgba(24, 24, 27, 0.35);
+    // 6 Curated Accent Presets (default: Wincast Fluent Sky / Cast Cobalt)
+    out property <color> accent: root.dark_mode
+        ? (root.accent_preset == 1 ? #6E8BFF
+            : root.accent_preset == 2 ? #B28CFF
+            : root.accent_preset == 3 ? #FF7A59
+            : root.accent_preset == 4 ? #3DDC97
+            : root.accent_preset == 5 ? #E8E8EE
+            : #60CDFF)
+        : (root.accent_preset == 1 ? #4F46E5
+            : root.accent_preset == 2 ? #7C3AED
+            : root.accent_preset == 3 ? #C2410C
+            : root.accent_preset == 4 ? #047857
+            : root.accent_preset == 5 ? #18181B
+            : #0052A3);
 
-    out property <color> row_selected_bg: root.dark_mode ? rgba(255, 255, 255, 0.105) : rgba(9, 9, 11, 0.075);
-    out property <color> row_selected_border: transparent;
-    out property <color> row_hover_bg: root.dark_mode ? rgba(255, 255, 255, 0.048) : rgba(9, 9, 11, 0.045);
+    out property <color> accent_2: root.dark_mode
+        ? (root.accent_preset == 1 ? #A77BFF
+            : root.accent_preset == 2 ? #F472B6
+            : root.accent_preset == 3 ? #FFB84D
+            : root.accent_preset == 4 ? #2DD4BF
+            : root.accent_preset == 5 ? #9AA0AD
+            : #388BFD)
+        : (root.accent_preset == 1 ? #7C3AED
+            : root.accent_preset == 2 ? #DB2777
+            : root.accent_preset == 3 ? #EA580C
+            : root.accent_preset == 4 ? #0D9488
+            : root.accent_preset == 5 ? #52525B
+            : #2563EB);
+
+    out property <color> accent_text_on: root.dark_mode
+        ? (root.accent_preset == 1 ? #FFFFFF : #09131C)
+        : #FFFFFF;
+
+    out property <color> accent_soft_bg: root.dark_mode
+        ? (root.accent_preset == 1 ? rgba(110, 139, 255, 0.17)
+            : root.accent_preset == 2 ? rgba(178, 140, 255, 0.17)
+            : root.accent_preset == 3 ? rgba(255, 122, 89, 0.17)
+            : root.accent_preset == 4 ? rgba(61, 220, 151, 0.16)
+            : root.accent_preset == 5 ? rgba(255, 255, 255, 0.10)
+            : rgba(96, 205, 255, 0.15))
+        : (root.accent_preset == 1 ? rgba(79, 70, 229, 0.10)
+            : root.accent_preset == 2 ? rgba(124, 58, 237, 0.10)
+            : root.accent_preset == 3 ? rgba(194, 65, 12, 0.10)
+            : root.accent_preset == 4 ? rgba(4, 120, 87, 0.10)
+            : root.accent_preset == 5 ? rgba(24, 24, 27, 0.08)
+            : rgba(0, 82, 163, 0.10));
+
+    out property <color> accent_border: root.dark_mode
+        ? (root.accent_preset == 1 ? rgba(110, 139, 255, 0.38)
+            : root.accent_preset == 2 ? rgba(178, 140, 255, 0.38)
+            : root.accent_preset == 3 ? rgba(255, 122, 89, 0.38)
+            : root.accent_preset == 4 ? rgba(61, 220, 151, 0.36)
+            : root.accent_preset == 5 ? rgba(255, 255, 255, 0.22)
+            : rgba(96, 205, 255, 0.36))
+        : (root.accent_preset == 1 ? rgba(79, 70, 229, 0.28)
+            : root.accent_preset == 2 ? rgba(124, 58, 237, 0.28)
+            : root.accent_preset == 3 ? rgba(194, 65, 12, 0.28)
+            : root.accent_preset == 4 ? rgba(4, 120, 87, 0.28)
+            : root.accent_preset == 5 ? rgba(24, 24, 27, 0.22)
+            : rgba(0, 82, 163, 0.28));
+
+    out property <color> accent_selection: root.dark_mode ? rgba(96, 205, 255, 0.26) : rgba(0, 82, 163, 0.18);
+    out property <color> shimmer_fill: root.accent;
+
+    // Selection & hover states
+    out property <color> row_selected_bg: root.dark_mode ? rgba(255, 255, 255, 0.095) : #FFFFFF;
+    out property <color> row_selected_border: root.dark_mode ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.11);
+    out property <color> row_hover_bg: root.dark_mode ? rgba(255, 255, 255, 0.048) : rgba(255, 255, 255, 0.56);
+    out property <color> row_pressed_bg: root.dark_mode ? rgba(255, 255, 255, 0.125) : rgba(15, 23, 42, 0.07);
 
     // Settings switch & primary button tokens
-    out property <color> toggle_on_bg: root.dark_mode ? rgba(240, 240, 244, 0.94) : rgba(24, 24, 27, 0.92);
-    out property <color> toggle_off_bg: root.dark_mode ? rgba(255, 255, 255, 0.15) : rgba(9, 9, 11, 0.18);
-    out property <color> toggle_on_knob: root.dark_mode ? rgba(20, 20, 22, 1.0) : rgba(255, 255, 255, 1.0);
-    out property <color> toggle_off_knob: root.dark_mode ? rgba(228, 228, 231, 1.0) : rgba(255, 255, 255, 1.0);
-    out property <color> btn_primary_bg: root.dark_mode ? rgba(240, 240, 244, 0.94) : rgba(24, 24, 27, 0.92);
-    out property <color> btn_primary_fg: root.dark_mode ? rgba(20, 20, 22, 1.0) : rgba(250, 250, 252, 1.0);
+    out property <color> toggle_on_bg: root.accent;
+    out property <color> toggle_off_bg: root.dark_mode ? rgba(255, 255, 255, 0.14) : rgba(15, 23, 42, 0.18);
+    out property <color> toggle_on_knob: root.accent_text_on;
+    out property <color> toggle_off_knob: root.dark_mode ? #D2D5DF : #FFFFFF;
+    out property <color> btn_primary_bg: root.accent;
+    out property <color> btn_primary_fg: root.accent_text_on;
 
     // Calculator inline card
-    out property <color> calc_card_bg: root.dark_mode ? rgba(255, 255, 255, 0.05) : rgba(9, 9, 11, 0.04);
-    out property <color> calc_card_border: root.dark_mode ? rgba(255, 255, 255, 0.10) : rgba(9, 9, 11, 0.10);
+    out property <color> calc_card_bg: root.dark_mode ? rgba(255, 255, 255, 0.045) : rgba(15, 23, 42, 0.038);
+    out property <color> calc_card_border: root.dark_mode ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.10);
 
-    // Badges & outlined keycaps
-    out property <color> icon_badge_bg: root.dark_mode ? rgba(255, 255, 255, 0.06) : rgba(9, 9, 11, 0.05);
-    out property <color> badge_bg: root.dark_mode ? rgba(255, 255, 255, 0.06) : rgba(9, 9, 11, 0.055);
-    out property <color> badge_border: root.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(9, 9, 11, 0.12);
-    out property <color> keycap_bg: transparent;
-    out property <color> keycap_border: root.dark_mode ? rgba(255, 255, 255, 0.22) : rgba(9, 9, 11, 0.22);
+    // Badges & tactile keycaps
+    out property <color> icon_badge_bg: root.dark_mode ? rgba(255, 255, 255, 0.07) : rgba(15, 23, 42, 0.055);
+    out property <color> badge_bg: root.dark_mode ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.055);
+    out property <color> badge_border: root.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.12);
+    out property <color> keycap_bg: root.dark_mode ? rgba(255, 255, 255, 0.065) : rgba(255, 255, 255, 0.72);
+    out property <color> keycap_border: root.dark_mode ? rgba(255, 255, 255, 0.14) : rgba(15, 23, 42, 0.18);
 
     // Semantic status colors
-    out property <color> toast_bg: root.dark_mode ? rgba(36, 36, 40, 0.94) : rgba(240, 240, 244, 0.96);
-    out property <color> toast_border: root.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(9, 9, 11, 0.14);
-    out property <color> warning_bg: root.dark_mode ? rgba(66, 46, 12, 0.92) : rgba(255, 244, 214, 0.96);
-    out property <color> warning_border: root.dark_mode ? rgba(245, 190, 70, 0.40) : rgba(180, 118, 0, 0.36);
+    out property <color> star_gold: root.dark_mode ? #F5C451 : #CA8A04;
+    out property <color> status_green: root.dark_mode ? #3DDC97 : #059669;
+    out property <color> toast_bg: root.dark_mode ? rgba(36, 38, 48, 0.97) : rgba(255, 255, 255, 0.98);
+    out property <color> toast_border: root.dark_mode ? rgba(255, 255, 255, 0.15) : rgba(15, 23, 42, 0.14);
+    out property <color> warning_bg: root.dark_mode ? rgba(66, 46, 12, 0.96) : rgba(255, 244, 214, 0.98);
+    out property <color> warning_border: root.dark_mode ? rgba(245, 190, 70, 0.44) : rgba(180, 118, 0, 0.36);
     out property <color> warning_text: root.dark_mode ? rgba(253, 216, 112, 1.0) : rgba(110, 63, 0, 1.0);
-    out property <color> destructive: root.dark_mode ? rgba(255, 99, 99, 1.0) : rgba(180, 35, 24, 1.0);
-    out property <color> destructive_selected_bg: root.dark_mode ? rgba(255, 99, 99, 0.14) : rgba(253, 232, 232, 0.95);
-    out property <color> destructive_border: root.dark_mode ? rgba(255, 99, 99, 0.30) : rgba(180, 35, 24, 0.30);
+    out property <color> destructive: root.dark_mode ? #FF7B7B : #B42318;
+    out property <color> destructive_selected_bg: root.dark_mode ? rgba(255, 107, 107, 0.16) : rgba(253, 232, 232, 0.96);
+    out property <color> destructive_border: root.dark_mode ? rgba(255, 107, 107, 0.34) : rgba(180, 35, 24, 0.30);
 
     // Typography & spatial rhythm
     out property <string> font_sans: "Segoe UI Variable Text";
     out property <string> font_mono: "Cascadia Mono";
-    out property <length> font_query: 16.5px;
-    out property <length> font_calc: 20px;
+    out property <length> font_query: 17.5px;
+    out property <length> font_calc: 22px;
     out property <length> font_title: 13.5px;
     out property <length> font_body: 12px;
     out property <length> font_caption: 11px;
 
-    out property <length> radius_window: 14px;
-    out property <length> radius_panel: 10px;
-    out property <length> radius_row: 8px;
-    out property <length> radius_pill: 6px;
-    out property <length> radius_keycap: 4px;
+    out property <length> radius_window: 16px;
+    out property <length> radius_panel: 12px;
+    out property <length> radius_row: 9px;
+    out property <length> radius_pill: 8px;
+    out property <length> radius_keycap: 5px;
 
-    out property <length> search_bar_height: 54px;
-    out property <length> footer_bar_height: 40px;
-    out property <length> row_height: 38px;
+    out property <length> search_bar_height: 56px;
+    out property <length> footer_bar_height: 42px;
+    out property <length> row_height: root.compact_density ? 34px : 40px;
     out property <length> section_height: 26px;
     out property <length> calc_row_height: 66px;
 }

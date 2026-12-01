@@ -110,7 +110,7 @@ impl CalculatorProvider {
         }
         let converted = req.amount / from_rate * to_rate;
         let formatted = format_currency(converted, &req.to);
-        Some((formatted, format!("{raw} (cached rate)")))
+        Some((formatted, raw.to_string()))
     }
 
     fn trigger_currency_refresh(&self) {

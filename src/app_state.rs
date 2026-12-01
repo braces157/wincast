@@ -13,13 +13,15 @@ use crate::core::engine::{QueryResponse, QueryWorker, SearchEngine};
 use crate::core::settings::{AppSettings, Keybinds, normalize_keybind};
 use crate::core::storage::{Storage, expand_snippet};
 use crate::core::types::{
-    ActionItem, ExecEnv, ExecOutcome, FileFilter, IconSource, PreviewContent, ResultItem, ViewMode,
+    ActionItem, ClipboardFilter, ExecEnv, ExecOutcome, FileFilter, IconSource, PreviewContent,
+    ResultItem, ViewMode,
 };
-use crate::core::{cleanup_files, format_image_meta, load_png_rgba_scaled, section_for_provider};
-use crate::extensions::ai_chat::{AiConfig, AiStreamEvent, AiStreamHandle, start_stream};
+use crate::core::{cleanup_files, load_png_rgba_scaled, section_for_provider};
+use crate::extensions::ai_chat::{AiConfig, AiStreamHandle};
 use crate::extensions::host::ExtensionHost;
 use crate::indexer::FileIndexManager;
-use crate::platform::icons::{IconLoader, RgbaIcon};
+use crate::inspector::build_inspector_for_item;
+use crate::platform::icons::{IconLoader, RgbaIcon, downsample_rgba_box};
 use crate::platform::message_loop::{LoopCommand, MessageLoopHandle, PlatformEvent};
 use crate::platform::paste::{
     PasteResult, copy_image_to_clipboard, copy_text_to_clipboard, is_current_process_elevated,
@@ -34,7 +36,11 @@ use crate::settings_ui::{
     close_settings_view, open_settings_tab, open_settings_view, start_assign_hotkey_for_item,
     start_set_alias_for_item,
 };
-use crate::{AppWindow, UiActionItem, UiMetaRow, UiResultItem};
+use crate::ui_bridge::{
+    apply_inspector_snapshot, clear_inspector_ui, handle_ai_clear_answer, refresh_favorites_dock,
+    resolve_row_swatch, start_ai_canvas_stream, sync_action_target_header,
+};
+use crate::{AppWindow, UiActionItem, UiResultItem};
 
 pub struct SharedRuntime {
     pub storage: Arc<Mutex<Storage>>,
@@ -56,6 +62,7 @@ pub struct UiState {
     pub mode: ViewMode,
     pub results: Vec<ResultItem>,
     pub result_model: Rc<VecModel<UiResultItem>>,
+    pub dock_targets: Vec<(String, &'static str)>,
     pub selected_index: usize,
     pub current_gen: u64,
     pub all_actions: Vec<ActionItem>,
@@ -69,6 +76,7 @@ impl Default for UiState {
             mode: ViewMode::Root,
             results: Vec::new(),
             result_model: Rc::new(VecModel::default()),
+            dock_targets: Vec::new(),
             selected_index: 0,
             current_gen: 0,
             all_actions: Vec::new(),
@@ -172,11 +180,20 @@ pub fn enter_mode(
         return;
     }
     let leaving_files = !matches!(new_mode, ViewMode::Files);
-    if leaving_files {
+    let leaving_clip = !matches!(new_mode, ViewMode::Clipboard);
+    if leaving_files || leaving_clip {
         rt.engine.update_prefs(|p| {
-            p.folder_scope = None;
-            p.file_filter = FileFilter::All;
+            if leaving_files {
+                p.folder_scope = None;
+                p.file_filter = FileFilter::All;
+            }
+            if leaving_clip {
+                p.clipboard_filter = ClipboardFilter::All;
+            }
         });
+    }
+    if !matches!(new_mode, ViewMode::AiChat) {
+        handle_ai_clear_answer(rt, win);
     }
     ui.borrow_mut().mode = new_mode;
     win.set_query(SharedString::from(initial_query.as_str()));
@@ -194,7 +211,9 @@ pub fn reset_to_root_state(
     rt.engine.update_prefs(|p| {
         p.folder_scope = None;
         p.file_filter = FileFilter::All;
+        p.clipboard_filter = ClipboardFilter::All;
     });
+    handle_ai_clear_answer(rt, win);
     ui.borrow_mut().mode = ViewMode::Root;
     win.set_query(SharedString::new());
     sync_mode_chrome(rt, ui, win);
@@ -211,6 +230,7 @@ fn sync_mode_chrome(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &Ap
     win.set_is_split_mode(mode.is_split_mode());
     win.set_show_file_filter(matches!(mode, ViewMode::Files));
     win.set_file_filter_label(SharedString::from(prefs.file_filter.label()));
+    win.set_clipboard_filter(prefs.clipboard_filter.as_index());
     let scope_label = if matches!(mode, ViewMode::Files) {
         prefs
             .folder_scope
@@ -221,8 +241,8 @@ fn sync_mode_chrome(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &Ap
         String::new()
     };
     win.set_folder_scope_label(SharedString::from(scope_label));
-    if !mode.is_split_mode() {
-        clear_preview_ui(win);
+    if !mode.is_split_mode() && !mode.is_root() {
+        clear_inspector_ui(win);
     }
 }
 
@@ -285,9 +305,15 @@ pub fn apply_query_response(
             let section = if sec != last_sec { last_sec = sec; sec } else { "" };
             let is_favorite = settings_snap.is_favorite(&item.id);
             let alias = settings_snap.aliases.get(&item.id).map(String::as_str).unwrap_or("");
+            let (swatch_color, has_swatch) = resolve_row_swatch(item);
+            let display_title = if item.provider_id == "calculator" {
+                crate::inspector::format_value_with_commas(&item.title)
+            } else {
+                item.title.clone()
+            };
             rows.push(UiResultItem {
                 id: item.id.as_str().into(),
-                title: item.title.as_str().into(),
+                title: display_title.as_str().into(),
                 subtitle: item.subtitle.as_str().into(),
                 badge: item.badge.as_str().into(),
                 section: section.into(),
@@ -299,11 +325,14 @@ pub fn apply_query_response(
                 is_calculator: item.provider_id == "calculator",
                 is_favorite,
                 alias: alias.into(),
+                swatch_color,
+                has_swatch,
             });
             if !section.is_empty() {
                 section_count_before += 1;
             }
         }
+        let result_count = rows.len();
         st.result_model.set_vec(rows);
         win.set_results(ModelRc::from(st.result_model.clone()));
         win.set_selected_index(0);
@@ -312,7 +341,21 @@ pub fn apply_query_response(
         win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
         win.set_is_split_mode(resp.mode.is_split_mode());
         win.set_show_file_filter(matches!(resp.mode, ViewMode::Files));
+        let crumb = if matches!(resp.mode, ViewMode::AiChat) {
+            String::new()
+        } else if matches!(resp.mode, ViewMode::Clipboard) {
+            if result_count == 1 { "· 1 item".into() } else { format!("· {result_count} items") }
+        } else if !resp.is_empty_query && result_count > 0 {
+            if result_count == 1 { "· 1 result".into() } else { format!("· {result_count} results") }
+        } else {
+            String::new()
+        };
+        win.set_breadcrumb_text(SharedString::from(crumb));
         pending = icon_jobs;
+    }
+
+    if resp.mode.is_root() && resp.is_empty_query {
+        refresh_favorites_dock(rt, ui, &win, win_weak);
     }
 
     for (row_idx, key, expected_id) in pending {
@@ -331,7 +374,7 @@ pub fn apply_query_response(
                         if let Some(mut row) = model.row_data(row_idx)
                             && row.id.as_str() == expected_id
                         {
-                            row.icon = rgba_to_image(&rgba);
+                            row.icon = rgba_to_image_sized(&rgba, 64);
                             row.has_icon = true;
                             model.set_row_data(row_idx, row);
                         }
@@ -398,25 +441,25 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
     let Some(item) = item_opt else {
         win.set_actions(ModelRc::default());
         win.set_primary_action_label(SharedString::from("Open"));
-        clear_preview_ui(win);
+        win.set_action_target_title(SharedString::new());
+        win.set_action_target_subtitle(SharedString::new());
+        clear_inspector_ui(win);
         return;
     };
 
     let primary = resolved_actions.first().map(|a| a.title.as_str()).unwrap_or("Open");
     win.set_primary_action_label(SharedString::from(primary));
     set_actions_model(win, &resolved_actions, "");
+    sync_action_target_header(rt, win, &item);
 
-    if !mode.is_split_mode() {
-        clear_preview_ui(win);
+    let wants_inspector = mode.is_split_mode() || (mode.is_root() && settings.show_root_preview);
+    if !wants_inspector {
+        clear_inspector_ui(win);
         return;
     }
 
-    let preview = if matches!(item.preview, PreviewContent::None) {
-        rt.engine.build_preview(item.provider_id, &item.id)
-    } else {
-        item.preview
-    };
-    set_preview_ui(win, &item.title, &preview);
+    let snap = build_inspector_for_item(rt, &item, &settings);
+    apply_inspector_snapshot(rt, win, &snap);
 }
 
 pub fn filter_actions(ui: &Rc<RefCell<UiState>>, win: &AppWindow, filter: &str) {
@@ -526,9 +569,8 @@ pub fn execute_selected_action(
         return;
     }
 
-    let mut env =
+    let env =
         ExecEnv::new(rt.host.previous_hwnd(), Arc::clone(&rt.storage), Storage::data_dir());
-    env.clipboard_text = read_clipboard_text();
 
     if is_slow_command(item.provider_id, &item.id) {
         win.set_is_loading(true);
@@ -558,7 +600,7 @@ pub fn execute_selected_action(
     }
 }
 
-fn handle_outcome(
+pub(crate) fn handle_outcome(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
     win_weak: &Weak<AppWindow>,
@@ -594,17 +636,39 @@ fn handle_outcome(
         ExecOutcome::PasteText(text) => paste_or_warn(rt, ui, win_weak, win, Ok(text)),
         ExecOutcome::PasteImage(path) => paste_or_warn(rt, ui, win_weak, win, Err(path)),
         ExecOutcome::ShowPreview(PreviewContent::AiStream { prompt, loading: true, .. }) => {
-            start_ai_streaming(rt, win_weak, win, prompt);
+            start_ai_canvas_stream(rt, win_weak, win, prompt);
         }
         ExecOutcome::ShowPreview(other) => {
             win.set_is_split_mode(true);
-            set_preview_ui(win, "Preview", &other);
+            let mut snap = crate::inspector::InspectorSnapshot {
+                title: "Preview".into(),
+                eyebrow: "Preview".into(),
+                ..Default::default()
+            };
+            match other {
+                PreviewContent::Text(t) | PreviewContent::Markdown(t) => snap.text = t,
+                PreviewContent::Code { language, content } => {
+                    snap.eyebrow = format!("Code · {language}");
+                    snap.text = content;
+                    snap.is_code = true;
+                }
+                PreviewContent::ImagePath(p) => snap.image_path = Some(p),
+                PreviewContent::Rich { title, text, is_code, image_path, meta } => {
+                    snap.title = title;
+                    snap.text = text;
+                    snap.is_code = is_code;
+                    snap.image_path = image_path;
+                    snap.meta = meta;
+                }
+                _ => {}
+            }
+            apply_inspector_snapshot(rt, win, &snap);
         }
         ExecOutcome::RefreshResults => submit_query(rt, ui, win, win.get_query().to_string()),
     }
 }
 
-fn paste_or_warn(
+pub(crate) fn paste_or_warn(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
     win_weak: &Weak<AppWindow>,
@@ -630,48 +694,6 @@ fn paste_or_warn(
     }
 }
 
-fn start_ai_streaming(
-    rt: &Arc<SharedRuntime>,
-    win_weak: &Weak<AppWindow>,
-    win: &AppWindow,
-    prompt: String,
-) {
-    cancel_ai_stream(rt);
-    win.set_is_split_mode(true);
-    set_preview_ui(
-        win,
-        &format!("AI: {prompt}"),
-        &PreviewContent::AiStream { prompt: prompt.clone(), response: String::new(), loading: true },
-    );
-    let config = rt.ai_config.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let w_weak = win_weak.clone();
-    let acc = Arc::new(Mutex::new(String::new()));
-    let handle = start_stream(
-        config,
-        prompt,
-        Box::new(move |evt| {
-            let mut text = acc.lock().unwrap_or_else(|e| e.into_inner());
-            let done = match evt {
-                AiStreamEvent::Delta(chunk) => { text.push_str(&chunk); false }
-                AiStreamEvent::Done => true,
-                AiStreamEvent::Error(e) => { text.push_str(&format!("\n\n[Error: {e}]")); true }
-                AiStreamEvent::Cancelled => return,
-            };
-            let snapshot = text.clone();
-            drop(text);
-            let w_inner = w_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = w_inner.upgrade() {
-                    w.set_preview_text(SharedString::from(snapshot));
-                    w.set_preview_loading(!done);
-                }
-            });
-        }),
-    );
-    let mut slot = rt.ai_stream.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(handle);
-}
-
 pub fn handle_escape(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
     if win.get_settings_open() {
         close_settings_view(rt, win);
@@ -680,7 +702,10 @@ pub fn handle_escape(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &A
         win.set_action_filter(SharedString::new());
         win.invoke_focus_input();
     } else if cancel_ai_stream(rt) {
+        win.set_ai_streaming(false);
         win.set_preview_loading(false);
+    } else if win.get_ai_panel_active() {
+        handle_ai_clear_answer(rt, win);
     } else if !win.get_query().is_empty() {
         win.set_query(SharedString::new());
         submit_query(rt, ui, win, String::new());
@@ -720,7 +745,8 @@ pub fn handle_tab(
     win: &AppWindow,
 ) {
     let mode = ui.borrow().mode.clone();
-    if mode.is_root() && win.get_query().is_empty() {
+    let raw_query = win.get_query().to_string();
+    if mode.is_root() && raw_query.trim().is_empty() {
         enter_mode(rt, ui, win, ViewMode::AiChat, String::new());
         return;
     }
@@ -742,6 +768,10 @@ pub fn handle_tab(
     };
     if let Some(act_id) = selected_action {
         execute_selected_action(rt, ui, win_weak, Some(act_id));
+    } else if mode.is_root() && !raw_query.trim().is_empty() {
+        let q = raw_query.trim().to_string();
+        enter_mode(rt, ui, win, ViewMode::AiChat, q.clone());
+        start_ai_canvas_stream(rt, win_weak, win, q);
     }
 }
 
@@ -767,12 +797,20 @@ pub fn handle_copy_preview(
     win_weak: &Weak<AppWindow>,
     win: &AppWindow,
 ) {
-    let text = win.get_preview_text().to_string();
+    let text = {
+        let t = win.get_preview_text().to_string();
+        if !t.trim().is_empty() {
+            t
+        } else {
+            let big = win.get_preview_big_value().to_string();
+            if !big.trim().is_empty() { big } else { win.get_preview_title().to_string() }
+        }
+    };
     if text.trim().is_empty() {
         return;
     }
     match copy_text_to_clipboard(&text, true) {
-        Ok(()) => show_toast(ui, win_weak, win, "Copied preview to clipboard", false),
+        Ok(()) => show_toast(ui, win_weak, win, "Copied to clipboard", false),
         Err(e) => show_toast(ui, win_weak, win, &format!("Copy failed: {e}"), true),
     }
 }
@@ -1010,8 +1048,9 @@ fn dispatch_custom_hotkey(
                 .and_then(|v| v.into_iter().find(|sn| sn.id == b.target_id))
                 .map(|sn| sn.body);
             if let Some(body) = body {
+                let clip = body.contains("{clipboard}").then(read_clipboard_text).flatten();
                 let _ = paste_text_to_window(
-                    &expand_snippet(&body, read_clipboard_text().as_deref()),
+                    &expand_snippet(&body, clip.as_deref()),
                     rt.host.snapshot_previous_window(),
                 );
             }
@@ -1048,88 +1087,6 @@ pub fn show_toast(
         });
 }
 
-fn clear_preview_ui(win: &AppWindow) {
-    win.set_show_preview(false);
-    win.set_preview_title(SharedString::new());
-    win.set_preview_text(SharedString::new());
-    win.set_preview_is_code(false);
-    win.set_preview_image(Image::default());
-    win.set_has_preview_image(false);
-    win.set_preview_loading(false);
-    win.set_preview_meta(ModelRc::default());
-}
-
-fn set_preview_ui(win: &AppWindow, title: &str, preview: &PreviewContent) {
-    match preview {
-        PreviewContent::None => clear_preview_ui(win),
-        PreviewContent::Text(t) | PreviewContent::Markdown(t) => {
-            win.set_show_preview(true);
-            win.set_preview_title(SharedString::from(title));
-            win.set_preview_text(SharedString::from(t.as_str()));
-            win.set_preview_is_code(false);
-            win.set_preview_image(Image::default());
-            win.set_has_preview_image(false);
-            win.set_preview_loading(false);
-            win.set_preview_meta(ModelRc::default());
-        }
-        PreviewContent::Code { language, content } => {
-            win.set_show_preview(true);
-            win.set_preview_title(SharedString::from(format!("{title} ({language})")));
-            win.set_preview_text(SharedString::from(content.as_str()));
-            win.set_preview_is_code(true);
-            win.set_preview_image(Image::default());
-            win.set_has_preview_image(false);
-            win.set_preview_loading(false);
-            win.set_preview_meta(ModelRc::default());
-        }
-        PreviewContent::ImagePath(p) => {
-            let (img, has_img, meta_text) = match png_to_image_scaled(p, 560) {
-                Some((img, ow, oh)) => (img, true, format_image_meta(p, ow, oh)),
-                None => (Image::default(), false, "Image preview unavailable".into()),
-            };
-            win.set_show_preview(true);
-            win.set_preview_title(SharedString::from(title));
-            win.set_preview_text(SharedString::from(meta_text));
-            win.set_preview_is_code(false);
-            win.set_preview_image(img);
-            win.set_has_preview_image(has_img);
-            win.set_preview_loading(false);
-            win.set_preview_meta(ModelRc::default());
-        }
-        PreviewContent::AiStream { prompt, response, loading } => {
-            win.set_show_preview(true);
-            win.set_preview_title(SharedString::from(format!("AI: {prompt}")));
-            win.set_preview_text(SharedString::from(response.as_str()));
-            win.set_preview_is_code(false);
-            win.set_preview_image(Image::default());
-            win.set_has_preview_image(false);
-            win.set_preview_loading(*loading);
-            win.set_preview_meta(ModelRc::default());
-        }
-        PreviewContent::Rich { title: r_title, text, is_code, image_path, meta } => {
-            let (img, has_img) = image_path
-                .as_deref()
-                .and_then(|p| png_to_image_scaled(p, 560))
-                .map_or_else(|| (Image::default(), false), |(img, _, _)| (img, true));
-            let meta_rows: Vec<UiMetaRow> = meta
-                .iter()
-                .map(|m| UiMetaRow {
-                    label: SharedString::from(m.label.as_str()),
-                    value: SharedString::from(m.value.as_str()),
-                })
-                .collect();
-            win.set_show_preview(true);
-            win.set_preview_title(SharedString::from(r_title.as_str()));
-            win.set_preview_text(SharedString::from(text.as_str()));
-            win.set_preview_is_code(*is_code);
-            win.set_preview_image(img);
-            win.set_has_preview_image(has_img);
-            win.set_preview_loading(false);
-            win.set_preview_meta(ModelRc::new(VecModel::from(meta_rows)));
-        }
-    }
-}
-
 fn resolve_icon(
     rt: &Arc<SharedRuntime>,
     src: &IconSource,
@@ -1145,14 +1102,12 @@ fn resolve_icon(
                 pending.push((idx, p.clone(), item_id.to_string()));
                 let fallback = if item_id.starts_with("file:") {
                     "files"
-                } else if item_id.starts_with("win:") {
-                    "open_window"
                 } else {
-                    "window"
+                    "open_window"
                 };
                 (Image::default(), false, fallback.to_string())
             },
-            |hit| (rgba_to_image(&hit), true, String::new()),
+            |hit| (rgba_to_image_sized(&hit, 64), true, String::new()),
         ),
         IconSource::PngPath(p) => png_to_image_scaled(p, 48).map_or_else(
             || (Image::default(), false, "image".into()),
@@ -1161,7 +1116,7 @@ fn resolve_icon(
     }
 }
 
-fn rgba_to_image(icon: &RgbaIcon) -> Image {
+pub(crate) fn rgba_to_image(icon: &RgbaIcon) -> Image {
     Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         &icon.rgba,
         icon.width,
@@ -1169,7 +1124,12 @@ fn rgba_to_image(icon: &RgbaIcon) -> Image {
     ))
 }
 
-fn png_to_image_scaled(path: &Path, max_dim: u32) -> Option<(Image, u32, u32)> {
+pub(crate) fn rgba_to_image_sized(icon: &RgbaIcon, max_dim: u32) -> Image {
+    let scaled = downsample_rgba_box(icon, max_dim);
+    rgba_to_image(&scaled)
+}
+
+pub(crate) fn png_to_image_scaled(path: &Path, max_dim: u32) -> Option<(Image, u32, u32)> {
     let (w, h, rgba, ow, oh) = load_png_rgba_scaled(path, max_dim)?;
     Some((
         Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h)),
@@ -1178,7 +1138,7 @@ fn png_to_image_scaled(path: &Path, max_dim: u32) -> Option<(Image, u32, u32)> {
     ))
 }
 
-fn cancel_ai_stream(rt: &Arc<SharedRuntime>) -> bool {
+pub(crate) fn cancel_ai_stream(rt: &Arc<SharedRuntime>) -> bool {
     rt.ai_stream
         .lock()
         .unwrap_or_else(|e| e.into_inner())
