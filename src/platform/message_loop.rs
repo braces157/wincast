@@ -8,8 +8,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -20,9 +21,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
-    WM_HOTKEY, WM_SETTINGCHANGE, WNDCLASSW,
+    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -32,8 +33,18 @@ use crate::platform::window_host::system_uses_dark_mode;
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
 pub const WIN_TAP_HOTKEY_ID: i32 = 2;
 const WM_APP_CMD: u32 = WM_APP + 1;
+const CLIPBOARD_TIMER_ID: usize = 1;
+const CLIPBOARD_DEBOUNCE_MS: u32 = 80;
+const MAX_CLIPBOARD_RETRIES: u8 = 2;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn clipboard_owner_hwnd() -> Option<HWND> {
+    let raw = MESSAGE_WINDOW_HWND.load(Ordering::SeqCst);
+    (raw != 0).then_some(HWND(raw as *mut c_void))
+}
 
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
@@ -136,6 +147,8 @@ struct LoopState {
     registered_hotkeys: HashSet<i32>,
     current_toggle_hotkey: (u32, u32, String),
     clipboard_paused: bool,
+    last_clipboard_seq: u32,
+    clipboard_retry_count: u8,
 }
 
 fn run_loop(
@@ -187,6 +200,8 @@ fn run_loop(
         registered_hotkeys: HashSet::new(),
         current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
         clipboard_paused: false,
+        last_clipboard_seq: unsafe { GetClipboardSequenceNumber() },
+        clipboard_retry_count: 0,
     });
     if unsafe {
         RegisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID, HOT_KEY_MODIFIERS(default_mods), default_vk)
@@ -207,6 +222,7 @@ fn run_loop(
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
 
     let _tray: Option<TrayIcon> = init_tray(Arc::clone(&on_event));
+    MESSAGE_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
@@ -219,6 +235,7 @@ fn run_loop(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(state_ptr));
     }
+    MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
     hwnd_slot.store(0, Ordering::SeqCst);
 }
 
@@ -287,10 +304,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
-            if !state.clipboard_paused
-                && let Some(ev) = read_clipboard_update(&state.formats)
-            {
-                (state.on_event)(ev);
+            if !state.clipboard_paused {
+                state.clipboard_retry_count = 0;
+                unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == CLIPBOARD_TIMER_ID {
+                let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
+                if !state.clipboard_paused {
+                    handle_debounced_clipboard(hwnd, state);
+                }
             }
             LRESULT(0)
         }
@@ -309,6 +334,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             unsafe {
+                let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
                 let _ = RemoveClipboardFormatListener(hwnd);
                 for &id in &state.registered_hotkeys {
                     let _ = UnregisterHotKey(Some(hwnd), id);
@@ -384,6 +410,9 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) {
             }
             LoopCommand::SetClipboardPaused(paused) => {
                 state.clipboard_paused = paused;
+                if paused {
+                    let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
+                }
             }
             LoopCommand::Shutdown => {
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -393,9 +422,67 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) {
     }
 }
 
-fn read_clipboard_update(fmts: &ClipFormats) -> Option<PlatformEvent> {
-    if unsafe { OpenClipboard(None) }.is_err() {
-        return None;
+enum ClipboardReadError {
+    Busy,
+}
+
+enum RawClipboardData {
+    Utf16Text(Vec<u8>),
+    Png(Vec<u8>),
+    DibV5(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardFormatChoice {
+    Text,
+    Png,
+    DibV5,
+}
+
+fn choose_clipboard_format(
+    has_text: bool,
+    has_png: bool,
+    has_dibv5: bool,
+) -> Option<ClipboardFormatChoice> {
+    if has_text {
+        Some(ClipboardFormatChoice::Text)
+    } else if has_png {
+        Some(ClipboardFormatChoice::Png)
+    } else if has_dibv5 {
+        Some(ClipboardFormatChoice::DibV5)
+    } else {
+        None
+    }
+}
+
+fn handle_debounced_clipboard(hwnd: HWND, state: &mut LoopState) {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 && seq == state.last_clipboard_seq {
+        return;
+    }
+    match snapshot_clipboard(hwnd, &state.formats) {
+        Ok(raw_opt) => {
+            state.last_clipboard_seq = seq;
+            state.clipboard_retry_count = 0;
+            if let Some(raw) = raw_opt {
+                dispatch_clipboard_data(raw, Arc::clone(&state.on_event));
+            }
+        }
+        Err(ClipboardReadError::Busy) => {
+            if state.clipboard_retry_count < MAX_CLIPBOARD_RETRIES {
+                state.clipboard_retry_count += 1;
+                unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
+            }
+        }
+    }
+}
+
+fn snapshot_clipboard(
+    hwnd: HWND,
+    fmts: &ClipFormats,
+) -> std::result::Result<Option<RawClipboardData>, ClipboardReadError> {
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        return Err(ClipboardReadError::Busy);
     }
     struct Guard;
     impl Drop for Guard {
@@ -406,36 +493,86 @@ fn read_clipboard_update(fmts: &ClipFormats) -> Option<PlatformEvent> {
     let _guard = Guard;
 
     if should_ignore_clipboard(fmts) {
-        return None;
+        return Ok(None);
     }
-    if fmts.png != 0 && is_format_present(fmts.png) {
-        let bytes = read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES)?;
-        let (width, height) = probe_png_dimensions(&bytes)?;
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        return Some(PlatformEvent::ClipboardImage { hash, png_bytes: bytes, width, height });
+
+    let has_text = is_format_present(CF_UNICODETEXT.0 as u32);
+    let has_png = fmts.png != 0 && is_format_present(fmts.png);
+    let has_dibv5 = is_format_present(CF_DIBV5.0 as u32);
+
+    match choose_clipboard_format(has_text, has_png, has_dibv5) {
+        Some(ClipboardFormatChoice::Text) => {
+            if let Some(raw) =
+                read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES)
+            {
+                return Ok(Some(RawClipboardData::Utf16Text(raw)));
+            }
+            if has_png
+                && let Some(bytes) = read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES)
+            {
+                return Ok(Some(RawClipboardData::Png(bytes)));
+            }
+            Ok(None)
+        }
+        Some(ClipboardFormatChoice::Png) => {
+            Ok(read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES).map(RawClipboardData::Png))
+        }
+        Some(ClipboardFormatChoice::DibV5) => Ok(
+            read_clipboard_bytes(CF_DIBV5.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
+                .map(RawClipboardData::DibV5),
+        ),
+        None => Ok(None),
     }
-    if is_format_present(CF_DIBV5.0 as u32) {
-        let dib = read_clipboard_bytes(CF_DIBV5.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)?;
-        let (png_bytes, width, height) = dibv5_to_png(&dib)?;
-        let hash = blake3::hash(&png_bytes).to_hex().to_string();
-        return Some(PlatformEvent::ClipboardImage { hash, png_bytes, width, height });
-    }
-    if is_format_present(CF_UNICODETEXT.0 as u32) {
-        let raw = read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES)?;
-        let units: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&c| c != 0)
-            .collect();
-        let text = String::from_utf16_lossy(&units);
-        if !text.is_empty() {
-            let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-            return Some(PlatformEvent::ClipboardText { hash, text });
+}
+
+fn dispatch_clipboard_data(
+    raw: RawClipboardData,
+    on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+) {
+    match raw {
+        RawClipboardData::Utf16Text(bytes) => {
+            if let Some(ev) = decode_utf16_clipboard_text(&bytes) {
+                on_event(ev);
+            }
+        }
+        RawClipboardData::Png(bytes) => {
+            let _ = std::thread::Builder::new().name("wincast-clip-png".into()).spawn(move || {
+                if let Some((width, height)) = probe_png_dimensions(&bytes) {
+                    let hash = blake3::hash(&bytes).to_hex().to_string();
+                    on_event(PlatformEvent::ClipboardImage {
+                        hash,
+                        png_bytes: bytes,
+                        width,
+                        height,
+                    });
+                }
+            });
+        }
+        RawClipboardData::DibV5(dib) => {
+            let _ = std::thread::Builder::new().name("wincast-clip-dib".into()).spawn(move || {
+                if let Some((png_bytes, width, height)) = dibv5_to_png(&dib) {
+                    let hash = blake3::hash(&png_bytes).to_hex().to_string();
+                    on_event(PlatformEvent::ClipboardImage { hash, png_bytes, width, height });
+                }
+            });
         }
     }
-    None
+}
+
+fn decode_utf16_clipboard_text(raw: &[u8]) -> Option<PlatformEvent> {
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&c| c != 0)
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    if text.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+    Some(PlatformEvent::ClipboardText { hash, text })
 }
 
 fn should_ignore_clipboard(fmts: &ClipFormats) -> bool {
@@ -471,4 +608,41 @@ fn read_clipboard_bytes(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
 fn probe_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let reader = png::Decoder::new(bytes).read_info().ok()?;
     Some((reader.info().width, reader.info().height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_text_over_synthesized_dibv5() {
+        assert_eq!(
+            choose_clipboard_format(true, false, true),
+            Some(ClipboardFormatChoice::Text)
+        );
+        assert_eq!(
+            choose_clipboard_format(true, true, true),
+            Some(ClipboardFormatChoice::Text)
+        );
+        assert_eq!(
+            choose_clipboard_format(false, true, true),
+            Some(ClipboardFormatChoice::Png)
+        );
+        assert_eq!(
+            choose_clipboard_format(false, false, true),
+            Some(ClipboardFormatChoice::DibV5)
+        );
+        assert_eq!(choose_clipboard_format(false, false, false), None);
+    }
+
+    #[test]
+    fn decodes_null_terminated_utf16_clipboard_text() {
+        let wide: Vec<u16> = "hello\0ignored".encode_utf16().collect();
+        let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
+        match decode_utf16_clipboard_text(&bytes) {
+            Some(PlatformEvent::ClipboardText { text, .. }) => assert_eq!(text, "hello"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(decode_utf16_clipboard_text(&[0, 0]).is_none());
+    }
 }

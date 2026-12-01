@@ -377,7 +377,13 @@ impl Provider for AiChatProvider {
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         if item_id == "ai:ask" { return Ok(ExecOutcome::SwitchMode(ViewMode::AiChat)); }
-        let clip = env.clipboard_text.clone().or_else(crate::platform::paste::read_clipboard_text);
+        let needs_clip =
+            matches!(item_id, "ai:fix_grammar" | "ai:summarize_clipboard" | "ai:explain_code");
+        let clip = if needs_clip {
+            env.clipboard_text.clone().or_else(crate::platform::paste::read_clipboard_text)
+        } else {
+            env.clipboard_text.clone()
+        };
         let prompt = Self::build_prompt_for_item(item_id, clip.as_deref())
             .ok_or_else(|| anyhow!("unknown AI command: {item_id}"))?;
         if matches!(item_id, "ai:fix_grammar" | "ai:summarize_clipboard" | "ai:explain_code")
