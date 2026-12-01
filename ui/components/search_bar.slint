@@ -89,7 +89,7 @@ export component SearchBar inherits Rectangle {
                 alignment: center;
 
                 IconBadge {
-                    tile_size: 18px;
+                    tile_size: 20px;
                     tile_radius: 5px;
                     y: (parent.height - self.height) / 2;
                     icon_key: root.mode_icon_key;
@@ -288,9 +288,9 @@ export component SearchBar inherits Rectangle {
                     width: 16px;
                     height: 16px;
                     y: (parent.height - self.height) / 2;
-                    source: @image-url("../../assets/icons/crafted/ai.svg");
+                    source: @image-url("../../assets/icons/ai.svg");
+                    colorize: ai_touch.has-hover ? Theme.accent : Theme.text_secondary;
                     image-fit: contain;
-                    image-rendering: smooth;
                 }
 
                 Text {

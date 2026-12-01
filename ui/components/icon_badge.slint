@@ -1,11 +1,11 @@
 import { Theme } from "../theme.slint";
 
 export component BrandMark inherits Image {
-    in property <length> size: 18px;
+    in property <length> size: 20px;
     width: root.size;
     height: root.size;
     image-rendering: smooth;
-    source: root.size <= 22px
+    source: root.size <= 24px
         ? (Theme.dark_mode
             ? @image-url("../../assets/brand/masters/wincast-symbol-36-dark.svg")
             : @image-url("../../assets/brand/masters/wincast-symbol-36-color.svg"))
@@ -16,21 +16,21 @@ export component BrandMark inherits Image {
 }
 
 export component EnterIcon inherits Image {
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
     source: @image-url("../../assets/icons/enter.svg");
     colorize: Theme.text_secondary;
 }
 
 export component TabIcon inherits Image {
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
     source: @image-url("../../assets/icons/tab.svg");
     colorize: Theme.text_secondary;
 }
 
 export component SettingsIcon inherits Image {
-    in property <length> size: 13px;
+    in property <length> size: 16px;
     in property <color> tint: Theme.text_secondary;
     width: root.size;
     height: root.size;
@@ -94,7 +94,7 @@ export component SearchLensIcon inherits Path {
 
 export component ModeIcon inherits Image {
     in property <string> mode_label: "";
-    in property <length> size: 14px;
+    in property <length> size: 16px;
     in property <color> tint: #FFFFFF;
     width: root.size;
     height: root.size;
@@ -155,10 +155,10 @@ export component IconBadge inherits Rectangle {
         : Theme.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.14);
     clip: root.needs_housing;
 
-    // 1. Native Win32 app & file icons rendered directly at full HiDPI clarity (zero double-boxing)
+    // 1. Native Win32 app & file icons rendered directly at exact DPI physical pixels (zero double-boxing)
     if root.has_icon && !root.has_swatch: Image {
-        width: root.is_thumbnail ? (root.tile_size - 2px) : root.tile_size;
-        height: root.is_thumbnail ? (root.tile_size - 2px) : root.tile_size;
+        width: root.is_thumbnail ? (root.tile_size - 4px) : root.tile_size;
+        height: root.is_thumbnail ? (root.tile_size - 4px) : root.tile_size;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         source: root.icon;
@@ -188,10 +188,10 @@ export component IconBadge inherits Rectangle {
             : @image-url("../../assets/icons/crafted/script.svg");
     }
 
-    // 3. Restrained machined titanium tiles for secondary utility & snap glyphs
+    // 3. Restrained machined titanium tiles for secondary utility & snap glyphs (4px multiples for exact 1:1 HiDPI copy)
     if !root.has_icon && !root.has_swatch && !root.is_crafted: Image {
-        width: root.tile_size * 0.54;
-        height: root.tile_size * 0.54;
+        width: root.tile_size >= 40px ? 24px : (root.tile_size >= 28px ? 16px : 12px);
+        height: root.tile_size >= 40px ? 24px : (root.tile_size >= 28px ? 16px : 12px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         colorize: #E2E8F0;

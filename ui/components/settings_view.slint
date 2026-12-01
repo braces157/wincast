@@ -264,13 +264,13 @@ component SidebarTab inherits Rectangle {
         alignment: start;
 
         if root.use_brand: BrandMark {
-            size: 15px;
+            size: 16px;
             y: (parent.height - self.height) / 2;
         }
 
         if !root.use_brand: Image {
-            width: 15px;
-            height: 15px;
+            width: 16px;
+            height: 16px;
             y: (parent.height - self.height) / 2;
             source: root.icon;
             colorize: root.active ? Theme.accent : Theme.text_secondary;
@@ -539,7 +539,7 @@ export component SettingsView inherits Rectangle {
                             alignment: space-between;
 
                             Text {
-                                text: "v" + (root.state.app_version != "" ? root.state.app_version : "0.2.0");
+                                text: "v" + (root.state.app_version != "" ? root.state.app_version : "0.2.1");
                                 font-family: Theme.font_mono;
                                 font-size: 10.5px;
                                 color: Theme.text_muted;
@@ -1325,7 +1325,7 @@ export component SettingsView inherits Rectangle {
                                     spacing: 2px;
 
                                     Text {
-                                        text: "Wincast " + (root.state.app_version != "" ? root.state.app_version : "v0.2.0");
+                                        text: "Wincast " + (root.state.app_version != "" ? root.state.app_version : "v0.2.1");
                                         font-family: Theme.font_sans;
                                         font-size: 14px;
                                         font-weight: 600;

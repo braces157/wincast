@@ -519,6 +519,9 @@ fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<U
                 rt_blur.open_windows.set_launcher_hwnd(hwnd);
             }
         }
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+            host.set_current_dpi((*scale_factor * 96.0).round() as u32);
+        }
         if matches!(event, WindowEvent::Focused(false)) && host.should_hide_on_blur() {
             let settings_open = weak.upgrade().is_some_and(|w| w.get_settings_open());
             if !settings_open {
@@ -618,7 +621,7 @@ mod visual_snapshots {
         MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
     };
     use slint::platform::{Platform, WindowAdapter, WindowEvent as SlintWindowEvent};
-    use slint::{PhysicalSize, SharedString};
+    use slint::{Model, PhysicalSize, SharedString};
 
     use crate::core::engine::QueryResponse;
     use crate::core::settings::ThemeMode;
@@ -926,7 +929,81 @@ mod visual_snapshots {
         assert_fixed_size(&app, &rt.host, "root_search_light");
         render_shot(&sw, &clock_ms, &out_dir.join("root-search-light.png"), LIGHT_BG);
 
+        // 9. Exact 175% Windows DPI (168 DPI = 1.75x) with 256x256 smooth curved native app icon
+        {
+            let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
+            s.theme_mode = ThemeMode::Dark;
+        }
+        app.set_dark_mode(true);
+        sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 1.75 });
+        sw.set_size(PhysicalSize::new(1610, 1015));
+        ui.borrow_mut().mode = ViewMode::Root;
+        app.set_query(SharedString::new());
+        run_sync_query(&rt, &ui, &app, "");
+
+        let app_icon_256 = synthetic_curved_app_icon_256();
+        let row_px = crate::app_state::physical_icon_px(28.0, 1.75);
+        let hero_px = crate::app_state::physical_icon_px(48.0, 1.75);
+        assert_eq!((row_px, hero_px), (49, 84));
+        let model = app.get_results();
+        if let Some(mut first) = model.row_data(0) {
+            first.title = SharedString::from("Antigravity");
+            first.badge = SharedString::from("Application");
+            first.icon = crate::app_state::rgba_to_image_sized(&app_icon_256, row_px);
+            first.has_icon = true;
+            model.set_row_data(0, first);
+        }
+        app.set_preview_eyebrow(SharedString::from("Application"));
+        app.set_preview_title(SharedString::from("Antigravity"));
+        app.set_preview_subtitle(SharedString::from("Windows Application"));
+        app.set_preview_icon(crate::app_state::rgba_to_image_sized(&app_icon_256, hero_px));
+        app.set_preview_has_icon(true);
+        app.set_show_preview(true);
+        render_shot(&sw, &clock_ms, &out_dir.join("root-search-dark-dpi175.png"), DARK_BG);
+
         rt.file_index.shutdown();
         let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    fn synthetic_curved_app_icon_256() -> crate::platform::icons::RgbaIcon {
+        let size = 256usize;
+        let mut rgba = vec![0u8; size * size * 4];
+        let half = 112.0f32;
+        let radius = 44.0f32;
+        for y in 0..size {
+            for x in 0..size {
+                let px = x as f32 - 127.5;
+                let py = y as f32 - 127.5;
+                let qx = px.abs() - (half - radius);
+                let qy = py.abs() - (half - radius);
+                let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+                let alpha = (0.5 - sdf).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                // Rainbow arch curve inside white rounded-square tile
+                let arch_y = -62.0 + 0.022 * px * px;
+                let dist_arch = (py - arch_y).abs();
+                let in_arch = px.abs() < 68.0 && py < 66.0;
+                let stroke_cov = if in_arch { (16.0 - dist_arch).clamp(0.0, 1.0) } else { 0.0 };
+                let t = ((px + 68.0) / 136.0).clamp(0.0, 1.0);
+                let ar = if t < 0.35 { 66.0 + t * 500.0 } else { 234.0 - (t - 0.35) * 260.0 };
+                let ag = if t < 0.5 { 133.0 + t * 180.0 } else { 220.0 - (t - 0.5) * 140.0 };
+                let ab = if t < 0.5 { 244.0 - t * 300.0 } else { 94.0 + (t - 0.5) * 290.0 };
+                let r = 252.0 * (1.0 - stroke_cov) + ar.clamp(0.0, 255.0) * stroke_cov;
+                let g = 253.0 * (1.0 - stroke_cov) + ag.clamp(0.0, 255.0) * stroke_cov;
+                let b = 255.0 * (1.0 - stroke_cov) + ab.clamp(0.0, 255.0) * stroke_cov;
+                let i = (y * size + x) * 4;
+                rgba[i] = r.round() as u8;
+                rgba[i + 1] = g.round() as u8;
+                rgba[i + 2] = b.round() as u8;
+                rgba[i + 3] = (alpha * 255.0).round() as u8;
+            }
+        }
+        crate::platform::icons::RgbaIcon {
+            width: size as u32,
+            height: size as u32,
+            rgba,
+        }
     }
 }
