@@ -2,6 +2,7 @@ use std::io::BufWriter;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use lru::LruCache;
@@ -18,7 +19,10 @@ use windows::Win32::UI::Shell::{
 use windows::core::PCWSTR;
 
 const CACHE_CAPACITY: usize = 256;
-const ICON_SIZE_PX: i32 = 128;
+const PREVIEW_CACHE_CAPACITY: usize = 16;
+const ICON_SIZE_PX: i32 = 256;
+const PNG_THUMB_MAX_PX: u32 = 128;
+const PNG_THUMB_PREFIX: &str = "png_thumb:";
 
 #[derive(Clone)]
 pub struct RgbaIcon {
@@ -27,14 +31,30 @@ pub struct RgbaIcon {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct PreviewBitmap {
+    pub icon: RgbaIcon,
+    pub meta_text: String,
+}
+
 struct IconRequest {
     key: String,
     on_ready: Box<dyn FnOnce(Option<RgbaIcon>) + Send>,
 }
 
+struct PreviewRequest {
+    generation: u64,
+    path: PathBuf,
+    max_dim: u32,
+    on_ready: Box<dyn FnOnce(u64, Option<PreviewBitmap>) + Send>,
+}
+
 pub struct IconLoader {
     cache: Arc<Mutex<LruCache<String, RgbaIcon>>>,
     tx: mpsc::Sender<IconRequest>,
+    preview_cache: Arc<Mutex<LruCache<String, PreviewBitmap>>>,
+    preview_gen: Arc<AtomicU64>,
+    preview_tx: mpsc::Sender<PreviewRequest>,
 }
 
 impl IconLoader {
@@ -50,7 +70,25 @@ impl IconLoader {
             .name("wincast-icons".to_string())
             .spawn(move || icon_worker_loop(cache_dir, worker_cache, rx));
 
-        Self { cache, tx }
+        let preview_cache = Arc::new(Mutex::new(LruCache::new(
+            NonZeroUsize::new(PREVIEW_CACHE_CAPACITY).unwrap(),
+        )));
+        let preview_gen = Arc::new(AtomicU64::new(0));
+        let (preview_tx, preview_rx) = mpsc::channel::<PreviewRequest>();
+        let p_cache = Arc::clone(&preview_cache);
+        let p_gen = Arc::clone(&preview_gen);
+
+        let _ = std::thread::Builder::new()
+            .name("wincast-previews".to_string())
+            .spawn(move || preview_worker_loop(p_cache, p_gen, preview_rx));
+
+        Self {
+            cache,
+            tx,
+            preview_cache,
+            preview_gen,
+            preview_tx,
+        }
     }
 
     pub fn get_cached(&self, key: &str) -> Option<RgbaIcon> {
@@ -63,6 +101,52 @@ impl IconLoader {
             return;
         }
         let _ = self.tx.send(IconRequest { key, on_ready });
+    }
+
+    pub fn get_cached_png_thumb(&self, path: &Path) -> Option<RgbaIcon> {
+        let key = format!("{PNG_THUMB_PREFIX}{}", path.display());
+        self.get_cached(&key)
+    }
+
+    pub fn request_png_thumb(
+        &self,
+        path: PathBuf,
+        on_ready: Box<dyn FnOnce(Option<RgbaIcon>) + Send>,
+    ) {
+        let key = format!("{PNG_THUMB_PREFIX}{}", path.display());
+        self.request(key, on_ready);
+    }
+
+    pub fn next_preview_gen(&self) -> u64 {
+        self.preview_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_preview_gen_current(&self, generation: u64) -> bool {
+        self.preview_gen.load(Ordering::SeqCst) == generation
+    }
+
+    pub fn get_cached_png_preview(&self, path: &Path, max_dim: u32) -> Option<PreviewBitmap> {
+        let key = format!("{}@{max_dim}", path.display());
+        self.preview_cache.lock().ok()?.get(&key).cloned()
+    }
+
+    pub fn request_png_preview(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        max_dim: u32,
+        on_ready: Box<dyn FnOnce(u64, Option<PreviewBitmap>) + Send>,
+    ) {
+        if let Some(hit) = self.get_cached_png_preview(&path, max_dim) {
+            on_ready(generation, Some(hit));
+            return;
+        }
+        let _ = self.preview_tx.send(PreviewRequest {
+            generation,
+            path,
+            max_dim,
+            on_ready,
+        });
     }
 }
 
@@ -116,7 +200,13 @@ fn icon_worker_loop(
 
         let disk_path = disk_cache_path(&cache_dir, &req.key);
         let icon = load_png_file(&disk_path).or_else(|| {
-            let loaded = extract_shell_icon(&req.key)?;
+            let loaded = if let Some(png_path) = req.key.strip_prefix(PNG_THUMB_PREFIX) {
+                let (w, h, rgba, _, _) =
+                    crate::core::load_png_rgba_scaled(Path::new(png_path), PNG_THUMB_MAX_PX)?;
+                RgbaIcon { width: w, height: h, rgba }
+            } else {
+                extract_shell_icon(&req.key)?
+            };
             let _ = save_png_file(&disk_path, &loaded);
             Some(loaded)
         });
@@ -130,24 +220,87 @@ fn icon_worker_loop(
     }
 }
 
-fn disk_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
-    let hash = blake3::hash(key.as_bytes()).to_hex();
-    cache_dir.join(format!("v2_{hash}.png"))
+fn preview_worker_loop(
+    cache: Arc<Mutex<LruCache<String, PreviewBitmap>>>,
+    latest_gen: Arc<AtomicU64>,
+    rx: mpsc::Receiver<PreviewRequest>,
+) {
+    while let Ok(req) = rx.recv() {
+        if req.generation != latest_gen.load(Ordering::SeqCst) {
+            continue;
+        }
+        let cache_key = format!("{}@{}", req.path.display(), req.max_dim);
+        if let Some(hit) = cache.lock().ok().and_then(|mut c| c.get(&cache_key).cloned()) {
+            if req.generation == latest_gen.load(Ordering::SeqCst) {
+                (req.on_ready)(req.generation, Some(hit));
+            }
+            continue;
+        }
+        let loaded = crate::core::load_png_rgba_scaled(&req.path, req.max_dim).map(|(w, h, rgba, ow, oh)| {
+            PreviewBitmap {
+                icon: RgbaIcon { width: w, height: h, rgba },
+                meta_text: crate::core::format_image_meta(&req.path, ow, oh),
+            }
+        });
+        if let Some(ref bmp) = loaded
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.put(cache_key, bmp.clone());
+        }
+        if req.generation == latest_gen.load(Ordering::SeqCst) {
+            (req.on_ready)(req.generation, loaded);
+        }
+    }
 }
 
-/// Premultiplied-alpha area-average downsampler so high-DPI 128px shell icons
-/// render razor-sharp without nearest-neighbor aliasing or bilinear shimmer.
-pub fn downsample_rgba_box(icon: &RgbaIcon, max_dim: u32) -> RgbaIcon {
-    if max_dim == 0 || (icon.width <= max_dim && icon.height <= max_dim) || icon.width == 0 || icon.height == 0 {
-        return icon.clone();
-    }
-    let (ow, oh) = (icon.width as usize, icon.height as usize);
-    let (tw, th) = if ow >= oh {
-        (max_dim as usize, ((oh * max_dim as usize) / ow).max(1))
-    } else {
-        (((ow * max_dim as usize) / oh).max(1), max_dim as usize)
-    };
+fn disk_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
+    let hash = blake3::hash(key.as_bytes()).to_hex();
+    cache_dir.join(format!("v3_{hash}.png"))
+}
 
+fn lanczos3_weight(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let pix = std::f32::consts::PI * ax;
+        let pix3 = pix / 3.0;
+        (pix.sin() / pix) * (pix3.sin() / pix3)
+    }
+}
+
+fn build_lanczos3_taps(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f32>)> {
+    let ratio = src_len as f32 / dst_len as f32;
+    let filter_scale = ratio.max(1.0);
+    let support = 3.0 * filter_scale;
+    let max_idx = (src_len - 1) as f32;
+    let mut taps = Vec::with_capacity(dst_len);
+    for d in 0..dst_len {
+        let center = (d as f32 + 0.5) * ratio - 0.5;
+        let left = (center - support).floor().max(0.0) as usize;
+        let right = (center + support).ceil().min(max_idx) as usize;
+        let mut weights = Vec::with_capacity(right - left + 1);
+        let mut sum = 0.0f32;
+        for s in left..=right {
+            let w = lanczos3_weight((s as f32 - center) / filter_scale);
+            weights.push(w);
+            sum += w;
+        }
+        if sum.abs() > 1e-6 {
+            let inv = 1.0 / sum;
+            for w in &mut weights {
+                *w *= inv;
+            }
+        }
+        taps.push((left, weights));
+    }
+    taps
+}
+
+fn predecimate_rgba_box(icon: &RgbaIcon, tw: usize, th: usize) -> RgbaIcon {
+    let (ow, oh) = (icon.width as usize, icon.height as usize);
     let mut out = vec![0u8; tw * th * 4];
     for dy in 0..th {
         let sy0 = dy * oh / th;
@@ -161,8 +314,9 @@ pub fn downsample_rgba_box(icon: &RgbaIcon, max_dim: u32) -> RgbaIcon {
             let mut sum_a = 0u64;
             let mut count = 0u64;
             for sy in sy0..sy1 {
+                let row = sy * ow;
                 for sx in sx0..sx1 {
-                    let i = (sy * ow + sx) * 4;
+                    let i = (row + sx) * 4;
                     let a = u64::from(icon.rgba[i + 3]);
                     sum_r += u64::from(icon.rgba[i]) * a;
                     sum_g += u64::from(icon.rgba[i + 1]) * a;
@@ -189,6 +343,103 @@ pub fn downsample_rgba_box(icon: &RgbaIcon, max_dim: u32) -> RgbaIcon {
     }
 }
 
+/// Separable two-pass premultiplied-alpha Lanczos-3 resampler so icons match
+/// Slint's physical target pixels 1:1 without nearest-neighbor aliasing or dark fringes.
+/// Large multi-megapixel images (>256x256, >2x shrink) pre-decimate in O(W*H) to 2x target
+/// before applying Lanczos-3 so 4K clipboard screenshots scale in a few milliseconds.
+pub fn resample_rgba_lanczos3(icon: &RgbaIcon, max_dim: u32, allow_upscale: bool) -> RgbaIcon {
+    if max_dim == 0 || icon.width == 0 || icon.height == 0 {
+        return icon.clone();
+    }
+    let long_edge = icon.width.max(icon.height);
+    if long_edge == max_dim || (!allow_upscale && long_edge < max_dim) {
+        return icon.clone();
+    }
+    let (ow, oh) = (icon.width as usize, icon.height as usize);
+    let (tw, th) = if ow >= oh {
+        (
+            max_dim as usize,
+            ((oh as f64 * f64::from(max_dim) / ow as f64).round() as usize).max(1),
+        )
+    } else {
+        (
+            ((ow as f64 * f64::from(max_dim) / oh as f64).round() as usize).max(1),
+            max_dim as usize,
+        )
+    };
+
+    let predecimated;
+    let src = if ow * oh > 256 * 256 && (ow > tw * 2 || oh > th * 2) {
+        predecimated = predecimate_rgba_box(icon, (tw * 2).min(ow), (th * 2).min(oh));
+        &predecimated
+    } else {
+        icon
+    };
+    let (sw, sh) = (src.width as usize, src.height as usize);
+
+    let x_taps = build_lanczos3_taps(sw, tw);
+    let y_taps = build_lanczos3_taps(sh, th);
+
+    let mut horiz = vec![[0.0f32; 4]; sh * tw];
+    for sy in 0..sh {
+        let src_row = sy * sw;
+        let dst_row = sy * tw;
+        for (dx, (left, weights)) in x_taps.iter().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for (k, &w) in weights.iter().enumerate() {
+                let si = (src_row + left + k) * 4;
+                let a = f32::from(src.rgba[si + 3]) * (1.0 / 255.0);
+                let aw = a * w;
+                acc[0] += f32::from(src.rgba[si]) * (1.0 / 255.0) * aw;
+                acc[1] += f32::from(src.rgba[si + 1]) * (1.0 / 255.0) * aw;
+                acc[2] += f32::from(src.rgba[si + 2]) * (1.0 / 255.0) * aw;
+                acc[3] += aw;
+            }
+            horiz[dst_row + dx] = acc;
+        }
+    }
+
+    let mut out = vec![0u8; tw * th * 4];
+    for (dy, (top, weights)) in y_taps.iter().enumerate() {
+        let dst_row = dy * tw;
+        for dx in 0..tw {
+            let mut acc = [0.0f32; 4];
+            for (k, &w) in weights.iter().enumerate() {
+                let px = horiz[(top + k) * tw + dx];
+                acc[0] += px[0] * w;
+                acc[1] += px[1] * w;
+                acc[2] += px[2] * w;
+                acc[3] += px[3] * w;
+            }
+            let a = acc[3].clamp(0.0, 1.0);
+            let di = (dst_row + dx) * 4;
+            if a > 1e-5 {
+                let inv_a = 1.0 / a;
+                out[di] = ((acc[0] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[di + 1] = ((acc[1] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[di + 2] = ((acc[2] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[di + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+
+    RgbaIcon {
+        width: tw as u32,
+        height: th as u32,
+        rgba: out,
+    }
+}
+
+fn is_local_app_icon_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("shell:appsfolder\\")
+        || lower.ends_with(".lnk")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".msc")
+        || lower.ends_with(".cpl")
+}
+
 fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let factory: IShellItemImageFactory =
@@ -198,12 +449,20 @@ fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
         cy: ICON_SIZE_PX,
     };
 
-    // Request high-DPI icon directly; INCACHEONLY first avoids OneDrive cloud downloads.
+    // For local app shortcuts/executables, prefer direct 256px icon decode over stale cache;
+    // for general files, keep INCACHEONLY first so OneDrive cloud files are never hydrated.
     let hbmp = unsafe {
-        factory
-            .GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_ICONONLY)
-            .or_else(|_| factory.GetImage(size, SIIGBF_ICONONLY))
-            .or_else(|_| factory.GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK))
+        if is_local_app_icon_path(path) {
+            factory
+                .GetImage(size, SIIGBF_ICONONLY)
+                .or_else(|_| factory.GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_ICONONLY))
+                .or_else(|_| factory.GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK))
+        } else {
+            factory
+                .GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_ICONONLY)
+                .or_else(|_| factory.GetImage(size, SIIGBF_ICONONLY))
+                .or_else(|_| factory.GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK))
+        }
     }
     .ok()?;
 
@@ -424,14 +683,117 @@ mod tests {
     }
 
     #[test]
-    fn box_downsampler_averages_premultiplied_rgba_cleanly() {
-        let src = RgbaIcon {
-            width: 4,
-            height: 4,
-            rgba: [200, 100, 50, 255].repeat(16),
+    fn lanczos3_resampler_preserves_uniform_color_and_avoids_dark_halo() {
+        let uniform = RgbaIcon {
+            width: 16,
+            height: 16,
+            rgba: [200, 100, 50, 255].repeat(256),
         };
-        let dst = downsample_rgba_box(&src, 2);
-        assert_eq!((dst.width, dst.height), (2, 2));
+        let dst = resample_rgba_lanczos3(&uniform, 7, false);
+        assert_eq!((dst.width, dst.height), (7, 7));
         assert_eq!(&dst.rgba[0..4], &[200, 100, 50, 255]);
+
+        // White rounded badge on fully transparent background downscaled to 175% DPI size (256 -> 84).
+        let mut badge = vec![0u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                let dx = x as f32 - 127.5;
+                let dy = y as f32 - 127.5;
+                if dx * dx + dy * dy <= 100.0 * 100.0 {
+                    let i = (y * 256 + x) * 4;
+                    badge[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let icon = RgbaIcon {
+            width: 256,
+            height: 256,
+            rgba: badge,
+        };
+        let scaled = resample_rgba_lanczos3(&icon, 84, true);
+        assert_eq!((scaled.width, scaled.height), (84, 84));
+        let mut semi_count = 0usize;
+        for px in scaled.rgba.as_chunks::<4>().0 {
+            if px[3] > 20 && px[3] < 235 {
+                semi_count += 1;
+                // Premultiplied Lanczos must keep white straight RGB on semi-transparent edges (no dark halo).
+                assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250, "dark halo on edge: {px:?}");
+            }
+        }
+        assert!(semi_count >= 40, "expected smooth anti-aliased edge pixels, got {semi_count}");
+    }
+
+    #[test]
+    fn lanczos3_resampler_handles_exact_and_upscale_flags() {
+        let small = RgbaIcon {
+            width: 32,
+            height: 32,
+            rgba: [64, 160, 240, 255].repeat(32 * 32),
+        };
+        let no_up = resample_rgba_lanczos3(&small, 84, false);
+        assert_eq!((no_up.width, no_up.height), (32, 32));
+        let up = resample_rgba_lanczos3(&small, 84, true);
+        assert_eq!((up.width, up.height), (84, 84));
+        assert_eq!(&up.rgba[(42 * 84 + 42) * 4..(42 * 84 + 42) * 4 + 4], &[64, 160, 240, 255]);
+    }
+
+    #[test]
+    fn large_screenshot_predecimation_and_async_png_loader_work_cleanly() {
+        // 2868x1844 (5.3M px) high-DPI screenshot downscales cleanly via fast pre-decimation + Lanczos-3.
+        let large = RgbaIcon {
+            width: 2868,
+            height: 1844,
+            rgba: [42, 128, 220, 255].repeat(2868 * 1844),
+        };
+        let thumb = resample_rgba_lanczos3(&large, 128, false);
+        assert_eq!((thumb.width, thumb.height), (128, 82));
+        assert_eq!(&thumb.rgba[(40 * 128 + 64) * 4..(40 * 128 + 64) * 4 + 4], &[42, 128, 220, 255]);
+
+        let dir = std::env::temp_dir().join(format!("wincast-png-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_png = dir.join("clip_sample.png");
+        let sample = RgbaIcon {
+            width: 320,
+            height: 180,
+            rgba: [90, 180, 250, 255].repeat(320 * 180),
+        };
+        save_png_file(&src_png, &sample).unwrap();
+
+        let loader = IconLoader::start(dir.join("cache"));
+        assert!(loader.get_cached_png_thumb(&src_png).is_none());
+        let (tx, rx) = mpsc::channel();
+        loader.request_png_thumb(
+            src_png.clone(),
+            Box::new(move |ic| {
+                let _ = tx.send(ic);
+            }),
+        );
+        let got_thumb = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!((got_thumb.width, got_thumb.height), (128, 72));
+        assert!(loader.get_cached_png_thumb(&src_png).is_some());
+
+        let gen1 = loader.next_preview_gen();
+        assert!(loader.is_preview_gen_current(gen1));
+        let (ptx, prx) = mpsc::channel();
+        loader.request_png_preview(
+            gen1,
+            src_png.clone(),
+            200,
+            Box::new(move |g, bmp| {
+                let _ = ptx.send((g, bmp));
+            }),
+        );
+        let (done_g, bmp) = prx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(done_g, gen1);
+        let bmp = bmp.unwrap();
+        assert_eq!((bmp.icon.width, bmp.icon.height), (200, 113));
+        assert!(bmp.meta_text.contains("320 × 180"));
+        assert!(loader.get_cached_png_preview(&src_png, 200).is_some());
+
+        let gen2 = loader.next_preview_gen();
+        assert!(!loader.is_preview_gen_current(gen1));
+        assert!(loader.is_preview_gen_current(gen2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

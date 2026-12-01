@@ -452,32 +452,19 @@ export component AppWindow inherits Window {
             return reject;
         }
 
-        // Translucent Acrylic/Mica shell with calibrated high-frequency reveal
+        // Seamless Acrylic/Mica shell flush with Win11 DWMWCP_ROUND (zero double-border or corner gap)
         shell := Rectangle {
             x: 0px;
-            y: root.is_open ? 0px : 6px;
+            y: 0px;
             width: 100%;
             height: 100%;
             opacity: root.is_open ? 1.0 : 0.0;
-            border-radius: Theme.radius_window;
+            border-radius: 0px;
             background: Theme.surface_window;
-            border-width: 1px;
-            border-color: Theme.border_window;
+            border-width: 0px;
             clip: true;
 
             animate opacity { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-            animate y { duration: 135ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-
-            // Restrained neutral top specular glass highlight (anodized glass craft, zero neon stripe)
-            Rectangle {
-                x: 16px;
-                y: 0px;
-                width: parent.width - 32px;
-                height: 1px;
-                background: Theme.dark_mode
-                    ? @linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.14) 50%, transparent 100%)
-                    : @linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.85) 50%, transparent 100%);
-            }
 
             // Main launcher surface
             VerticalLayout {

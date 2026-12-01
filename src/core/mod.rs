@@ -61,7 +61,9 @@ pub fn load_png_rgba_scaled(
     path: &std::path::Path,
     max_dim: u32,
 ) -> Option<(u32, u32, Vec<u8>, u32, u32)> {
-    let mut reader = png::Decoder::new(std::fs::File::open(path).ok()?).read_info().ok()?;
+    let mut decoder = png::Decoder::new(std::fs::File::open(path).ok()?);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let bytes = &buf[..info.buffer_size()];
@@ -69,34 +71,24 @@ pub fn load_png_rgba_scaled(
     if ow == 0 || oh == 0 {
         return None;
     }
-    let bpp = match info.color_type {
-        png::ColorType::Rgba => 4usize,
-        png::ColorType::Rgb => 3usize,
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((ow as usize) * (oh as usize) * 4);
+            for px in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
         _ => return None,
     };
-    let (tw, th) = if max_dim > 0 && (ow > max_dim || oh > max_dim) {
-        if ow >= oh {
-            (max_dim, ((oh as u64 * max_dim as u64) / ow as u64).max(1) as u32)
-        } else {
-            (((ow as u64 * max_dim as u64) / oh as u64).max(1) as u32, max_dim)
-        }
-    } else {
-        (ow, oh)
+    let icon = crate::platform::icons::RgbaIcon {
+        width: ow,
+        height: oh,
+        rgba,
     };
-    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-    for y in 0..th {
-        let sy = ((y as u64 * oh as u64) / th as u64) as usize;
-        for x in 0..tw {
-            let sx = ((x as u64 * ow as u64) / tw as u64) as usize;
-            let si = (sy * ow as usize + sx) * bpp;
-            let di = ((y * tw + x) as usize) * 4;
-            out[di] = bytes[si];
-            out[di + 1] = bytes[si + 1];
-            out[di + 2] = bytes[si + 2];
-            out[di + 3] = if bpp == 4 { bytes[si + 3] } else { 255 };
-        }
-    }
-    Some((tw, th, out, ow, oh))
+    let scaled = crate::platform::icons::resample_rgba_lanczos3(&icon, max_dim, false);
+    Some((scaled.width, scaled.height, scaled.rgba, ow, oh))
 }
 
 pub fn format_image_meta(path: &std::path::Path, w: u32, h: u32) -> String {

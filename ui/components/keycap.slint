@@ -5,7 +5,7 @@ export component Keycap inherits Rectangle {
     in property <string> label: "";
     in property <bool> emphasized: false;
 
-    height: 19px;
+    height: 20px;
     width: max(20px, cap_txt.preferred-width + 10px);
     border-radius: 5px;
     background: Theme.keycap_bg;
@@ -37,8 +37,8 @@ export component Keycap inherits Rectangle {
 export component EnterKeycap inherits Rectangle {
     in property <bool> emphasized: false;
 
-    width: 21px;
-    height: 19px;
+    width: 22px;
+    height: 20px;
     border-radius: 5px;
     background: Theme.keycap_bg;
     border-width: 1px;
@@ -60,8 +60,8 @@ export component EnterKeycap inherits Rectangle {
 }
 
 export component TabKeycap inherits Rectangle {
-    width: 21px;
-    height: 19px;
+    width: 22px;
+    height: 20px;
     border-radius: 5px;
     background: Theme.keycap_bg;
     border-width: 1px;

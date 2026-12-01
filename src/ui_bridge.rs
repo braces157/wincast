@@ -2,14 +2,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use slint::{Color, Image, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::app_state::{
-    SharedRuntime, UiState, cancel_ai_stream, enter_mode, execute_selected_action,
-    handle_outcome, handle_query_changed, paste_or_warn, png_to_image_scaled, rgba_to_image_sized,
-    show_toast, submit_query,
+    SharedRuntime, UiState, cancel_ai_stream, effective_scale_factor, enter_mode,
+    execute_selected_action, handle_outcome, handle_query_changed, paste_or_warn,
+    physical_icon_px, rgba_to_image, rgba_to_image_sized, show_toast, submit_query,
 };
-use crate::core::format_image_meta;
 use crate::core::storage::Storage;
 use crate::core::types::{
     ClipboardFilter, ExecEnv, IconSource, PreviewContent, ResultItem, ViewMode,
@@ -50,7 +49,9 @@ pub fn sync_action_target_header(rt: &Arc<SharedRuntime>, win: &AppWindow, item:
     win.set_action_target_swatch_color(swatch);
     win.set_action_target_has_swatch(has_swatch);
 
-    let (icon, has_icon, key) = resolve_static_icon(rt, &item.icon, &item.id);
+    let dpr = effective_scale_factor(rt, win);
+    let target_px = physical_icon_px(28.0, dpr);
+    let (icon, has_icon, key) = resolve_static_icon(rt, &item.icon, &item.id, target_px);
     win.set_action_target_icon(icon);
     win.set_action_target_has_icon(has_icon);
     win.set_action_target_icon_key(SharedString::from(key));
@@ -101,14 +102,43 @@ pub fn apply_inspector_snapshot(
         win.set_preview_swatch_color(Color::from_argb_u8(0, 0, 0, 0));
     }
 
-    let (img, has_img, img_meta) = if let Some(ref path) = snap.image_path {
-        match png_to_image_scaled(path, 560) {
-            Some((img, ow, oh)) => (img, true, Some(format_image_meta(path, ow, oh))),
-            None => (Image::default(), false, None),
+    let preview_gen = rt.icons.next_preview_gen();
+    let dpr = effective_scale_factor(rt, win);
+    let preview_img_px = physical_icon_px(380.0, dpr);
+    let (img, has_img, img_meta, async_loading) = if let Some(ref path) = snap.image_path {
+        if let Some(hit) = rt.icons.get_cached_png_preview(path, preview_img_px) {
+            (rgba_to_image(&hit.icon), true, Some(hit.meta_text), false)
+        } else {
+            let w_weak = win.as_weak();
+            let rt_icons = Arc::clone(&rt.icons);
+            let snap_text_empty = snap.text.is_empty();
+            rt.icons.request_png_preview(
+                preview_gen,
+                path.clone(),
+                preview_img_px,
+                Box::new(move |done_gen, maybe_bmp| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if !rt_icons.is_preview_gen_current(done_gen) {
+                            return;
+                        }
+                        let Some(w) = w_weak.upgrade() else { return };
+                        w.set_preview_loading(false);
+                        if let Some(bmp) = maybe_bmp {
+                            w.set_preview_image(rgba_to_image(&bmp.icon));
+                            w.set_has_preview_image(true);
+                            if snap_text_empty {
+                                w.set_preview_text(SharedString::from(bmp.meta_text.as_str()));
+                            }
+                        }
+                    });
+                }),
+            );
+            (Image::default(), false, None, true)
         }
     } else {
-        (Image::default(), false, None)
+        (Image::default(), false, None, false)
     };
+    win.set_preview_loading(snap.loading || async_loading);
     win.set_preview_image(img);
     win.set_has_preview_image(has_img);
 
@@ -119,8 +149,9 @@ pub fn apply_inspector_snapshot(
     };
     win.set_preview_text(SharedString::from(effective_text.as_str()));
 
+    let hero_px = physical_icon_px(48.0, dpr);
     let (hero_img, hero_has_icon, fallback_key) =
-        resolve_static_icon(rt, &snap.icon_source, &snap.title);
+        resolve_static_icon(rt, &snap.icon_source, &snap.title, hero_px);
     let hero_key = if !snap.icon_key.is_empty() {
         snap.icon_key.clone()
     } else {
@@ -172,6 +203,8 @@ pub fn refresh_favorites_dock(
     let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
     let candidates = build_favorites_dock(rt, &settings);
 
+    let dpr = effective_scale_factor(rt, win);
+    let dock_px = physical_icon_px(40.0, dpr);
     let mut targets = Vec::with_capacity(candidates.len());
     let mut rows = Vec::with_capacity(candidates.len());
     let mut icon_jobs: Vec<(usize, String, String)> = Vec::new();
@@ -181,9 +214,9 @@ pub fn refresh_favorites_dock(
             IconSource::ShellPath(p) => rt.icons.get_cached(p).map_or_else(
                 || {
                     icon_jobs.push((idx, p.clone(), c.id.clone()));
-                    (Image::default(), false, "window".to_string())
+                    (Image::default(), false, "open_window".to_string())
                 },
-                |hit| (rgba_to_image_sized(&hit, 96), true, String::new()),
+                |hit| (rgba_to_image_sized(&hit, dock_px), true, String::new()),
             ),
             IconSource::Symbol(s) => (Image::default(), false, s.clone()),
             _ => (Image::default(), false, "script".to_string()),
@@ -215,7 +248,7 @@ pub fn refresh_favorites_dock(
                     if let Some(mut row) = model.row_data(dock_idx)
                         && row.id.as_str() == expected_id
                     {
-                        row.icon = rgba_to_image_sized(&rgba, 96);
+                        row.icon = rgba_to_image_sized(&rgba, dock_px);
                         row.has_icon = true;
                         model.set_row_data(dock_idx, row);
                     }
@@ -405,6 +438,7 @@ fn resolve_static_icon(
     rt: &Arc<SharedRuntime>,
     src: &IconSource,
     item_id: &str,
+    target_px: u32,
 ) -> (Image, bool, String) {
     match src {
         IconSource::None => (Image::default(), false, String::new()),
@@ -413,18 +447,16 @@ fn resolve_static_icon(
             || {
                 let fallback = if item_id.starts_with("file:") {
                     "files"
-                } else if item_id.starts_with("win:") {
-                    "open_window"
                 } else {
-                    "window"
+                    "open_window"
                 };
                 (Image::default(), false, fallback.to_string())
             },
-            |hit| (rgba_to_image_sized(&hit, 104), true, String::new()),
+            |hit| (rgba_to_image_sized(&hit, target_px), true, String::new()),
         ),
-        IconSource::PngPath(p) => png_to_image_scaled(p, 48).map_or_else(
+        IconSource::PngPath(p) => rt.icons.get_cached_png_thumb(p).map_or_else(
             || (Image::default(), false, "image".into()),
-            |(img, _, _)| (img, true, String::new()),
+            |hit| (rgba_to_image_sized(&hit, target_px), true, String::new()),
         ),
     }
 }
