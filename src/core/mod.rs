@@ -75,7 +75,7 @@ pub fn load_png_rgba_scaled(
         png::ColorType::Rgba => bytes.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((ow as usize) * (oh as usize) * 4);
-            for px in bytes.chunks_exact(3) {
+            for px in bytes.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out

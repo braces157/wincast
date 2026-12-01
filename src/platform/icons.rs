@@ -713,7 +713,7 @@ mod tests {
         let scaled = resample_rgba_lanczos3(&icon, 84, true);
         assert_eq!((scaled.width, scaled.height), (84, 84));
         let mut semi_count = 0usize;
-        for px in scaled.rgba.chunks_exact(4) {
+        for px in scaled.rgba.as_chunks::<4>().0 {
             if px[3] > 20 && px[3] < 235 {
                 semi_count += 1;
                 // Premultiplied Lanczos must keep white straight RGB on semi-transparent edges (no dark halo).
