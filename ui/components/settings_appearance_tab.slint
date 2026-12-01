@@ -1,0 +1,522 @@
+import { Theme, UiSettingsState } from "../theme.slint";
+
+component AppearanceToggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.toggle_on_bg : Theme.toggle_off_bg;
+    animate background { duration: 110ms; easing: ease-out; }
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        x: root.checked ? 19px : 3px;
+        y: 3px;
+        background: root.checked ? Theme.toggle_on_knob : Theme.toggle_off_knob;
+        animate x { duration: 110ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component AppearanceChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 24px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    background: root.active
+        ? Theme.surface_segment_active
+        : (seg_touch.has-hover ? Theme.row_hover_bg : transparent);
+    animate background { duration: 105ms; easing: ease-out; }
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    seg_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component AppearanceRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> show_divider: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        if root.show_divider: Rectangle {
+            height: 1px;
+            background: Theme.divider;
+        }
+
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 12px;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.title;
+                    font-family: Theme.font_sans;
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    overflow: elide;
+                }
+
+                if root.subtitle != "": Text {
+                    text: root.subtitle;
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    color: Theme.text_muted;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    @children
+                }
+            }
+        }
+    }
+}
+
+component MaterialCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> active: false;
+    in property <int> style_kind: 0; // 0 = Mica, 1 = Acrylic, 2 = Solid
+    callback clicked();
+
+    horizontal-stretch: 1;
+    border-radius: Theme.radius_panel;
+    background: root.active ? Theme.accent_soft_bg : Theme.surface_card;
+    border-width: root.active ? 1.5px : 1px;
+    border-color: root.active ? Theme.accent : (m_touch.has-hover ? Theme.border_pill : Theme.divider);
+    animate background { duration: 115ms; easing: ease-out; }
+    animate border-color { duration: 115ms; easing: ease-out; }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 7px;
+
+        // Distinct desktop-backdrop + window translucency preview per material
+        Rectangle {
+            height: 54px;
+            border-radius: 8px;
+            background: root.style_kind == 2
+                ? (Theme.dark_mode ? #0E0F14 : #DDE3EE)
+                : root.style_kind == 1
+                ? (Theme.dark_mode
+                    ? @linear-gradient(135deg, #1E3A5F 0%, #37306B 52%, #154B63 100%)
+                    : @linear-gradient(135deg, #93C5FD 0%, #C4B5FD 52%, #99F6E4 100%))
+                : (Theme.dark_mode
+                    ? @linear-gradient(135deg, #1E293B 0%, #2B2E4A 55%, #163E52 100%)
+                    : @linear-gradient(135deg, #CBD5E1 0%, #DDD6FE 55%, #BAE6FD 100%));
+            clip: true;
+
+            // Subtle frosted ambient orb visible through Acrylic material
+            if root.style_kind == 1: Rectangle {
+                x: parent.width * 0.56;
+                y: -6px;
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: Theme.dark_mode ? rgba(96, 205, 255, 0.34) : rgba(59, 130, 246, 0.28);
+            }
+
+            Rectangle {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: parent.height - 8px;
+                border-radius: 6px;
+                background: root.style_kind == 2
+                    ? (Theme.dark_mode ? #15161C : #FFFFFF)
+                    : root.style_kind == 1
+                    ? (Theme.dark_mode ? rgba(18, 20, 28, 0.44) : rgba(255, 255, 255, 0.56))
+                    : (Theme.dark_mode ? rgba(20, 22, 30, 0.84) : rgba(255, 255, 255, 0.88));
+                border-width: 1px;
+                border-color: Theme.dark_mode ? rgba(255, 255, 255, 0.20) : rgba(15, 23, 42, 0.16);
+
+                Rectangle {
+                    x: 10px;
+                    y: 9px;
+                    width: parent.width - 20px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: Theme.dark_mode ? rgba(255, 255, 255, 0.24) : rgba(15, 23, 42, 0.16);
+                }
+
+                Rectangle {
+                    x: 10px;
+                    y: 20px;
+                    width: (parent.width - 20px) * 0.65;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.accent;
+                }
+
+                Rectangle {
+                    x: 10px;
+                    y: 30px;
+                    width: (parent.width - 20px) * 0.45;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(15, 23, 42, 0.12);
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-left: 2px;
+            spacing: 1px;
+
+            Text {
+                text: root.title;
+                font-family: Theme.font_sans;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: root.active ? Theme.text_selected_primary : Theme.text_primary;
+            }
+
+            Text {
+                text: root.subtitle;
+                font-family: Theme.font_sans;
+                font-size: 10.5px;
+                color: Theme.text_muted;
+                overflow: elide;
+            }
+        }
+    }
+
+    m_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component AccentSwatch inherits Rectangle {
+    in property <brush> swatch_fill;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    background: transparent;
+    border-width: root.active ? 2px : 0px;
+    border-color: Theme.dark_mode ? #FFFFFF : Theme.accent;
+
+    Rectangle {
+        x: 3px;
+        y: 3px;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: root.swatch_fill;
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.22);
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsAppearanceTab inherits VerticalLayout {
+    in-out property <UiSettingsState> state;
+    callback state_changed(UiSettingsState);
+
+    padding: 0px;
+    spacing: 12px;
+    alignment: start;
+
+    VerticalLayout {
+        spacing: 2px;
+
+        Text {
+            text: "Appearance";
+            font-family: Theme.font_sans;
+            font-size: 18px;
+            font-weight: 600;
+            color: Theme.text_selected_primary;
+        }
+
+        Text {
+            text: "Make Wincast feel like yours. Changes apply instantly.";
+            font-family: Theme.font_sans;
+            font-size: 12.5px;
+            color: Theme.text_muted;
+        }
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+
+        Text {
+            text: "Window Material";
+            font-family: Theme.font_sans;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.text_secondary;
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            MaterialCard {
+                title: "Mica";
+                subtitle: "Subtle desktop tint";
+                active: root.state.surface_opacity_mode == 1;
+                style_kind: 0;
+                clicked => { root.state.surface_opacity_mode = 1; root.state_changed(root.state); }
+            }
+
+            MaterialCard {
+                title: "Acrylic";
+                subtitle: "Frosted translucent blur";
+                active: root.state.surface_opacity_mode == 0;
+                style_kind: 1;
+                clicked => { root.state.surface_opacity_mode = 0; root.state_changed(root.state); }
+            }
+
+            MaterialCard {
+                title: "Solid";
+                subtitle: "Crisp opaque canvas";
+                active: root.state.surface_opacity_mode == 2;
+                style_kind: 2;
+                clicked => { root.state.surface_opacity_mode = 2; root.state_changed(root.state); }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+
+        Text {
+            text: "Personalize";
+            font-family: Theme.font_sans;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.text_secondary;
+        }
+
+        Rectangle {
+            border-radius: Theme.radius_panel;
+            background: Theme.surface_card;
+            border-width: 1px;
+            border-color: Theme.divider;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                AppearanceRow {
+                    show_divider: false;
+                    title: "Accent Color";
+                    subtitle: "Used for active indicators, AI accents, and toggles";
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        AccentSwatch {
+                            swatch_fill: @linear-gradient(135deg, #60CDFF 0%, #2563EB 100%);
+                            active: root.state.accent_preset == 0;
+                            clicked => { root.state.accent_preset = 0; root.state_changed(root.state); }
+                        }
+                        AccentSwatch {
+                            swatch_fill: @linear-gradient(135deg, #6E8BFF 0%, #A77BFF 100%);
+                            active: root.state.accent_preset == 1;
+                            clicked => { root.state.accent_preset = 1; root.state_changed(root.state); }
+                        }
+                        AccentSwatch {
+                            swatch_fill: @linear-gradient(135deg, #B28CFF 0%, #F472B6 100%);
+                            active: root.state.accent_preset == 2;
+                            clicked => { root.state.accent_preset = 2; root.state_changed(root.state); }
+                        }
+                        AccentSwatch {
+                            swatch_fill: @linear-gradient(135deg, #FF7A59 0%, #FFB84D 100%);
+                            active: root.state.accent_preset == 3;
+                            clicked => { root.state.accent_preset = 3; root.state_changed(root.state); }
+                        }
+                        AccentSwatch {
+                            swatch_fill: @linear-gradient(135deg, #3DDC97 0%, #2DD4BF 100%);
+                            active: root.state.accent_preset == 4;
+                            clicked => { root.state.accent_preset = 4; root.state_changed(root.state); }
+                        }
+                        AccentSwatch {
+                            swatch_fill: @linear-gradient(135deg, #E8E8EE 0%, #64748B 100%);
+                            active: root.state.accent_preset == 5;
+                            clicked => { root.state.accent_preset = 5; root.state_changed(root.state); }
+                        }
+                    }
+                }
+
+                AppearanceRow {
+                    title: "Theme";
+                    subtitle: "Follow Windows appearance or lock Dark / Light";
+
+                    Rectangle {
+                        width: 210px;
+                        height: 28px;
+                        border-radius: Theme.radius_pill;
+                        background: Theme.surface_input;
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+
+                            AppearanceChip {
+                                label: "System";
+                                active: root.state.theme_mode == 0;
+                                clicked => { root.state.theme_mode = 0; root.state_changed(root.state); }
+                            }
+                            AppearanceChip {
+                                label: "Dark";
+                                active: root.state.theme_mode == 1;
+                                clicked => { root.state.theme_mode = 1; root.state_changed(root.state); }
+                            }
+                            AppearanceChip {
+                                label: "Light";
+                                active: root.state.theme_mode == 2;
+                                clicked => { root.state.theme_mode = 2; root.state_changed(root.state); }
+                            }
+                        }
+                    }
+                }
+
+                AppearanceRow {
+                    title: "Window Size";
+                    subtitle: "Fixed dimensions across all modes (zero resizing jumps)";
+
+                    Rectangle {
+                        width: 210px;
+                        height: 28px;
+                        border-radius: Theme.radius_pill;
+                        background: Theme.surface_input;
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+
+                            AppearanceChip {
+                                label: "Compact";
+                                active: root.state.window_size_preset == 0;
+                                clicked => { root.state.window_size_preset = 0; root.state_changed(root.state); }
+                            }
+                            AppearanceChip {
+                                label: "Default";
+                                active: root.state.window_size_preset == 1;
+                                clicked => { root.state.window_size_preset = 1; root.state_changed(root.state); }
+                            }
+                            AppearanceChip {
+                                label: "Large";
+                                active: root.state.window_size_preset == 2;
+                                clicked => { root.state.window_size_preset = 2; root.state_changed(root.state); }
+                            }
+                        }
+                    }
+                }
+
+                AppearanceRow {
+                    title: "Row Density";
+                    subtitle: "Comfortable 40px rows or Compact 34px rows";
+
+                    Rectangle {
+                        width: 196px;
+                        height: 28px;
+                        border-radius: Theme.radius_pill;
+                        background: Theme.surface_input;
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+
+                            AppearanceChip {
+                                label: "Compact";
+                                active: root.state.compact_density;
+                                clicked => { root.state.compact_density = true; root.state_changed(root.state); }
+                            }
+                            AppearanceChip {
+                                label: "Comfortable";
+                                active: !root.state.compact_density;
+                                clicked => { root.state.compact_density = false; root.state_changed(root.state); }
+                            }
+                        }
+                    }
+                }
+
+                AppearanceRow {
+                    title: "Live Preview Pane";
+                    subtitle: "Show stats, conversions, and quick actions in Root Search";
+
+                    AppearanceToggle {
+                        checked: root.state.show_root_preview;
+                        toggled(v) => { root.state.show_root_preview = v; root.state_changed(root.state); }
+                    }
+                }
+
+                AppearanceRow {
+                    title: "Favorites Quick-Launch Dock";
+                    subtitle: "Show Alt 1–5 icon tiles at the top when Root Search is empty";
+
+                    AppearanceToggle {
+                        checked: root.state.show_favorites_dock;
+                        toggled(v) => { root.state.show_favorites_dock = v; root.state_changed(root.state); }
+                    }
+                }
+
+                AppearanceRow {
+                    title: "Show Ask AI [Tab] Chip";
+                    subtitle: "Display the Ask AI [Tab] shortcut in the Search Bar";
+
+                    AppearanceToggle {
+                        checked: root.state.show_quick_ai_hint;
+                        toggled(v) => { root.state.show_quick_ai_hint = v; root.state_changed(root.state); }
+                    }
+                }
+            }
+        }
+    }
+}

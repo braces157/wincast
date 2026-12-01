@@ -1,0 +1,174 @@
+import { Theme, UiDockItem } from "../theme.slint";
+import { IconBadge } from "icon_badge.slint";
+
+export component FavoritesDock inherits Rectangle {
+    in property <[UiDockItem]> items;
+
+    callback launch_dock_item(int);
+    callback customize_favorites();
+
+    height: 80px;
+    background: transparent;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        alignment: stretch;
+
+        for item[idx] in root.items: Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            border-radius: 11px;
+            background: dock_touch.pressed
+                ? Theme.row_pressed_bg
+                : (dock_touch.has-hover ? Theme.row_hover_bg : transparent);
+            border-width: 1px;
+            border-color: dock_touch.has-hover ? Theme.divider : transparent;
+
+            animate background { duration: 100ms; easing: ease-out; }
+            animate border-color { duration: 100ms; easing: ease-out; }
+
+            // Bare mono shortcut hint fades in cleanly on hover with generous clearance
+            if item.slot_hint != "": Text {
+                x: parent.width - self.preferred-width - 9px;
+                y: 5px;
+                text: item.slot_hint;
+                font-family: Theme.font_mono;
+                font-size: 9.5px;
+                font-weight: 500;
+                color: Theme.text_muted;
+                opacity: dock_touch.has-hover ? 0.92 : 0.0;
+                animate opacity { duration: 100ms; easing: ease-out; }
+            }
+
+            VerticalLayout {
+                padding-top: 4px;
+                padding-bottom: 3px;
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 4px;
+                alignment: center;
+
+                // Physical lift on hover + tactile press detent
+                Rectangle {
+                    height: 40px;
+                    background: transparent;
+
+                    IconBadge {
+                        x: (parent.width - self.width) / 2;
+                        y: dock_touch.pressed ? 1px : (dock_touch.has-hover ? -2px : 0px);
+                        tile_size: 40px;
+                        tile_radius: 10px;
+                        icon_key: item.icon_key;
+                        has_icon: item.has_icon;
+                        icon: item.icon;
+                        animate y { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                    }
+                }
+
+                Text {
+                    text: item.title;
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: dock_touch.has-hover ? Theme.text_selected_primary : Theme.text_secondary;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                    animate color { duration: 95ms; easing: ease-out; }
+                }
+            }
+
+            dock_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.launch_dock_item(idx); }
+            }
+        }
+
+        // Restrained optical-matched ghost Pin tile (34x34 matches 54/64 crafted SVG footprint)
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            border-radius: 11px;
+            background: add_touch.pressed
+                ? Theme.row_pressed_bg
+                : (add_touch.has-hover ? Theme.row_hover_bg : transparent);
+            border-width: 1px;
+            border-color: add_touch.has-hover ? Theme.divider : transparent;
+
+            animate background { duration: 100ms; easing: ease-out; }
+
+            VerticalLayout {
+                padding-top: 4px;
+                padding-bottom: 3px;
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 4px;
+                alignment: center;
+
+                Rectangle {
+                    height: 40px;
+                    background: transparent;
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: add_touch.pressed ? 4px : (add_touch.has-hover ? 1px : 3px);
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 9px;
+                        background: add_touch.has-hover ? Theme.surface_card : Theme.surface_subtle;
+                        border-width: 1px;
+                        border-color: add_touch.has-hover ? Theme.border_pill : Theme.divider;
+                        animate y { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                        animate background { duration: 100ms; easing: ease-out; }
+
+                        // Crisp vector plus sign (zero thin font aliasing)
+                        Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 12px;
+                            height: 1.5px;
+                            border-radius: 0.75px;
+                            background: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+                        }
+
+                        Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 1.5px;
+                            height: 12px;
+                            border-radius: 0.75px;
+                            background: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Pin";
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            add_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.customize_favorites(); }
+            }
+        }
+    }
+
+    Rectangle {
+        x: 16px;
+        y: parent.height - 1px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.divider;
+    }
+}

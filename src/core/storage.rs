@@ -122,15 +122,19 @@ impl Storage {
         Ok(())
     }
 
-    pub fn frecency_score(&self, item_key: &str, now_epoch: i64) -> Result<f64> {
-        let row: Option<(i64, i64)> = self
+    pub fn frecency_stats(&self, item_key: &str) -> Result<Option<(i64, i64)>> {
+        Ok(self
             .conn
             .query_row(
                 "SELECT launches, last_used_epoch FROM frecency WHERE item_key = ?1",
                 params![item_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
+            .optional()?)
+    }
+
+    pub fn frecency_score(&self, item_key: &str, now_epoch: i64) -> Result<f64> {
+        let row = self.frecency_stats(item_key)?;
         Ok(row.map(|(l, t)| decay_score(l, t, now_epoch)).unwrap_or(0.0))
     }
 
@@ -227,6 +231,17 @@ impl Storage {
             }
         }
         Ok(removed)
+    }
+
+    pub fn clipboard_counts(&self) -> Result<(usize, usize)> {
+        let total: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))?;
+        let pinned: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM clipboard_history WHERE pinned != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((total.max(0) as usize, pinned.max(0) as usize))
     }
 
     pub fn list_clipboard(&self, limit: usize) -> Result<Vec<ClipboardEntry>> {

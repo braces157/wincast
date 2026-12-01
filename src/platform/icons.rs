@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::PCWSTR;
 
 const CACHE_CAPACITY: usize = 256;
-const ICON_SIZE_PX: i32 = 48;
+const ICON_SIZE_PX: i32 = 128;
 
 #[derive(Clone)]
 pub struct RgbaIcon {
@@ -132,7 +132,61 @@ fn icon_worker_loop(
 
 fn disk_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
     let hash = blake3::hash(key.as_bytes()).to_hex();
-    cache_dir.join(format!("{hash}.png"))
+    cache_dir.join(format!("v2_{hash}.png"))
+}
+
+/// Premultiplied-alpha area-average downsampler so high-DPI 128px shell icons
+/// render razor-sharp without nearest-neighbor aliasing or bilinear shimmer.
+pub fn downsample_rgba_box(icon: &RgbaIcon, max_dim: u32) -> RgbaIcon {
+    if max_dim == 0 || (icon.width <= max_dim && icon.height <= max_dim) || icon.width == 0 || icon.height == 0 {
+        return icon.clone();
+    }
+    let (ow, oh) = (icon.width as usize, icon.height as usize);
+    let (tw, th) = if ow >= oh {
+        (max_dim as usize, ((oh * max_dim as usize) / ow).max(1))
+    } else {
+        (((ow * max_dim as usize) / oh).max(1), max_dim as usize)
+    };
+
+    let mut out = vec![0u8; tw * th * 4];
+    for dy in 0..th {
+        let sy0 = dy * oh / th;
+        let sy1 = ((dy + 1) * oh / th).max(sy0 + 1).min(oh);
+        for dx in 0..tw {
+            let sx0 = dx * ow / tw;
+            let sx1 = ((dx + 1) * ow / tw).max(sx0 + 1).min(ow);
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = (sy * ow + sx) * 4;
+                    let a = u64::from(icon.rgba[i + 3]);
+                    sum_r += u64::from(icon.rgba[i]) * a;
+                    sum_g += u64::from(icon.rgba[i + 1]) * a;
+                    sum_b += u64::from(icon.rgba[i + 2]) * a;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+            let di = (dy * tw + dx) * 4;
+            let avg_a = (sum_a + count / 2) / count;
+            if let Some(nz_a) = std::num::NonZeroU64::new(sum_a) {
+                let half = nz_a.get() / 2;
+                out[di] = ((sum_r + half) / nz_a).min(255) as u8;
+                out[di + 1] = ((sum_g + half) / nz_a).min(255) as u8;
+                out[di + 2] = ((sum_b + half) / nz_a).min(255) as u8;
+                out[di + 3] = avg_a.min(255) as u8;
+            }
+        }
+    }
+    RgbaIcon {
+        width: tw as u32,
+        height: th as u32,
+        rgba: out,
+    }
 }
 
 fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
@@ -144,11 +198,12 @@ fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
         cy: ICON_SIZE_PX,
     };
 
-    // INCACHEONLY avoids triggering OneDrive/cloud placeholder downloads.
+    // Request high-DPI icon directly; INCACHEONLY first avoids OneDrive cloud downloads.
     let hbmp = unsafe {
         factory
-            .GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK)
+            .GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_ICONONLY)
             .or_else(|_| factory.GetImage(size, SIIGBF_ICONONLY))
+            .or_else(|_| factory.GetImage(size, SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK))
     }
     .ok()?;
 
@@ -366,5 +421,17 @@ mod tests {
         let (png_bytes, w, h) = dibv5_to_png(&dib).unwrap();
         assert_eq!((w, h), (1, 1));
         assert!(png_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn box_downsampler_averages_premultiplied_rgba_cleanly() {
+        let src = RgbaIcon {
+            width: 4,
+            height: 4,
+            rgba: [200, 100, 50, 255].repeat(16),
+        };
+        let dst = downsample_rgba_box(&src, 2);
+        assert_eq!((dst.width, dst.height), (2, 2));
+        assert_eq!(&dst.rgba[0..4], &[200, 100, 50, 255]);
     }
 }

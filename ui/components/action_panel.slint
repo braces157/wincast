@@ -1,11 +1,19 @@
-import { ListView } from "std-widgets.slint";
 import { Theme, UiActionItem } from "../theme.slint";
+import { IconBadge, SearchLensIcon } from "icon_badge.slint";
+import { EnterKeycap, Keycap } from "keycap.slint";
 
 export component ActionPanel inherits Rectangle {
     in property <bool> is_open: false;
     in property <[UiActionItem]> actions;
     in-out property <int> selected_action_index: 0;
     in-out property <string> action_filter: "";
+    in property <string> target_title: "";
+    in property <string> target_subtitle: "";
+    in property <image> target_icon;
+    in property <bool> target_has_icon: false;
+    in property <string> target_icon_key: "";
+    in property <bool> target_has_swatch: false;
+    in property <color> target_swatch_color: transparent;
 
     callback action_filter_changed(string);
     callback execute_action(string);
@@ -15,16 +23,25 @@ export component ActionPanel inherits Rectangle {
         filter_input.focus();
     }
 
+    pure function action_y(idx: int) -> length {
+        if (idx <= 0 || root.actions.length == 0) {
+            return 4px;
+        }
+        let has_sep_before = (idx < root.actions.length && root.actions[idx].destructive)
+            || (idx > 1 && root.actions[idx - 1].destructive);
+        return 4px + idx * 36px + (has_sep_before ? 8px : 0px);
+    }
+
     public function scroll_to_action(idx: int) {
-        if (root.actions.length == 0 || action_list.visible-height <= 0px) {
+        if (root.actions.length == 0 || action_list.height <= 0px) {
             return;
         }
-        let item_top = idx * 36px;
+        let item_top = root.action_y(idx);
         let item_bottom = item_top + 36px;
         if (item_top < -action_list.content-y) {
             action_list.content-y = -item_top;
-        } else if (item_bottom > -action_list.content-y + action_list.visible-height) {
-            action_list.content-y = -(item_bottom - action_list.visible-height);
+        } else if (item_bottom > -action_list.content-y + action_list.height) {
+            action_list.content-y = -(item_bottom - action_list.height);
         }
     }
 
@@ -44,14 +61,18 @@ export component ActionPanel inherits Rectangle {
     }
 
     panel := Rectangle {
-        width: 296px;
-        height: min(300px, max(108px, root.actions.length * 36px + 50px));
-        x: max(10px, parent.width - self.width - 10px);
-        y: max(8px, parent.height - self.height - 8px) + (root.is_open ? 0px : 8px);
+        property <length> header_h: root.target_title != "" ? 52px : 0px;
+        width: 336px;
+        height: min(370px, max(148px, root.actions.length * 36px + 66px + header_h));
+        x: max(12px, parent.width - self.width - 12px);
+        y: max(8px, parent.height - self.height - 10px) + (root.is_open ? 0px : 6px);
         border-radius: Theme.radius_panel;
         background: Theme.surface_elevated;
         border-width: 1px;
         border-color: Theme.border_elevated;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.dark_mode ? rgba(0, 0, 0, 0.56) : rgba(15, 23, 42, 0.18);
         clip: true;
 
         animate y { duration: 130ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
@@ -60,6 +81,62 @@ export component ActionPanel inherits Rectangle {
 
         VerticalLayout {
             spacing: 0px;
+
+            // Selected target header
+            if root.target_title != "": Rectangle {
+                height: 52px;
+                background: Theme.surface_subtle;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    IconBadge {
+                        y: (parent.height - self.height) / 2;
+                        tile_size: 28px;
+                        tile_radius: 7px;
+                        icon_key: root.target_icon_key;
+                        has_icon: root.target_has_icon;
+                        icon: root.target_icon;
+                        has_swatch: root.target_has_swatch;
+                        swatch_color: root.target_swatch_color;
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        alignment: center;
+                        spacing: 1px;
+
+                        Text {
+                            text: root.target_title;
+                            font-family: Theme.font_sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text_selected_primary;
+                            overflow: elide;
+                        }
+
+                        if root.target_subtitle != "": Text {
+                            text: root.target_subtitle;
+                            font-family: Theme.font_sans;
+                            font-size: 11px;
+                            color: Theme.text_muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.divider;
+                }
+            }
 
             Rectangle {
                 vertical-stretch: 1;
@@ -76,32 +153,63 @@ export component ActionPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                action_list := ListView {
+                action_list := Flickable {
                     visible: root.actions.length > 0;
-                    width: 100%;
-                    height: 100%;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: max(self.height, root.actions.length * 36px + 20px);
+                    interactive: true;
+
+                    // Crisp 85ms gliding selection highlight inside ActionPanel
+                    if root.actions.length > 0 && root.selected_action_index >= 0 && root.selected_action_index < root.actions.length: Rectangle {
+                        property <bool> is_dest: root.actions[root.selected_action_index].destructive;
+                        x: 6px;
+                        y: root.action_y(root.selected_action_index) + 2px;
+                        width: action_list.width - 12px;
+                        height: 32px;
+                        border-radius: 7px;
+                        background: is_dest ? Theme.destructive_selected_bg : Theme.row_selected_bg;
+                        border-width: 1px;
+                        border-color: is_dest ? Theme.destructive_border : Theme.row_selected_border;
+
+                        animate y { duration: 85ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                        animate background { duration: 85ms; easing: ease-out; }
+                    }
 
                     for action[idx] in root.actions: Rectangle {
-                        width: action_list.visible-width;
-                        height: 36px;
+                        property <bool> needs_danger_sep: action.destructive && idx > 0 && !root.actions[idx - 1].destructive;
+                        property <bool> is_selected: idx == root.selected_action_index;
+                        x: 0px;
+                        y: root.action_y(idx) - (needs_danger_sep ? 6px : 0px);
+                        width: action_list.width;
+                        height: needs_danger_sep ? 42px : 36px;
                         background: transparent;
 
-                        property <bool> is_selected: idx == root.selected_action_index;
+                        if needs_danger_sep: Rectangle {
+                            x: 12px;
+                            y: 2px;
+                            width: parent.width - 24px;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
 
                         Rectangle {
                             x: 6px;
-                            y: 2px;
+                            y: needs_danger_sep ? 8px : 2px;
                             width: parent.width - 12px;
-                            height: parent.height - 4px;
-                            border-radius: Theme.radius_pill;
+                            height: 32px;
+                            border-radius: 7px;
                             background: is_selected
-                                ? (action.destructive ? Theme.destructive_selected_bg : Theme.row_selected_bg)
-                                : (act_touch.has-hover ? Theme.row_hover_bg : transparent);
+                                ? transparent
+                                : (act_touch.pressed ? Theme.row_pressed_bg : (act_touch.has-hover ? Theme.row_hover_bg : transparent));
 
-                            animate background { duration: 70ms; easing: ease-out; }
+                            animate background { duration: 85ms; easing: ease-out; }
 
                             HorizontalLayout {
-                                padding-left: 11px;
+                                padding-left: 12px;
                                 padding-right: 8px;
                                 spacing: 8px;
                                 alignment: stretch;
@@ -111,7 +219,7 @@ export component ActionPanel inherits Rectangle {
                                     min-width: 0px;
                                     text: action.title;
                                     font-family: Theme.font_sans;
-                                    font-size: 12.5px;
+                                    font-size: 13px;
                                     font-weight: is_selected ? 600 : 400;
                                     color: action.destructive
                                         ? Theme.destructive
@@ -120,25 +228,14 @@ export component ActionPanel inherits Rectangle {
                                     overflow: elide;
                                 }
 
-                                if action.shortcut != "": Rectangle {
+                                if action.shortcut == "Enter": EnterKeycap {
                                     y: (parent.height - self.height) / 2;
-                                    height: 18px;
-                                    width: sc_txt.preferred-width + 10px;
-                                    border-radius: Theme.radius_keycap;
-                                    background: Theme.keycap_bg;
-                                    border-width: 1px;
-                                    border-color: Theme.keycap_border;
+                                    emphasized: is_selected;
+                                }
 
-                                    sc_txt := Text {
-                                        width: 100%;
-                                        height: 100%;
-                                        text: action.shortcut;
-                                        font-family: Theme.font_mono;
-                                        font-size: 9.5px;
-                                        color: Theme.text_secondary;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
+                                if action.shortcut != "" && action.shortcut != "Enter": Keycap {
+                                    y: (parent.height - self.height) / 2;
+                                    label: action.shortcut;
                                 }
                             }
 
@@ -160,22 +257,19 @@ export component ActionPanel inherits Rectangle {
             }
 
             Rectangle {
-                height: 36px;
+                height: 38px;
                 background: Theme.surface_subtle;
 
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 6px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
                     alignment: stretch;
 
-                    Text {
-                        text: "›";
-                        font-family: Theme.font_mono;
-                        font-size: 14px;
-                        font-weight: 700;
-                        color: Theme.accent;
-                        vertical-alignment: center;
+                    SearchLensIcon {
+                        size: 14px;
+                        y: (parent.height - self.height) / 2;
+                        tint: Theme.text_muted;
                     }
 
                     Rectangle {
@@ -186,9 +280,9 @@ export component ActionPanel inherits Rectangle {
                         if root.action_filter == "": Text {
                             width: 100%;
                             height: 100%;
-                            text: "Filter actions...";
+                            text: "Search actions…";
                             font-family: Theme.font_sans;
-                            font-size: Theme.font_body;
+                            font-size: 12.5px;
                             color: Theme.text_muted;
                             vertical-alignment: center;
                             overflow: elide;
@@ -200,11 +294,11 @@ export component ActionPanel inherits Rectangle {
                             text <=> root.action_filter;
                             single-line: true;
                             font-family: Theme.font_sans;
-                            font-size: Theme.font_body;
+                            font-size: 12.5px;
                             color: Theme.text_primary;
                             vertical-alignment: center;
                             selection-background-color: Theme.accent_selection;
-                            selection-foreground-color: Theme.text_primary;
+                            selection-foreground-color: Theme.text_selected_primary;
 
                             edited => {
                                 root.action_filter_changed(self.text);

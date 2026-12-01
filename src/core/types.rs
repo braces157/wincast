@@ -143,6 +143,38 @@ impl FileFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClipboardFilter {
+    #[default]
+    All,
+    Text,
+    Images,
+    Colors,
+    Links,
+}
+
+impl ClipboardFilter {
+    pub fn as_index(self) -> i32 {
+        match self {
+            Self::All => 0,
+            Self::Text => 1,
+            Self::Images => 2,
+            Self::Colors => 3,
+            Self::Links => 4,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Text,
+            2 => Self::Images,
+            3 => Self::Colors,
+            4 => Self::Links,
+            _ => Self::All,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewMetaRow {
     pub label: String,
@@ -259,6 +291,7 @@ pub struct SearchPrefs {
     pub disabled_providers: HashSet<String>,
     pub enable_live_currency_rates: bool,
     pub file_filter: FileFilter,
+    pub clipboard_filter: ClipboardFilter,
     pub folder_scope: Option<PathBuf>,
     pub favorites: Vec<String>,
     pub aliases: HashMap<String, String>,
@@ -272,6 +305,7 @@ impl Default for SearchPrefs {
             disabled_providers: HashSet::new(),
             enable_live_currency_rates: true,
             file_filter: FileFilter::All,
+            clipboard_filter: ClipboardFilter::All,
             folder_scope: None,
             favorites: Vec::new(),
             aliases: HashMap::new(),

@@ -1,17 +1,21 @@
 import {
-    Theme, UiResultItem, UiActionItem, UiMetaRow, UiSettingsState,
-    UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem, UiSnippetItem,
+    Theme, UiResultItem, UiDockItem, UiStatItem, UiPreviewChip, UiAiBlock, UiActionItem,
+    UiMetaRow, UiSettingsState, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem,
+    UiSnippetItem,
 } from "theme.slint";
 import { SearchBar } from "components/search_bar.slint";
+import { FavoritesDock } from "components/favorites_dock.slint";
 import { ResultList } from "components/result_list.slint";
 import { PreviewPane } from "components/preview_pane.slint";
+import { AiPanel } from "components/ai_panel.slint";
 import { ActionPanel } from "components/action_panel.slint";
 import { FooterBar } from "components/footer_bar.slint";
 import { SettingsView } from "components/settings_view.slint";
 
 export {
-    UiResultItem, UiActionItem, UiMetaRow, UiSettingsState,
-    UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem, UiSnippetItem,
+    UiResultItem, UiDockItem, UiStatItem, UiPreviewChip, UiAiBlock, UiActionItem, UiMetaRow,
+    UiSettingsState, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem,
+    UiSnippetItem,
 }
 
 export component AppWindow inherits Window {
@@ -22,39 +26,78 @@ export component AppWindow inherits Window {
     default-font-family: Theme.font_sans;
 
     // Fixed window dimensions controlled solely by user Settings preset (zero jumps)
-    in property <length> window_width: 750px;
-    in property <length> window_height: 475px;
+    in property <length> window_width: 920px;
+    in property <length> window_height: 580px;
     preferred-width: root.window_width;
     preferred-height: root.window_height;
-    min-width: 680px;
-    min-height: 400px;
+    min-width: 720px;
+    min-height: 440px;
 
     in property <bool> dark_mode: true;
     in property <int> surface_opacity_mode: 1;
+    in property <int> accent_preset: 0;
+    in property <bool> compact_density: false;
+    in property <bool> show_root_preview: true;
+    in property <bool> show_favorites_dock: true;
     in-out property <bool> is_open: false;
     in-out property <string> query;
     in property <string> mode_label: "";
+    in property <string> breadcrumb_text: "";
     in property <string> folder_scope_label: "";
-    in property <string> placeholder_text: "Search apps, windows, files, commands...";
+    in property <string> placeholder_text: "Search apps, files, commands, or math…";
     in property <bool> is_loading: false;
     in property <bool> show_quick_ai_hint: true;
     in property <bool> show_file_filter: false;
     in property <string> file_filter_label: "All";
+    in-out property <int> clipboard_filter: 0;
+    in property <[UiDockItem]> dock_items;
     in property <[UiResultItem]> results;
     in-out property <int> selected_index: 0;
     in property <bool> is_split_mode: false;
     in property <bool> show_preview: false;
+
+    // Rich Inspector state
     in property <string> preview_title: "";
+    in property <string> preview_subtitle: "";
+    in property <string> preview_eyebrow: "";
+    in property <string> preview_big_value: "";
     in property <string> preview_text: "";
     in property <image> preview_image;
     in property <bool> has_preview_image: false;
     in property <bool> preview_loading: false;
     in property <bool> preview_is_code: false;
+    in property <bool> preview_copyable: false;
+    in property <image> preview_icon;
+    in property <bool> preview_has_icon: false;
+    in property <string> preview_icon_key: "";
+    in property <bool> preview_has_swatch: false;
+    in property <color> preview_swatch_color: transparent;
+    in property <[UiStatItem]> preview_stats;
+    in property <string> preview_chips_title: "";
+    in property <[UiPreviewChip]> preview_chips;
     in property <[UiMetaRow]> preview_meta;
+
+    // Full-canvas AI panel state
+    in property <bool> ai_panel_active: false;
+    in property <string> ai_prompt: "";
+    in property <string> ai_response: "";
+    in property <[UiAiBlock]> ai_blocks;
+    in property <bool> ai_streaming: false;
+    in property <string> ai_model_badge: "";
+
+    // Action Panel state + target header
     in-out property <bool> action_panel_open: false;
     in-out property <string> action_filter: "";
     in property <[UiActionItem]> actions;
     in-out property <int> selected_action_index: 0;
+    in property <string> action_target_title: "";
+    in property <string> action_target_subtitle: "";
+    in property <image> action_target_icon;
+    in property <bool> action_target_has_icon: false;
+    in property <string> action_target_icon_key: "";
+    in property <bool> action_target_has_swatch: false;
+    in property <color> action_target_swatch_color: transparent;
+
     in property <string> primary_action_label: "Open";
     in property <string> toast_message: "";
     in property <bool> toast_is_warning: false;
@@ -75,6 +118,13 @@ export component AppWindow inherits Window {
     in-out property <string> pending_alias_item_id: "";
     in-out property <string> pending_alias_title: "";
 
+    private property <bool> show_dock_now: root.mode_label == ""
+        && root.query == ""
+        && root.show_favorites_dock
+        && root.dock_items.length > 0;
+    private property <bool> show_inspector_now: !root.ai_panel_active
+        && (root.is_split_mode || (root.mode_label == "" && root.show_root_preview && root.results.length > 0));
+
     // Core launcher callbacks
     callback query_changed(string);
     callback activate_selected();
@@ -87,12 +137,22 @@ export component AppWindow inherits Window {
     callback pop_folder_scope();
     callback tab_pressed();
     callback cycle_file_filter();
+    callback clipboard_filter_selected(int);
     callback copy_preview_clicked();
+    callback preview_chip_clicked(string, string);
+    callback launch_dock_item(int);
+    callback customize_favorites();
     callback fallback_search_files();
     callback fallback_ask_ai();
     callback trigger_action_shortcut(string);
     callback dispatch_key_chord(string) -> bool;
     callback focus_search_input();
+
+    // Full-canvas AI panel callbacks
+    callback ai_copy_answer();
+    callback ai_paste_answer();
+    callback ai_regenerate();
+    callback ai_clear_answer();
 
     // Settings callbacks
     callback toggle_settings();
@@ -135,15 +195,14 @@ export component AppWindow inherits Window {
     init => {
         Theme.dark_mode = root.dark_mode;
         Theme.surface_opacity_mode = root.surface_opacity_mode;
+        Theme.accent_preset = root.accent_preset;
+        Theme.compact_density = root.compact_density;
     }
 
-    changed dark_mode => {
-        Theme.dark_mode = root.dark_mode;
-    }
-
-    changed surface_opacity_mode => {
-        Theme.surface_opacity_mode = root.surface_opacity_mode;
-    }
+    changed dark_mode => { Theme.dark_mode = root.dark_mode; }
+    changed surface_opacity_mode => { Theme.surface_opacity_mode = root.surface_opacity_mode; }
+    changed accent_preset => { Theme.accent_preset = root.accent_preset; }
+    changed compact_density => { Theme.compact_density = root.compact_density; }
 
     changed action_panel_open => {
         if (root.action_panel_open) {
@@ -264,9 +323,7 @@ export component AppWindow inherits Window {
         height: 100%;
 
         capture-key-pressed(event) => {
-            // Live keybind recorder inside Settings -> Shortcuts
             if (root.settings_open && root.recording_keybind != "") {
-                // Ignore lone modifier presses so holding Ctrl/Alt/Shift waits for the target key
                 if (root.is_modifier_key(event.text)) {
                     return accept;
                 }
@@ -292,12 +349,10 @@ export component AppWindow inherits Window {
                 root.escape_pressed();
                 return accept;
             }
-            // Route custom/configurable keybinds dynamically (works for open_settings inside Settings too)
             let chord = root.format_key_chord(event);
             if (chord != "" && root.dispatch_key_chord(chord)) {
                 return accept;
             }
-            // Keyboard scroll inside Settings without hijacking text inputs
             if (root.settings_open) {
                 if (event.text == Key.PageDown) {
                     settings_view.scroll_by(180px);
@@ -321,25 +376,31 @@ export component AppWindow inherits Window {
                 root.tab_pressed();
                 return accept;
             }
-            if (event.text == Key.PageUp && !root.action_panel_open && root.results.length > 0) {
+            if (event.text == Key.PageUp && !root.action_panel_open && !root.ai_panel_active && root.results.length > 0) {
                 root.selected_index = max(0, root.selected_index - 5);
                 root.select_index(root.selected_index);
                 return accept;
             }
-            if (event.text == Key.PageDown && !root.action_panel_open && root.results.length > 0) {
+            if (event.text == Key.PageDown && !root.action_panel_open && !root.ai_panel_active && root.results.length > 0) {
                 root.selected_index = min(root.results.length - 1, root.selected_index + 5);
                 root.select_index(root.selected_index);
                 return accept;
             }
-            if (event.modifiers.alt && !root.action_panel_open && root.results.length > 0) {
+            if (event.modifiers.alt && !root.action_panel_open) {
                 let quick = event.text == "1" ? 0 : event.text == "2" ? 1 : event.text == "3" ? 2
                     : event.text == "4" ? 3 : event.text == "5" ? 4 : event.text == "6" ? 5
                     : event.text == "7" ? 6 : event.text == "8" ? 7 : event.text == "9" ? 8 : -1;
-                if (quick >= 0 && quick < root.results.length) {
-                    root.selected_index = quick;
-                    root.select_index(quick);
-                    root.activate_selected();
-                    return accept;
+                if (quick >= 0) {
+                    if (root.show_dock_now && quick < root.dock_items.length) {
+                        root.launch_dock_item(quick);
+                        return accept;
+                    }
+                    if (!root.ai_panel_active && quick < root.results.length) {
+                        root.selected_index = quick;
+                        root.select_index(quick);
+                        root.activate_selected();
+                        return accept;
+                    }
                 }
             }
             if (event.text == Key.UpArrow || (event.modifiers.control && !event.modifiers.shift && (event.text == "p" || event.text == "P"))) {
@@ -349,7 +410,7 @@ export component AppWindow inherits Window {
                             ? root.selected_action_index - 1
                             : root.actions.length - 1;
                     }
-                } else if (root.results.length > 0) {
+                } else if (!root.ai_panel_active && root.results.length > 0) {
                     root.selected_index = root.selected_index > 0
                         ? root.selected_index - 1
                         : root.results.length - 1;
@@ -364,7 +425,7 @@ export component AppWindow inherits Window {
                             ? root.selected_action_index + 1
                             : 0;
                     }
-                } else if (root.results.length > 0) {
+                } else if (!root.ai_panel_active && root.results.length > 0) {
                     root.selected_index = root.selected_index + 1 < root.results.length
                         ? root.selected_index + 1
                         : 0;
@@ -377,6 +438,12 @@ export component AppWindow inherits Window {
                     if (root.actions.length > 0 && root.selected_action_index >= 0 && root.selected_action_index < root.actions.length) {
                         root.execute_action(root.actions[root.selected_action_index].id);
                     }
+                } else if (root.ai_panel_active) {
+                    if (root.query != "" && root.query != root.ai_prompt) {
+                        root.activate_selected();
+                    } else {
+                        root.ai_copy_answer();
+                    }
                 } else {
                     root.activate_selected();
                 }
@@ -385,7 +452,7 @@ export component AppWindow inherits Window {
             return reject;
         }
 
-        // Translucent Acrylic shell with Raycast cubic-bezier(.23, 1, .32, 1) motion
+        // Translucent Acrylic/Mica shell with calibrated high-frequency reveal
         shell := Rectangle {
             x: 0px;
             y: root.is_open ? 0px : 6px;
@@ -398,8 +465,19 @@ export component AppWindow inherits Window {
             border-color: Theme.border_window;
             clip: true;
 
-            animate opacity { duration: 135ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
-            animate y { duration: 150ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
+            animate opacity { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+            animate y { duration: 135ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+
+            // Restrained neutral top specular glass highlight (anodized glass craft, zero neon stripe)
+            Rectangle {
+                x: 16px;
+                y: 0px;
+                width: parent.width - 32px;
+                height: 1px;
+                background: Theme.dark_mode
+                    ? @linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.14) 50%, transparent 100%)
+                    : @linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.85) 50%, transparent 100%);
+            }
 
             // Main launcher surface
             VerticalLayout {
@@ -413,7 +491,7 @@ export component AppWindow inherits Window {
                     mode_label: root.mode_label;
                     folder_scope_label: root.folder_scope_label;
                     placeholder_text: root.placeholder_text;
-                    is_loading: root.is_loading;
+                    is_loading: root.is_loading || root.ai_streaming;
                     show_quick_ai_hint: root.show_quick_ai_hint;
                     show_quick_ai_tab_cap: root.settings_state.kb_toggle_actions != "Tab"
                         && root.settings_state.kb_open_settings != "Tab"
@@ -429,11 +507,34 @@ export component AppWindow inherits Window {
                     cycle_file_filter => { root.cycle_file_filter(); }
                 }
 
+                // Favorites quick-launch dock on empty Root Search
+                if root.show_dock_now: FavoritesDock {
+                    items: root.dock_items;
+                    launch_dock_item(i) => { root.launch_dock_item(i); }
+                    customize_favorites => { root.customize_favorites(); }
+                }
+
+                // Body: Full-canvas AI panel OR ResultList + Rich Inspector Pane
                 Rectangle {
                     vertical-stretch: 1;
                     clip: true;
 
-                    HorizontalLayout {
+                    if root.ai_panel_active: AiPanel {
+                        width: 100%;
+                        height: 100%;
+                        prompt: root.ai_prompt;
+                        query: root.query;
+                        response: root.ai_response;
+                        blocks: root.ai_blocks;
+                        is_streaming: root.ai_streaming;
+                        model_badge: root.ai_model_badge;
+                        copy_answer => { root.ai_copy_answer(); }
+                        paste_answer => { root.ai_paste_answer(); }
+                        regenerate => { root.ai_regenerate(); }
+                        clear_answer => { root.ai_clear_answer(); }
+                    }
+
+                    if !root.ai_panel_active: HorizontalLayout {
                         width: 100%;
                         height: 100%;
                         spacing: 0px;
@@ -446,37 +547,57 @@ export component AppWindow inherits Window {
                             empty_hint: root.empty_hint;
                             mode_label: root.mode_label;
                             query: root.query;
+                            clipboard_filter: root.clipboard_filter;
                             select_index(idx) => { root.select_index(idx); }
                             activate_selected => { root.activate_selected(); }
                             fallback_search_files => { root.fallback_search_files(); }
                             fallback_ask_ai => { root.fallback_ask_ai(); }
+                            clipboard_filter_selected(idx) => { root.clipboard_filter_selected(idx); }
                         }
 
-                        // Persistent 48% split inspector in split modes (never shown in Root Search)
-                        if root.is_split_mode: PreviewPane {
-                            width: parent.width * 0.48;
+                        if root.show_inspector_now: PreviewPane {
+                            width: parent.width * 0.47;
                             preview_title: root.preview_title;
+                            preview_subtitle: root.preview_subtitle;
+                            preview_eyebrow: root.preview_eyebrow;
+                            preview_big_value: root.preview_big_value;
                             preview_text: root.preview_text;
                             preview_image: root.preview_image;
                             has_preview_image: root.has_preview_image;
                             preview_loading: root.preview_loading;
                             preview_is_code: root.preview_is_code;
+                            preview_copyable: root.preview_copyable;
+                            preview_icon: root.preview_icon;
+                            preview_has_icon: root.preview_has_icon;
+                            preview_icon_key: root.preview_icon_key;
+                            preview_has_swatch: root.preview_has_swatch;
+                            preview_swatch_color: root.preview_swatch_color;
+                            preview_stats: root.preview_stats;
+                            preview_chips_title: root.preview_chips_title;
+                            preview_chips: root.preview_chips;
                             preview_meta: root.preview_meta;
                             copy_preview_clicked => { root.copy_preview_clicked(); }
+                            preview_chip_clicked(k, p) => { root.preview_chip_clicked(k, p); }
                         }
                     }
                 }
 
                 FooterBar {
                     mode_label: root.mode_label;
-                    primary_action_label: root.primary_action_label;
-                    toast_message: root.toast_message;
-                    toast_is_warning: root.toast_is_warning;
+                    breadcrumb_text: root.breadcrumb_text;
+                    primary_action_label: root.ai_panel_active ? "Copy Answer" : root.primary_action_label;
                     action_panel_open: root.action_panel_open;
-                    has_selection: root.results.length > 0;
+                    has_selection: root.ai_panel_active ? (root.ai_response != "") : (root.results.length > 0);
+                    show_actions_button: !root.ai_panel_active;
                     actions_shortcut: root.settings_state.kb_toggle_actions;
                     settings_shortcut: root.settings_state.kb_open_settings;
-                    activate_selected => { root.activate_selected(); }
+                    activate_selected => {
+                        if (root.ai_panel_active) {
+                            root.ai_copy_answer();
+                        } else {
+                            root.activate_selected();
+                        }
+                    }
                     toggle_action_panel => { root.toggle_action_panel(); }
                     open_settings => { root.open_settings(); }
                 }
@@ -525,7 +646,7 @@ export component AppWindow inherits Window {
 
             // Action panel overlay anchored cleanly above docked FooterBar
             action_panel := ActionPanel {
-                is_open: root.action_panel_open && !root.settings_open;
+                is_open: root.action_panel_open && !root.settings_open && !root.ai_panel_active;
                 x: 0px;
                 y: Theme.search_bar_height;
                 width: parent.width;
@@ -533,9 +654,60 @@ export component AppWindow inherits Window {
                 actions: root.actions;
                 selected_action_index <=> root.selected_action_index;
                 action_filter <=> root.action_filter;
+                target_title: root.action_target_title;
+                target_subtitle: root.action_target_subtitle;
+                target_icon: root.action_target_icon;
+                target_has_icon: root.action_target_has_icon;
+                target_icon_key: root.action_target_icon_key;
+                target_has_swatch: root.action_target_has_swatch;
+                target_swatch_color: root.action_target_swatch_color;
                 action_filter_changed(text) => { root.action_filter_changed(text); }
                 execute_action(id) => { root.execute_action(id); }
                 close_requested => { root.toggle_action_panel(); }
+            }
+
+            // Animated floating pill toast centered cleanly above FooterBar
+            Rectangle {
+                visible: self.opacity > 0.01;
+                opacity: root.toast_message != "" ? 1.0 : 0.0;
+                height: 32px;
+                width: min(parent.width - 40px, toast_pill_row.preferred-width + 24px);
+                x: (parent.width - self.width) / 2;
+                y: parent.height - Theme.footer_bar_height - self.height - (root.toast_message != "" ? 12px : 2px);
+                border-radius: 16px;
+                background: root.toast_is_warning ? Theme.warning_bg : Theme.toast_bg;
+                border-width: 1px;
+                border-color: root.toast_is_warning ? Theme.warning_border : Theme.toast_border;
+
+                animate opacity { duration: 150ms; easing: ease-out; }
+                animate y { duration: 170ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+
+                toast_pill_row := HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Text {
+                        text: root.toast_is_warning ? "!" : "✓";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: root.toast_is_warning ? Theme.warning_text : Theme.status_green;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.toast_message;
+                        font-family: Theme.font_sans;
+                        font-size: 12.5px;
+                        font-weight: 500;
+                        color: root.toast_is_warning ? Theme.warning_text : Theme.text_selected_primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
             }
         }
     }

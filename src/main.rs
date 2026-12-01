@@ -4,9 +4,11 @@ pub mod app_state;
 pub mod core;
 pub mod extensions;
 pub mod indexer;
+pub mod inspector;
 pub mod platform;
 pub mod providers;
 pub mod settings_ui;
+pub mod ui_bridge;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -54,8 +56,12 @@ use crate::providers::utilities::UtilitiesProvider;
 use crate::providers::window_commands::WindowCommandsProvider;
 use crate::providers::windows_open::OpenWindowsProvider;
 use crate::settings_ui::{
-    ai_config_from_settings, apply_settings_to_runtime, build_ui_settings_state,
+    ai_config_from_settings, apply_settings_to_runtime, build_ui_settings_state, open_settings_tab,
     register_saved_global_hotkeys, wire_settings_callbacks,
+};
+use crate::ui_bridge::{
+    handle_ai_clear_answer, handle_ai_copy_answer, handle_ai_paste_answer, handle_ai_regenerate,
+    handle_clipboard_filter_selected, handle_launch_dock_item, handle_preview_chip_clicked,
 };
 
 fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
@@ -423,6 +429,70 @@ fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiSt
         });
     }
     {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_clipboard_filter_selected(move |idx| {
+            if let Some(win) = w.upgrade() {
+                handle_clipboard_filter_selected(&rt, &ui, &win, idx);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_preview_chip_clicked(move |kind, payload| {
+            if let Some(win) = w.upgrade() {
+                handle_preview_chip_clicked(&rt, &ui, &w, &win, kind.as_str(), payload.as_str());
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_launch_dock_item(move |idx| {
+            if idx >= 0 {
+                handle_launch_dock_item(&rt, &ui, &w, idx as usize);
+            }
+        });
+    }
+    {
+        let (rt, w) = (Arc::clone(rt), app.as_weak());
+        app.on_customize_favorites(move || {
+            if let Some(win) = w.upgrade() {
+                open_settings_tab(&rt, &win, 2);
+            }
+        });
+    }
+    {
+        let (ui, w) = (Rc::clone(ui), app.as_weak());
+        app.on_ai_copy_answer(move || {
+            if let Some(win) = w.upgrade() {
+                handle_ai_copy_answer(&ui, &w, &win);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_ai_paste_answer(move || {
+            if let Some(win) = w.upgrade() {
+                handle_ai_paste_answer(&rt, &ui, &w, &win);
+            }
+        });
+    }
+    {
+        let (rt, w) = (Arc::clone(rt), app.as_weak());
+        app.on_ai_regenerate(move || {
+            if let Some(win) = w.upgrade() {
+                handle_ai_regenerate(&rt, &w, &win);
+            }
+        });
+    }
+    {
+        let (rt, w) = (Arc::clone(rt), app.as_weak());
+        app.on_ai_clear_answer(move || {
+            if let Some(win) = w.upgrade() {
+                handle_ai_clear_answer(&rt, &win);
+            }
+        });
+    }
+    {
         let w = app.as_weak();
         app.on_focus_search_input(move || {
             if let Some(win) = w.upgrade() {
@@ -640,9 +710,9 @@ mod visual_snapshots {
     }
 
     fn assert_fixed_size(win: &AppWindow, host: &WindowHost, stage: &str) {
-        assert_eq!(win.get_window_width(), 750.0, "window_width drifted at {stage}");
-        assert_eq!(win.get_window_height(), 475.0, "window_height drifted at {stage}");
-        assert_eq!(host.launcher_size(), (750, 475), "host launcher_size drifted at {stage}");
+        assert_eq!(win.get_window_width(), 920.0, "window_width drifted at {stage}");
+        assert_eq!(win.get_window_height(), 580.0, "window_height drifted at {stage}");
+        assert_eq!(host.launcher_size(), (920, 580), "host launcher_size drifted at {stage}");
     }
 
     #[test]
@@ -670,6 +740,16 @@ mod visual_snapshots {
         .expect("set software platform");
 
         let storage = Storage::open_in_memory().unwrap();
+        let now = crate::core::now_epoch_secs();
+        let _ = storage.upsert_currency_rate("USD", 1.0, now);
+        let _ = storage.upsert_currency_rate("EUR", 0.92, now);
+        let _ = storage.upsert_currency_rate("GBP", 0.79, now);
+        let _ = storage.upsert_currency_rate("JPY", 150.2, now);
+        let _ = storage.upsert_currency_rate("VND", 25_410.0, now);
+        let _ = storage.upsert_clipboard_text_at("cargo build --release", now - 3600);
+        let _ = storage.upsert_clipboard_text_at("https://github.com/braces157/wincast", now - 900);
+        let _ = storage.upsert_clipboard_text_at("Meeting moved to 3pm — ready to review Wincast v2.", now - 300);
+        let _ = storage.upsert_clipboard_text_at("#60CDFF", now - 60);
         let _ = storage.upsert_hotkey(&crate::core::types::HotkeyBinding {
             id: "100".into(),
             target_type: "command".into(),
@@ -727,7 +807,7 @@ mod visual_snapshots {
         ];
         let engine = Arc::new(SearchEngine::new(providers, Arc::clone(&storage)));
         let host = Arc::new(WindowHost::new(0));
-        host.set_launcher_size(750, 475);
+        host.set_launcher_size(920, 580);
 
         let rt = Arc::new(SharedRuntime {
             storage,
@@ -746,7 +826,7 @@ mod visual_snapshots {
         });
         let ui = Rc::new(RefCell::new(UiState::new()));
         let app = AppWindow::new().expect("create AppWindow");
-        sw.set_size(PhysicalSize::new(1500, 950));
+        sw.set_size(PhysicalSize::new(1840, 1160));
         sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
 
         apply_settings_to_runtime(&rt, &app, &settings, true);
@@ -754,8 +834,8 @@ mod visual_snapshots {
         app.set_is_open(true);
         app.show().expect("show software window");
 
-        const DARK_BG: [u8; 3] = [0x1B, 0x1E, 0x26];
-        const LIGHT_BG: [u8; 3] = [0xE6, 0xEA, 0xF0];
+        const DARK_BG: [u8; 3] = [0x14, 0x1A, 0x2E];
+        const LIGHT_BG: [u8; 3] = [0xDF, 0xE6, 0xF3];
 
         // Pre-warm shell icons for indexed source files.
         for path in [repo_root.join("src\\main.rs"), repo_root.join("ui\\app.slint")] {
@@ -769,13 +849,42 @@ mod visual_snapshots {
             let _ = rx.recv_timeout(Duration::from_millis(400));
         }
 
-        // 1. Hero Root Search (Dark): Raycast-style Favorites + Commands
+        // 1. Hero Root Search (Dark): Favorites Dock + Category Tiles + Live Inspector
         app.set_query(SharedString::new());
         run_sync_query(&rt, &ui, &app, "");
         assert_fixed_size(&app, &rt.host, "root_search_dark");
         render_shot(&sw, &clock_ms, &out_dir.join("root-search-dark.png"), DARK_BG);
 
-        // 2. Search Files (Dark): Back button, filter chip, split list + code preview + metadata table
+        // 2. Math & Currency (Dark): Calculator card + Big Metric Hero + Multi-FX breakdown
+        app.set_query(SharedString::from("100 usd to vnd"));
+        run_sync_query(&rt, &ui, &app, "100 usd to vnd");
+        assert_fixed_size(&app, &rt.host, "math_currency_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("math-currency-dark.png"), DARK_BG);
+
+        // 3. Clipboard History (Dark): Filter pills + Live Color Swatch Hero (#60CDFF)
+        ui.borrow_mut().mode = ViewMode::Clipboard;
+        app.set_query(SharedString::new());
+        run_sync_query(&rt, &ui, &app, "");
+        assert_fixed_size(&app, &rt.host, "clipboard_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("clipboard-dark.png"), DARK_BG);
+
+        // 4. Full-Canvas AI Answer (Dark) with structured monospace PowerShell code blocks
+        ui.borrow_mut().mode = ViewMode::AiChat;
+        app.set_mode_label(SharedString::from("AI Chat"));
+        app.set_breadcrumb_text(SharedString::new());
+        app.set_query(SharedString::from("What is using port 3000 on Windows?"));
+        app.set_ai_panel_active(true);
+        app.set_ai_prompt(SharedString::from("What is using port 3000 on Windows?"));
+        app.set_ai_model_badge(SharedString::from("ollama · llama3.2"));
+        app.set_ai_streaming(false);
+        crate::ui_bridge::set_ai_response_with_blocks(
+            &app,
+            "Run this in PowerShell to inspect the process owning port 3000:\n\n```powershell\nGet-NetTCPConnection -LocalPort 3000 |\n  Select-Object OwningProcess, State |\n  ForEach-Object { Get-Process -Id $_.OwningProcess }\n```\n\nTo free the port immediately, stop it by PID:\n\n```powershell\nStop-Process -Id <PID> -Force\n```",
+        );
+        render_shot(&sw, &clock_ms, &out_dir.join("ai-panel-dark.png"), DARK_BG);
+        app.set_ai_panel_active(false);
+
+        // 5. Search Files (Dark): Colored mode scope chip, filter chip, split list + code preview
         ui.borrow_mut().mode = ViewMode::Files;
         app.set_query(SharedString::from("app.slint"));
         run_sync_query(&rt, &ui, &app, "app.slint");
@@ -784,24 +893,20 @@ mod visual_snapshots {
         assert!(app.get_show_preview());
         render_shot(&sw, &clock_ms, &out_dir.join("search-files-dark.png"), DARK_BG);
 
-        // 3. Action Panel (Dark)
+        // 6. Action Panel (Dark): Selected target header + accent row + tactile keycaps
         app.set_action_panel_open(true);
         filter_actions(&ui, &app, "");
         assert_fixed_size(&app, &rt.host, "action_panel_dark");
         render_shot(&sw, &clock_ms, &out_dir.join("action-panel-dark.png"), DARK_BG);
         app.set_action_panel_open(false);
 
-        // 4. Settings: Hotkeys & Favorites + Shortcuts (Dark)
+        // 7. Settings Appearance (Dark): Visual Mica/Acrylic/Solid cards + 6 Accent Swatches
         open_settings_view(&rt, &app);
-        app.set_settings_tab(2);
-        assert_fixed_size(&app, &rt.host, "settings_hotkeys_dark");
-        render_shot(&sw, &clock_ms, &out_dir.join("settings-hotkeys-dark.png"), DARK_BG);
+        app.set_settings_tab(1);
+        assert_fixed_size(&app, &rt.host, "settings_appearance_dark");
+        render_shot(&sw, &clock_ms, &out_dir.join("settings-appearance-dark.png"), DARK_BG);
 
-        app.set_settings_tab(3);
-        assert_fixed_size(&app, &rt.host, "settings_shortcuts_dark");
-        render_shot(&sw, &clock_ms, &out_dir.join("settings-shortcuts-dark.png"), DARK_BG);
-
-        // 5. Light Mode: Settings Appearance + Search Files
+        // 8. Light Mode: Settings Appearance + Hero Root Search
         {
             let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
             s.theme_mode = ThemeMode::Light;
@@ -815,8 +920,11 @@ mod visual_snapshots {
         render_shot(&sw, &clock_ms, &out_dir.join("settings-appearance-light.png"), LIGHT_BG);
 
         close_settings_view(&rt, &app);
-        assert_fixed_size(&app, &rt.host, "search_files_light");
-        render_shot(&sw, &clock_ms, &out_dir.join("search-files-light.png"), LIGHT_BG);
+        ui.borrow_mut().mode = ViewMode::Root;
+        app.set_query(SharedString::new());
+        run_sync_query(&rt, &ui, &app, "");
+        assert_fixed_size(&app, &rt.host, "root_search_light");
+        render_shot(&sw, &clock_ms, &out_dir.join("root-search-light.png"), LIGHT_BG);
 
         rt.file_index.shutdown();
         let _ = std::fs::remove_dir_all(&temp_base);

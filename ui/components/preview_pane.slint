@@ -1,19 +1,45 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, UiMetaRow } from "../theme.slint";
+import { Theme, UiMetaRow, UiPreviewChip, UiStatItem } from "../theme.slint";
+import { IconBadge } from "icon_badge.slint";
 
 export component PreviewPane inherits Rectangle {
     in property <string> preview_title: "";
+    in property <string> preview_subtitle: "";
+    in property <string> preview_eyebrow: "";
+    in property <string> preview_big_value: "";
     in property <string> preview_text: "";
     in property <image> preview_image;
     in property <bool> has_preview_image: false;
     in property <bool> preview_loading: false;
     in property <bool> preview_is_code: false;
+    in property <bool> preview_copyable: false;
+    in property <image> preview_icon;
+    in property <bool> preview_has_icon: false;
+    in property <string> preview_icon_key: "";
+    in property <bool> preview_has_swatch: false;
+    in property <color> preview_swatch_color: transparent;
+    in property <[UiStatItem]> preview_stats;
+    in property <string> preview_chips_title: "";
+    in property <[UiPreviewChip]> preview_chips;
     in property <[UiMetaRow]> preview_meta;
 
     callback copy_preview_clicked();
+    callback preview_chip_clicked(string, string);
+
+    private property <bool> has_hero_icon: !root.preview_has_swatch
+        && root.preview_big_value == ""
+        && (root.preview_has_icon || root.preview_icon_key != "");
+    private property <bool> has_any_content: root.preview_has_swatch
+        || root.preview_big_value != ""
+        || root.has_hero_icon
+        || root.has_preview_image
+        || root.preview_text != ""
+        || root.preview_stats.length > 0
+        || root.preview_chips.length > 0
+        || root.preview_meta.length > 0;
 
     min-width: 240px;
-    background: Theme.surface_subtle;
+    background: Theme.surface_pane;
     clip: true;
 
     // Crisp 1px vertical separator from ResultList (terminates cleanly at FooterBar divider)
@@ -29,37 +55,42 @@ export component PreviewPane inherits Rectangle {
         padding-left: 1px;
         spacing: 0px;
 
-        // Fixed-height header with Copy action & reserved loading slot
+        // Compact header with category eyebrow & Copy / Loading accessory
         Rectangle {
             height: 36px;
             background: transparent;
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 10px;
+                padding-left: 16px;
+                padding-right: 12px;
                 spacing: 8px;
                 alignment: stretch;
 
                 Text {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    text: root.preview_title != "" ? root.preview_title : "Inspector";
+                    text: root.preview_eyebrow != ""
+                        ? root.preview_eyebrow
+                        : (root.preview_title != "" ? root.preview_title : "Inspector");
                     font-family: Theme.font_sans;
-                    font-size: Theme.font_body;
+                    font-size: 11px;
                     font-weight: 600;
-                    color: Theme.text_secondary;
+                    color: Theme.text_muted;
                     vertical-alignment: center;
                     overflow: elide;
                 }
 
-                if root.preview_text != "" && !root.preview_loading: Rectangle {
-                    width: copy_txt.preferred-width + 14px;
+                if root.preview_copyable && !root.preview_loading: Rectangle {
+                    width: copy_txt.preferred-width + 16px;
                     height: 22px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: Theme.radius_pill;
-                    background: copy_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg;
+                    border-radius: 6px;
+                    background: copy_touch.pressed
+                        ? Theme.row_pressed_bg
+                        : (copy_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg);
                     border-width: 1px;
-                    border-color: Theme.badge_border;
+                    border-color: copy_touch.has-hover ? Theme.border_pill : Theme.badge_border;
+                    animate background { duration: 90ms; easing: ease-out; }
 
                     copy_txt := Text {
                         width: 100%;
@@ -68,7 +99,7 @@ export component PreviewPane inherits Rectangle {
                         font-family: Theme.font_sans;
                         font-size: 10.5px;
                         font-weight: 500;
-                        color: Theme.text_primary;
+                        color: copy_touch.has-hover ? Theme.text_selected_primary : Theme.text_secondary;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -80,10 +111,10 @@ export component PreviewPane inherits Rectangle {
                 }
 
                 if root.preview_loading: Rectangle {
-                    width: 58px;
+                    width: 64px;
                     height: 20px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: Theme.radius_pill;
+                    border-radius: 6px;
                     background: Theme.accent_soft_bg;
                     border-width: 1px;
                     border-color: Theme.accent_border;
@@ -104,8 +135,8 @@ export component PreviewPane inherits Rectangle {
                     Rectangle {
                         y: parent.height - 2px;
                         height: 2px;
-                        width: 22px;
-                        x: -22px + (parent.width + 22px) * (Math.mod(animation-tick() / 1ms, 900) / 900);
+                        width: 24px;
+                        x: -24px + (parent.width + 24px) * (Math.mod(animation-tick() / 1ms, 900) / 900);
                         background: Theme.accent;
                     }
                 }
@@ -120,19 +151,142 @@ export component PreviewPane inherits Rectangle {
             }
         }
 
-        // Scrollable inspector body: top visual/text/code preview + bottom metadata key-value table
+        // Scrollable inspector body
         ScrollView {
             vertical-stretch: 1;
             content-width: self.visible-width;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 12px;
+                padding: 16px;
+                spacing: 14px;
                 alignment: start;
 
+                // 1. Live Color Swatch Hero
+                if root.preview_has_swatch: Rectangle {
+                    height: 104px;
+                    border-radius: Theme.radius_panel;
+                    background: root.preview_swatch_color;
+                    border-width: 1px;
+                    border-color: Theme.dark_mode ? rgba(255, 255, 255, 0.18) : rgba(15, 23, 42, 0.18);
+                }
+
+                // 2. Giant Metric Hero (Calculator / Currency)
+                if root.preview_big_value != "": VerticalLayout {
+                    spacing: 4px;
+
+                    Text {
+                        text: root.preview_big_value;
+                        font-family: Theme.font_mono;
+                        font-size: 30px;
+                        font-weight: 600;
+                        color: Theme.text_selected_primary;
+                        wrap: word-wrap;
+                    }
+
+                    if root.preview_subtitle != "": Text {
+                        text: root.preview_subtitle;
+                        font-family: Theme.font_mono;
+                        font-size: 12px;
+                        color: Theme.text_secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 3. Rich Hero Identity (Apps, Commands, Windows, Quicklinks, Snippets)
+                if root.has_hero_icon: HorizontalLayout {
+                    spacing: 14px;
+                    alignment: start;
+
+                    IconBadge {
+                        tile_size: 48px;
+                        tile_radius: 12px;
+                        icon_key: root.preview_icon_key;
+                        has_icon: root.preview_has_icon;
+                        icon: root.preview_icon;
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        alignment: center;
+                        spacing: 3px;
+
+                        Text {
+                            text: root.preview_title;
+                            font-family: Theme.font_sans;
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Theme.text_selected_primary;
+                            overflow: elide;
+                        }
+
+                        if root.preview_subtitle != "" && root.preview_subtitle != root.preview_eyebrow: Text {
+                            text: root.preview_subtitle;
+                            font-family: Theme.font_sans;
+                            font-size: 12px;
+                            color: Theme.text_muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // 4. Restrained Editorial Stat Strip (clean hairlines, zero heavy outer card)
+                if root.preview_stats.length > 0: VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle { height: 1px; background: Theme.divider; }
+
+                    HorizontalLayout {
+                        spacing: 0px;
+                        alignment: stretch;
+
+                        for stat[sidx] in root.preview_stats: Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            height: 52px;
+                            background: transparent;
+
+                            if sidx > 0: Rectangle {
+                                x: 0px;
+                                y: 10px;
+                                width: 1px;
+                                height: parent.height - 20px;
+                                background: Theme.divider;
+                            }
+
+                            VerticalLayout {
+                                padding-left: sidx > 0 ? 12px : 2px;
+                                padding-right: 8px;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: stat.value;
+                                    font-family: Theme.font_sans;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: Theme.text_selected_primary;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: stat.label;
+                                    font-family: Theme.font_sans;
+                                    font-size: 10.5px;
+                                    color: Theme.text_muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.divider; }
+                }
+
+                // 5. Image Preview
                 if root.has_preview_image: Rectangle {
-                    height: 184px;
-                    border-radius: Theme.radius_row;
+                    height: 176px;
+                    border-radius: Theme.radius_panel;
                     background: Theme.preview_media_bg;
                     border-width: 1px;
                     border-color: Theme.badge_border;
@@ -148,46 +302,62 @@ export component PreviewPane inherits Rectangle {
                     }
                 }
 
+                // 6. Code Block Preview (bounded height & inset viewport so Details stays visible with clean borders)
                 if root.preview_text != "" && root.preview_is_code: Rectangle {
-                    border-radius: Theme.radius_row;
-                    background: Theme.surface_card;
+                    height: root.preview_meta.length > 0 ? 196px : 272px;
+                    border-radius: Theme.radius_panel;
+                    background: Theme.surface_input;
                     border-width: 1px;
                     border-color: Theme.divider;
+                    clip: true;
 
-                    VerticalLayout {
-                        padding: 10px;
+                    ScrollView {
+                        x: 0px;
+                        y: 10px;
+                        width: parent.width;
+                        height: parent.height - 20px;
+                        content-width: self.visible-width;
 
-                        Text {
-                            text: root.preview_text;
-                            font-family: Theme.font_mono;
-                            font-size: 11.5px;
-                            color: Theme.text_primary;
-                            wrap: word-wrap;
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 2px;
+                            padding-bottom: 2px;
+
+                            Text {
+                                text: root.preview_text;
+                                font-family: Theme.font_mono;
+                                font-size: 11.5px;
+                                color: Theme.text_primary;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                 }
 
-                if root.preview_text != "" && !root.preview_is_code: Text {
+                // 7. Body / Description Text (omitted when Big Metric or Color Swatch already presents value)
+                if root.preview_text != "" && !root.preview_is_code && root.preview_big_value == "" && !root.preview_has_swatch: Text {
                     text: root.preview_text;
                     font-family: root.has_preview_image ? Theme.font_mono : Theme.font_sans;
                     font-size: root.has_preview_image ? Theme.font_caption : 12.5px;
-                    color: root.has_preview_image ? Theme.text_secondary : Theme.text_primary;
+                    color: root.has_preview_image ? Theme.text_muted : Theme.text_secondary;
                     horizontal-alignment: root.has_preview_image ? center : left;
                     wrap: word-wrap;
                 }
 
+                // 8. Hairline Key-Value Metadata Table (kept above fold before Quick Actions)
                 if root.preview_meta.length > 0: VerticalLayout {
                     spacing: 0px;
 
                     Text {
-                        text: "Information";
+                        text: "Details";
                         font-family: Theme.font_sans;
-                        font-size: 10.5px;
+                        font-size: 11px;
                         font-weight: 600;
                         color: Theme.text_muted;
                     }
 
-                    Rectangle { height: 6px; background: transparent; }
+                    Rectangle { height: 5px; background: transparent; }
 
                     for row in root.preview_meta: VerticalLayout {
                         spacing: 0px;
@@ -204,7 +374,7 @@ export component PreviewPane inherits Rectangle {
                             alignment: stretch;
 
                             Text {
-                                width: 68px;
+                                width: 76px;
                                 text: row.label;
                                 font-family: Theme.font_sans;
                                 font-size: 11.5px;
@@ -217,7 +387,7 @@ export component PreviewPane inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text: row.value;
-                                font-family: Theme.font_sans;
+                                font-family: Theme.font_mono;
                                 font-size: 11.5px;
                                 color: Theme.text_primary;
                                 horizontal-alignment: right;
@@ -228,8 +398,80 @@ export component PreviewPane inherits Rectangle {
                     }
                 }
 
-                if !root.has_preview_image && root.preview_text == "" && root.preview_meta.length == 0 && !root.preview_loading: VerticalLayout {
-                    padding-top: 32px;
+                // 9. Flush-Aligned Borderless Native Action List (negative-bleed hover pill keeps resting text on editorial grid)
+                if root.preview_chips.length > 0: VerticalLayout {
+                    spacing: 2px;
+
+                    if root.preview_chips_title != "": Text {
+                        text: root.preview_chips_title;
+                        font-family: Theme.font_sans;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text_muted;
+                        height: 20px;
+                    }
+
+                    for chip in root.preview_chips: Rectangle {
+                        height: 30px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: -8px;
+                            y: 0px;
+                            width: parent.width + 16px;
+                            height: parent.height;
+                            border-radius: 7px;
+                            background: chip_touch.pressed
+                                ? Theme.row_pressed_bg
+                                : (chip_touch.has-hover ? Theme.row_hover_bg : transparent);
+                            animate background { duration: 90ms; easing: ease-out; }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 0px;
+                            padding-right: 0px;
+                            spacing: 8px;
+                            alignment: stretch;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: chip.label;
+                                font-family: Theme.font_sans;
+                                font-size: 12.5px;
+                                font-weight: 500;
+                                color: chip_touch.has-hover ? Theme.text_selected_primary : Theme.text_primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                width: 16px;
+                                background: transparent;
+
+                                Text {
+                                    x: chip_touch.has-hover ? 3px : 1px;
+                                    width: 14px;
+                                    height: 100%;
+                                    text: "→";
+                                    font-family: Theme.font_sans;
+                                    font-size: 12px;
+                                    color: chip_touch.has-hover ? Theme.accent : Theme.text_secondary;
+                                    vertical-alignment: center;
+                                    animate x { duration: 100ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                                }
+                            }
+                        }
+
+                        chip_touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.preview_chip_clicked(chip.kind, chip.payload); }
+                        }
+                    }
+                }
+
+                if !root.has_any_content && !root.preview_loading: VerticalLayout {
+                    padding-top: 40px;
                     alignment: center;
 
                     Text {

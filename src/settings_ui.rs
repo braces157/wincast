@@ -154,6 +154,10 @@ pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> U
             SurfaceOpacity::Balanced => 1,
             SurfaceOpacity::Solid => 2,
         },
+        accent_preset: i32::from(settings.accent_preset.min(5)),
+        compact_density: settings.compact_density,
+        show_root_preview: settings.show_root_preview,
+        show_favorites_dock: settings.show_favorites_dock,
         show_quick_ai_hint: settings.show_quick_ai_hint,
 
         root_include_files: settings.root_include_files,
@@ -221,6 +225,10 @@ pub fn apply_settings_to_runtime(
     };
     win.set_surface_opacity_mode(opacity_idx);
     set_backdrop_mode(rt.host.launcher_hwnd(), settings.surface_opacity.to_backdrop_mode());
+    win.set_accent_preset(i32::from(settings.accent_preset.min(5)));
+    win.set_compact_density(settings.compact_density);
+    win.set_show_root_preview(settings.show_root_preview);
+    win.set_show_favorites_dock(settings.show_favorites_dock);
     win.set_show_quick_ai_hint(settings.show_quick_ai_hint);
 
     let disabled_set: HashSet<String> = settings.disabled_providers.iter().cloned().collect();
@@ -579,6 +587,10 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 2 => SurfaceOpacity::Solid,
                 _ => SurfaceOpacity::Balanced,
             };
+            next.accent_preset = (incoming.accent_preset.clamp(0, 5)) as u8;
+            next.compact_density = incoming.compact_density;
+            next.show_root_preview = incoming.show_root_preview;
+            next.show_favorites_dock = incoming.show_favorites_dock;
             next.show_quick_ai_hint = incoming.show_quick_ai_hint;
 
             next.root_include_files = incoming.root_include_files;
@@ -610,6 +622,9 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             }
 
             apply_settings_to_runtime(&rt, &win, &next, system_uses_dark_mode());
+            if next.show_root_preview != prev.show_root_preview {
+                crate::app_state::sync_selection_ui(&rt, &ui, &win);
+            }
             let refreshed = build_ui_settings_state(&rt, "");
             win.set_settings_state(refreshed);
             if new_provider != prev.ai_backend {

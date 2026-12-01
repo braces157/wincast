@@ -5,9 +5,10 @@ use anyhow::{Result, anyhow};
 
 use crate::core::storage::{ClipboardEntry, Storage, now_epoch_secs};
 use crate::core::types::{
-    ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
-    ViewMode,
+    ActionItem, ClipboardFilter, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext,
+    ResultItem, ViewMode,
 };
+use crate::inspector::classify_clipboard_entry;
 use crate::platform::paste::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::providers::Provider;
 
@@ -58,11 +59,19 @@ impl Provider for ClipboardProvider {
             Err(_) => return Vec::new(),
         };
 
+        let active_filter = if matches!(ctx.mode, ViewMode::Clipboard) {
+            ctx.prefs.clipboard_filter
+        } else {
+            ClipboardFilter::All
+        };
         let now = now_epoch_secs();
         let mut results = Vec::new();
         for (idx, entry) in entries.into_iter().enumerate() {
             if ctx.is_cancelled() {
                 break;
+            }
+            if active_filter != ClipboardFilter::All && classify_clipboard_entry(&entry) != active_filter {
+                continue;
             }
             if !search_term.is_empty() && !matches_clipboard(&entry, &search_term) {
                 continue;
@@ -196,15 +205,25 @@ fn entry_to_result(
             .text_content
             .clone()
             .unwrap_or_else(|| entry.preview_text.clone());
+        let kind = classify_clipboard_entry(&entry);
         let chars = full.chars().count();
+        let (sym, badge_txt) = if entry.pinned {
+            ("pin", "Pinned")
+        } else {
+            match kind {
+                ClipboardFilter::Colors => ("theme", "Color"),
+                ClipboardFilter::Links => ("quicklinks", "Link"),
+                _ => ("clipboard", "Text"),
+            }
+        };
         (
             PreviewContent::Text(full),
-            IconSource::Symbol(if entry.pinned { "pin" } else { "clipboard" }.into()),
+            IconSource::Symbol(sym.into()),
             format!(
                 "{}{chars} chars · {age}",
                 if entry.pinned { "Pinned · " } else { "" }
             ),
-            if entry.pinned { "Pinned" } else { "Text" },
+            badge_txt,
         )
     };
 

@@ -104,9 +104,9 @@ pub enum WindowSizePreset {
 impl WindowSizePreset {
     pub fn dimensions(self) -> (i32, i32) {
         match self {
-            Self::Compact => (680, 430),
-            Self::Default => (750, 475),
-            Self::Large => (840, 540),
+            Self::Compact => (780, 490),
+            Self::Default => (920, 580),
+            Self::Large => (1040, 640),
         }
     }
 
@@ -422,6 +422,10 @@ pub struct AppSettings {
     pub theme_mode: ThemeMode,
     pub window_size: WindowSizePreset,
     pub surface_opacity: SurfaceOpacity,
+    pub accent_preset: u8,
+    pub compact_density: bool,
+    pub show_root_preview: bool,
+    pub show_favorites_dock: bool,
     pub show_quick_ai_hint: bool,
 
     // Search & Files
@@ -461,6 +465,10 @@ impl Default for AppSettings {
             theme_mode: ThemeMode::System,
             window_size: WindowSizePreset::Default,
             surface_opacity: SurfaceOpacity::Balanced,
+            accent_preset: 0,
+            compact_density: false,
+            show_root_preview: true,
+            show_favorites_dock: true,
             show_quick_ai_hint: true,
 
             root_include_files: true,
@@ -549,6 +557,9 @@ impl AppSettings {
     fn normalize(&mut self) {
         self.clipboard_max_items = self.clipboard_max_items.clamp(10, 5_000);
         self.root_max_files = self.root_max_files.clamp(1, 25);
+        if self.accent_preset > 5 {
+            self.accent_preset = 0;
+        }
         if self.hotkey_vk == 0 || self.hotkey_modifiers == 0 {
             if let Some((mods, vk, display)) = parse_global_hotkey(&self.hotkey_label) {
                 self.hotkey_label = display;
@@ -675,6 +686,10 @@ mod tests {
         settings.theme_mode = ThemeMode::Dark;
         settings.window_size = WindowSizePreset::Large;
         settings.surface_opacity = SurfaceOpacity::Frosted;
+        settings.accent_preset = 3;
+        settings.compact_density = true;
+        settings.show_root_preview = false;
+        settings.show_favorites_dock = false;
         settings.clipboard_enabled = false;
         settings.clipboard_max_items = 120;
         settings.root_include_files = false;
@@ -739,10 +754,13 @@ mod tests {
         assert!(!initial.enable_live_currency_rates);
         assert_eq!(initial.window_size, WindowSizePreset::Default);
 
-        storage.set_setting(SETTINGS_KEY, r#"{"theme_mode":"light","clipboard_max_items":3}"#).unwrap();
+        storage.set_setting(SETTINGS_KEY, r#"{"theme_mode":"light","clipboard_max_items":3,"accent_preset":99}"#).unwrap();
         let partial = AppSettings::load(&storage);
         assert_eq!(partial.theme_mode, ThemeMode::Light);
         assert_eq!(partial.clipboard_max_items, 10);
+        assert_eq!(partial.accent_preset, 0);
+        assert!(partial.show_root_preview);
+        assert!(partial.show_favorites_dock);
         assert_eq!(partial.hotkey_label, "Alt+Space");
         assert_eq!(partial.keybinds, Keybinds::default());
     }
