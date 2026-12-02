@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
-    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
+    DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
@@ -35,6 +35,8 @@ const TRAY_DEBOUNCE: Duration = Duration::from_millis(150);
 const SHOW_BLUR_GRACE: Duration = Duration::from_millis(120);
 const DEFAULT_WIDTH: i32 = 920;
 const DEFAULT_HEIGHT: i32 = 580;
+const MIN_LAUNCHER_WIDTH: i32 = 560;
+const MIN_LAUNCHER_HEIGHT: i32 = 56;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherSize {
@@ -54,7 +56,7 @@ impl LauncherSize {
             Self::Compact => (780, 490),
             Self::Default | Self::Normal | Self::SplitPreview => (DEFAULT_WIDTH, DEFAULT_HEIGHT),
             Self::Large => (1040, 640),
-            Self::Custom(w, h) => (w.clamp(560, 1400), h.clamp(320, 1000)),
+            Self::Custom(w, h) => (w.clamp(MIN_LAUNCHER_WIDTH, 1400), h.clamp(MIN_LAUNCHER_HEIGHT, 1000)),
         }
     }
 }
@@ -81,7 +83,9 @@ pub struct WindowHost {
     current_dpi: AtomicU32,
     logical_open: AtomicBool,
     pause_blur_hide: AtomicBool,
-    fixed_size: Mutex<(i32, i32)>,
+    cloaked: AtomicBool,
+    pending_uncloak: AtomicBool,
+    fixed_size: Mutex<(i32, i32, i32)>,
     monitor_target: Mutex<MonitorTarget>,
     last_blur_hide: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
@@ -95,7 +99,9 @@ impl WindowHost {
             current_dpi: AtomicU32::new(0),
             logical_open: AtomicBool::new(false),
             pause_blur_hide: AtomicBool::new(false),
-            fixed_size: Mutex::new((DEFAULT_WIDTH, DEFAULT_HEIGHT)),
+            cloaked: AtomicBool::new(false),
+            pending_uncloak: AtomicBool::new(false),
+            fixed_size: Mutex::new((DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_HEIGHT)),
             monitor_target: Mutex::new(MonitorTarget::FocusedWindow),
             last_blur_hide: Mutex::new(None),
             last_shown_at: Mutex::new(None),
@@ -156,6 +162,31 @@ impl WindowHost {
         self.pause_blur_hide.load(Ordering::SeqCst)
     }
 
+    pub fn set_cloaked(&self, cloaked: bool) {
+        self.cloaked.store(cloaked, Ordering::SeqCst);
+        if !cloaked {
+            self.pending_uncloak.store(false, Ordering::SeqCst);
+        }
+        set_window_cloaked(self.launcher_hwnd(), cloaked);
+    }
+
+    pub fn take_pending_uncloak(&self) -> bool {
+        self.pending_uncloak.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn uncloak_if_open(&self) {
+        self.pending_uncloak.store(false, Ordering::SeqCst);
+        if self.is_logical_open() && self.cloaked.swap(false, Ordering::SeqCst) {
+            // SAFETY: DwmFlush takes no pointers or handles and safely returns an HRESULT
+            // (ignored if DWM composition is unavailable). Waiting here ensures DWM has
+            // latched the freshly presented software framebuffer before uncloaking.
+            unsafe {
+                let _ = DwmFlush();
+            }
+            set_window_cloaked(self.launcher_hwnd(), false);
+        }
+    }
+
     pub fn should_hide_on_blur(&self) -> bool {
         self.is_logical_open()
             && self.is_visible()
@@ -164,20 +195,36 @@ impl WindowHost {
     }
 
     pub fn set_launcher_size(&self, w: i32, h: i32) {
-        let clamped = (w.clamp(560, 1400), h.clamp(320, 1000));
-        if let Ok(mut guard) = self.fixed_size.lock() {
-            *guard = clamped;
-        }
-        if self.is_visible() {
+        self.set_launcher_geometry(w, h, h);
+    }
+
+    pub fn set_launcher_geometry(&self, w: i32, h: i32, anchor_h: i32) {
+        let clamped_w = w.clamp(MIN_LAUNCHER_WIDTH, 1400);
+        let clamped_h = h.clamp(MIN_LAUNCHER_HEIGHT, 1000);
+        let clamped_anchor = anchor_h.clamp(clamped_h, 1000);
+        let next = (clamped_w, clamped_h, clamped_anchor);
+        let changed = if let Ok(mut guard) = self.fixed_size.lock() {
+            let diff = *guard != next;
+            *guard = next;
+            diff
+        } else {
+            false
+        };
+        if changed && self.is_visible() && self.is_logical_open() {
             self.apply_current_size_on_current_monitor();
         }
     }
 
     pub fn launcher_size(&self) -> (i32, i32) {
+        let (w, h, _) = self.launcher_geometry();
+        (w, h)
+    }
+
+    pub fn launcher_geometry(&self) -> (i32, i32, i32) {
         self.fixed_size
             .lock()
             .map(|g| *g)
-            .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_HEIGHT))
     }
 
     pub fn set_monitor_target(&self, target: MonitorTarget) {
@@ -240,12 +287,17 @@ impl WindowHost {
         let hmon = select_target_monitor(self.monitor_target(), fg, has_real_fg);
         let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
         self.current_dpi.store(dpi, Ordering::SeqCst);
-        let (logical_w, logical_h) = self.launcher_size();
-        let (x, y, w, h) = compute_placed_rect(work_area, dpi, logical_w, logical_h);
+        let (logical_w, logical_h, anchor_h) = self.launcher_geometry();
+        let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
 
         self.logical_open.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.last_shown_at.lock() {
             *guard = Some(Instant::now());
+        }
+        let needs_cloak = !self.is_visible() || self.cloaked.load(Ordering::SeqCst);
+        if needs_cloak {
+            self.cloaked.store(true, Ordering::SeqCst);
+            set_window_cloaked(hwnd_raw, true);
         }
         unsafe {
             let cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -256,6 +308,9 @@ impl WindowHost {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
             force_foreground(hwnd);
+        }
+        if needs_cloak {
+            self.pending_uncloak.store(true, Ordering::SeqCst);
         }
     }
 
@@ -276,10 +331,13 @@ impl WindowHost {
 
     pub fn hide_launcher(&self) {
         self.logical_open.store(false, Ordering::SeqCst);
+        self.pending_uncloak.store(false, Ordering::SeqCst);
         let hwnd_raw = self.launcher_hwnd();
         if hwnd_raw == 0 {
             return;
         }
+        self.cloaked.store(true, Ordering::SeqCst);
+        set_window_cloaked(hwnd_raw, true);
         unsafe {
             let _ = ShowWindow(HWND(hwnd_raw as *mut c_void), SW_HIDE);
         }
@@ -294,8 +352,8 @@ impl WindowHost {
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
         self.current_dpi.store(dpi, Ordering::SeqCst);
-        let (logical_w, logical_h) = self.launcher_size();
-        let (x, y, w, h) = compute_placed_rect(work_area, dpi, logical_w, logical_h);
+        let (logical_w, logical_h, anchor_h) = self.launcher_geometry();
+        let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -332,6 +390,7 @@ pub fn configure_window(hwnd: isize, dark_mode: bool) {
         );
     }
 
+    set_window_cloaked(hwnd, true);
     set_backdrop_mode(hwnd, BackdropMode::Acrylic);
     set_dark_mode(hwnd, dark_mode);
 
@@ -347,6 +406,24 @@ pub fn configure_window(hwnd: isize, dark_mode: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn set_window_cloaked(hwnd: isize, cloaked: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd_win = HWND(hwnd as *mut c_void);
+    let flag = BOOL::from(cloaked);
+    // SAFETY: `hwnd` is non-zero and `&flag` points to a valid `BOOL` with exact byte size
+    // `size_of::<BOOL>()` as required by `DWMWA_CLOAK`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd_win,
+            DWMWA_CLOAK,
+            (&flag as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
         );
     }
 }
@@ -430,16 +507,27 @@ pub fn compute_placed_rect(
     logical_w: i32,
     logical_h: i32,
 ) -> (i32, i32, i32, i32) {
+    compute_anchored_rect(work_area, dpi, logical_w, logical_h, logical_h)
+}
+
+pub fn compute_anchored_rect(
+    work_area: (i32, i32, i32, i32),
+    dpi: u32,
+    logical_w: i32,
+    logical_h: i32,
+    anchor_logical_h: i32,
+) -> (i32, i32, i32, i32) {
     let (left, top, right, bottom) = work_area;
     let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
     let w = (logical_w as f64 * scale).round() as i32;
     let h = (logical_h as f64 * scale).round() as i32;
+    let anchor_h = (anchor_logical_h.max(logical_h) as f64 * scale).round() as i32;
 
     let work_w = (right - left).max(0);
     let work_h = (bottom - top).max(0);
 
     let mut x = left + (work_w - w) / 2;
-    let mut y = top + (work_h - h) / 2;
+    let mut y = top + (work_h - anchor_h) / 2;
 
     if w <= work_w {
         x = x.clamp(left, right - w);
@@ -616,5 +704,33 @@ mod tests {
         assert_eq!(host.launcher_size(), (840, 540));
         host.resize_launcher(LauncherSize::SplitPreview);
         assert_eq!(host.launcher_size(), (840, 540));
+
+        host.set_launcher_geometry(720, 56, 580);
+        assert_eq!(host.launcher_geometry(), (720, 56, 580));
+        assert_eq!(host.launcher_size(), (720, 56));
+    }
+
+    #[test]
+    fn anchored_rect_pins_top_y_across_simple_mode_states() {
+        let work = (0, 0, 1920, 1040);
+        let collapsed = compute_anchored_rect(work, 96, 720, 56, 580);
+        let expanded = compute_anchored_rect(work, 96, 720, 480, 580);
+        let full = compute_anchored_rect(work, 96, 920, 580, 580);
+
+        // Top Y is strictly invariant across collapsed, expanded, and full modes
+        assert_eq!(collapsed.1, full.1);
+        assert_eq!(expanded.1, full.1);
+        // X is strictly invariant between collapsed bar and expanded single-column list
+        assert_eq!(collapsed.0, expanded.0);
+        assert_eq!((collapsed.2, collapsed.3), (720, 56));
+        assert_eq!((expanded.2, expanded.3), (720, 480));
+
+        // High DPI (150%) preserves identical top Y anchor
+        let collapsed_hi = compute_anchored_rect((0, 0, 2560, 1400), 144, 720, 56, 580);
+        let expanded_hi = compute_anchored_rect((0, 0, 2560, 1400), 144, 720, 480, 580);
+        assert_eq!(collapsed_hi.1, expanded_hi.1);
+        assert_eq!(collapsed_hi.0, expanded_hi.0);
+        assert_eq!((collapsed_hi.2, collapsed_hi.3), (1080, 84));
+        assert_eq!((expanded_hi.2, expanded_hi.3), (1080, 720));
     }
 }

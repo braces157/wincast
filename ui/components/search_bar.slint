@@ -1,5 +1,5 @@
 import { Theme } from "../theme.slint";
-import { BackArrowIcon, ChevronDownIcon, IconBadge, SearchLensIcon } from "icon_badge.slint";
+import { BackArrowIcon, ChevronDownIcon, IconBadge, SearchLensIcon, SettingsIcon } from "icon_badge.slint";
 import { TabKeycap } from "keycap.slint";
 
 export component SearchBar inherits Rectangle {
@@ -12,6 +12,9 @@ export component SearchBar inherits Rectangle {
     in property <bool> show_quick_ai_tab_cap: true;
     in property <bool> show_file_filter: false;
     in property <string> file_filter_label: "All";
+    in property <bool> show_bottom_divider: true;
+    in property <bool> show_settings_button: false;
+    in property <string> settings_shortcut: "Ctrl+,";
 
     callback query_changed(string);
     callback escape_pressed();
@@ -19,6 +22,7 @@ export component SearchBar inherits Rectangle {
     callback pop_folder_scope();
     callback quick_ai_clicked();
     callback cycle_file_filter();
+    callback open_settings();
 
     public function focus_input() {
         input.focus();
@@ -312,10 +316,51 @@ export component SearchBar inherits Rectangle {
                 clicked => { root.quick_ai_clicked(); }
             }
         }
+
+        // Quiet Settings trigger when collapsed in Simple Mode (FooterBar is hidden)
+        if root.show_settings_button: Rectangle {
+            width: bar_settings_row.preferred-width;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 7px;
+            background: bar_settings_touch.pressed
+                ? Theme.row_pressed_bg
+                : (bar_settings_touch.has-hover ? Theme.row_hover_bg : transparent);
+            border-width: 1px;
+            border-color: bar_settings_touch.has-hover ? Theme.divider : transparent;
+            animate background { duration: 90ms; easing: ease-out; }
+            animate border-color { duration: 90ms; easing: ease-out; }
+
+            bar_settings_row := HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                spacing: 5px;
+                alignment: center;
+
+                SettingsIcon {
+                    size: 16px;
+                    y: (parent.height - self.height) / 2;
+                    tint: bar_settings_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+                }
+
+                if bar_settings_touch.has-hover: Text {
+                    text: "Settings " + root.settings_shortcut;
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            bar_settings_touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open_settings(); }
+            }
+        }
     }
 
-    // Crisp hairline separator below SearchBar
-    Rectangle {
+    // Crisp hairline separator below SearchBar (omitted when collapsed in Simple Mode)
+    if root.show_bottom_divider: Rectangle {
         x: 0px;
         y: parent.height - 1px;
         width: parent.width;

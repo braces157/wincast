@@ -345,6 +345,7 @@ pub fn start_ai_canvas_stream(
 
     win.set_breadcrumb_text(SharedString::new());
     win.set_ai_panel_active(true);
+    crate::app_state::sync_window_geometry_for_window(rt, win);
     win.set_ai_prompt(SharedString::from(prompt.as_str()));
     win.set_ai_response(SharedString::new());
     win.set_ai_blocks(ModelRc::default());
@@ -427,6 +428,7 @@ pub fn handle_ai_regenerate(
 pub fn handle_ai_clear_answer(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     cancel_ai_stream(rt);
     win.set_ai_panel_active(false);
+    crate::app_state::sync_window_geometry_for_window(rt, win);
     win.set_ai_prompt(SharedString::new());
     win.set_ai_response(SharedString::new());
     win.set_ai_blocks(ModelRc::default());

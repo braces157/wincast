@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
 
+use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{BackendSelector, ComponentHandle, Weak};
@@ -29,7 +31,7 @@ use crate::app_state::{
     filter_actions, handle_back, handle_copy_preview, handle_cycle_file_filter,
     handle_dispatch_key_chord, handle_escape, handle_platform_event, handle_pop_folder_scope,
     handle_query_changed, handle_tab, handle_trigger_action_shortcut, hide_and_release_ui,
-    hide_immediately, sync_selection_ui, wake_launcher,
+    hide_immediately, is_simple_collapsed, sync_selection_ui, wake_launcher,
 };
 use crate::core::engine::{QueryWorker, SearchEngine};
 use crate::core::settings::AppSettings;
@@ -120,8 +122,8 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
     });
 
     let host = Arc::new(WindowHost::new(0));
-    let (w, h) = settings.window_size.dimensions();
-    host.set_launcher_size(w, h);
+    let (w, h, anchor_h) = settings.target_geometry(true, true, false, false);
+    host.set_launcher_geometry(w, h, anchor_h);
     host.set_monitor_target(settings.monitor_preference.to_monitor_target());
 
     Arc::new(SharedRuntime {
@@ -221,7 +223,9 @@ fn main() -> anyhow::Result<()> {
                 .with_transparent(true)
                 .with_decorations(false)
                 .with_resizable(false)
-                .with_visible(!start_hidden)
+                .with_visible(false)
+                .with_skip_taskbar(true)
+                .with_position(PhysicalPosition::new(-32_000, -32_000))
         })
         .select();
 
@@ -328,9 +332,12 @@ fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiSt
         });
     }
     {
-        let (ui, w) = (Rc::clone(ui), app.as_weak());
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_toggle_action_panel(move || {
             if let Some(win) = w.upgrade() {
+                if is_simple_collapsed(&rt, &win) {
+                    return;
+                }
                 let open = !win.get_action_panel_open();
                 win.set_action_panel_open(open);
                 if open {
@@ -516,8 +523,15 @@ fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<U
                 configure_window(hwnd, dark);
                 set_backdrop_mode(hwnd, settings.surface_opacity.to_backdrop_mode());
                 host.set_launcher_hwnd(hwnd);
+                host.set_cloaked(true);
                 rt_blur.open_windows.set_launcher_hwnd(hwnd);
             }
+        }
+        if matches!(event, WindowEvent::RedrawRequested) && host.take_pending_uncloak() {
+            let host_uncloak = Arc::clone(&host);
+            let _ = slint::invoke_from_event_loop(move || {
+                host_uncloak.uncloak_if_open();
+            });
         }
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
             host.set_current_dpi((*scale_factor * 96.0).round() as u32);
@@ -564,6 +578,7 @@ fn bind_native_hwnd(app: &AppWindow, rt: &Arc<SharedRuntime>, dark: bool) {
             .to_backdrop_mode();
         set_backdrop_mode(hwnd, opacity);
         rt.host.set_launcher_hwnd(hwnd);
+        rt.host.set_cloaked(true);
         rt.open_windows.set_launcher_hwnd(hwnd);
     }
 }
@@ -960,6 +975,42 @@ mod visual_snapshots {
         app.set_preview_has_icon(true);
         app.set_show_preview(true);
         render_shot(&sw, &clock_ms, &out_dir.join("root-search-dark-dpi175.png"), DARK_BG);
+
+        // 10. Simple Mode (Dark @ 2x DPI): Collapsed floating bar, expanded single-column list, and Settings card
+        sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        {
+            let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
+            s.simple_mode = true;
+        }
+        let simple_settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        ui.borrow_mut().mode = ViewMode::Root;
+        app.set_mode_label(SharedString::new());
+        app.set_query(SharedString::new());
+        apply_settings_to_runtime(&rt, &app, &simple_settings, true);
+        run_sync_query(&rt, &ui, &app, "");
+        assert_eq!(rt.host.launcher_geometry(), (720, 56, 580));
+        assert_eq!((app.get_window_width(), app.get_window_height()), (720.0, 56.0));
+        sw.set_size(PhysicalSize::new(1440, 112));
+        render_shot(&sw, &clock_ms, &out_dir.join("simple-mode-collapsed-dark.png"), DARK_BG);
+
+        app.set_query(SharedString::from("app"));
+        handle_query_changed(&rt, &ui, &app, "app".into());
+        run_sync_query(&rt, &ui, &app, "app");
+        assert_eq!(rt.host.launcher_geometry(), (720, 480, 580));
+        assert_eq!((app.get_window_width(), app.get_window_height()), (720.0, 480.0));
+        assert!(!app.get_show_preview());
+        sw.set_size(PhysicalSize::new(1440, 960));
+        render_shot(&sw, &clock_ms, &out_dir.join("simple-mode-expanded-dark.png"), DARK_BG);
+
+        open_settings_view(&rt, &app);
+        app.set_settings_tab(1);
+        assert_eq!(rt.host.launcher_geometry(), (920, 580, 580));
+        assert_eq!((app.get_window_width(), app.get_window_height()), (920.0, 580.0));
+        sw.set_size(PhysicalSize::new(1840, 1160));
+        render_shot(&sw, &clock_ms, &out_dir.join("simple-mode-settings-dark.png"), DARK_BG);
+
+        close_settings_view(&rt, &app);
+        assert_eq!(rt.host.launcher_geometry(), (720, 480, 580));
 
         rt.file_index.shutdown();
         let _ = std::fs::remove_dir_all(&temp_base);

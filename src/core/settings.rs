@@ -10,6 +10,7 @@ use crate::platform::window_host::{BackdropMode, LauncherSize, MonitorTarget};
 
 pub const SETTINGS_KEY: &str = "app_settings_v1";
 pub const LEGACY_LIVE_CURRENCY_KEY: &str = "enable_live_currency_rates";
+pub const SIMPLE_COLLAPSED_HEIGHT: i32 = 56;
 
 pub const HOTKEY_PRESETS: &[&str] = &[
     "Alt+Space",
@@ -107,6 +108,14 @@ impl WindowSizePreset {
             Self::Compact => (780, 490),
             Self::Default => (920, 580),
             Self::Large => (1040, 640),
+        }
+    }
+
+    pub fn simple_dimensions(self) -> (i32, i32) {
+        match self {
+            Self::Compact => (640, 440),
+            Self::Default => (720, 480),
+            Self::Large => (820, 540),
         }
     }
 
@@ -424,6 +433,7 @@ pub struct AppSettings {
     pub surface_opacity: SurfaceOpacity,
     pub accent_preset: u8,
     pub compact_density: bool,
+    pub simple_mode: bool,
     pub show_root_preview: bool,
     pub show_favorites_dock: bool,
     pub show_quick_ai_hint: bool,
@@ -467,6 +477,7 @@ impl Default for AppSettings {
             surface_opacity: SurfaceOpacity::Balanced,
             accent_preset: 0,
             compact_density: false,
+            simple_mode: false,
             show_root_preview: true,
             show_favorites_dock: true,
             show_quick_ai_hint: true,
@@ -515,6 +526,29 @@ impl AppSettings {
             if normalized.enable_live_currency_rates { "true" } else { "false" },
         )?;
         Ok(())
+    }
+
+    /// Returns `(logical_width, logical_height, anchor_logical_height)` for the current UI state.
+    ///
+    /// In Simple Mode, Root Search stays anchored to the top edge of the full preset height so
+    /// expanding downward from the collapsed search bar never shifts the search bar vertically.
+    pub fn target_geometry(
+        &self,
+        is_root: bool,
+        query_empty: bool,
+        settings_open: bool,
+        ai_panel_active: bool,
+    ) -> (i32, i32, i32) {
+        let (full_w, full_h) = self.window_size.dimensions();
+        if !self.simple_mode || settings_open || ai_panel_active || !is_root {
+            return (full_w, full_h, full_h);
+        }
+        let (simple_w, simple_h) = self.window_size.simple_dimensions();
+        if query_empty {
+            (simple_w, SIMPLE_COLLAPSED_HEIGHT, full_h)
+        } else {
+            (simple_w, simple_h, full_h)
+        }
     }
 
     pub fn apply_hotkey_preset(&mut self, label: &str) -> bool {
@@ -688,6 +722,7 @@ mod tests {
         settings.surface_opacity = SurfaceOpacity::Frosted;
         settings.accent_preset = 3;
         settings.compact_density = true;
+        settings.simple_mode = true;
         settings.show_root_preview = false;
         settings.show_favorites_dock = false;
         settings.clipboard_enabled = false;
@@ -759,6 +794,7 @@ mod tests {
         assert_eq!(partial.theme_mode, ThemeMode::Light);
         assert_eq!(partial.clipboard_max_items, 10);
         assert_eq!(partial.accent_preset, 0);
+        assert!(!partial.simple_mode);
         assert!(partial.show_root_preview);
         assert!(partial.show_favorites_dock);
         assert_eq!(partial.hotkey_label, "Alt+Space");
@@ -789,5 +825,30 @@ mod tests {
         assert_eq!(kb.run_admin, "Ctrl+Shift+Enter");
         assert!(kb.reset_by_id("all"));
         assert_eq!(kb, Keybinds::default());
+    }
+
+    #[test]
+    fn simple_mode_target_geometry_anchors_to_full_height() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.target_geometry(true, true, false, false), (920, 580, 580));
+        assert_eq!(settings.target_geometry(true, false, false, false), (920, 580, 580));
+
+        settings.simple_mode = true;
+        // Root empty -> collapsed bar anchored to full preset height
+        assert_eq!(settings.target_geometry(true, true, false, false), (720, 56, 580));
+        // Root typing -> single-column list anchored to same full preset height
+        assert_eq!(settings.target_geometry(true, false, false, false), (720, 480, 580));
+        // Settings, sub-modes, and AI panel expand to full preset size
+        assert_eq!(settings.target_geometry(true, true, true, false), (920, 580, 580));
+        assert_eq!(settings.target_geometry(false, true, false, false), (920, 580, 580));
+        assert_eq!(settings.target_geometry(true, false, false, true), (920, 580, 580));
+
+        settings.window_size = WindowSizePreset::Compact;
+        assert_eq!(settings.target_geometry(true, true, false, false), (640, 56, 490));
+        assert_eq!(settings.target_geometry(true, false, false, false), (640, 440, 490));
+
+        settings.window_size = WindowSizePreset::Large;
+        assert_eq!(settings.target_geometry(true, true, false, false), (820, 56, 640));
+        assert_eq!(settings.target_geometry(true, false, false, false), (820, 540, 640));
     }
 }

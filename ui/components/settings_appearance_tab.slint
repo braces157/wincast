@@ -2,6 +2,7 @@ import { Theme, UiSettingsState } from "../theme.slint";
 
 component AppearanceToggle inherits Rectangle {
     in-out property <bool> checked: false;
+    in property <bool> disabled: false;
     callback toggled(bool);
 
     width: 38px;
@@ -21,7 +22,8 @@ component AppearanceToggle inherits Rectangle {
     }
 
     TouchArea {
-        mouse-cursor: pointer;
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
         clicked => {
             root.checked = !root.checked;
             root.toggled(root.checked);
@@ -65,6 +67,10 @@ component AppearanceRow inherits Rectangle {
     in property <string> title: "";
     in property <string> subtitle: "";
     in property <bool> show_divider: true;
+    in property <bool> disabled: false;
+
+    opacity: root.disabled ? 0.46 : 1.0;
+    animate opacity { duration: 110ms; easing: ease-out; }
 
     VerticalLayout {
         spacing: 0px;
@@ -331,6 +337,26 @@ export component SettingsAppearanceTab inherits VerticalLayout {
         }
     }
 
+    Rectangle {
+        border-radius: Theme.radius_panel;
+        background: root.state.simple_mode ? Theme.accent_soft_bg : Theme.surface_card;
+        border-width: 1px;
+        border-color: root.state.simple_mode ? Theme.accent_border : Theme.divider;
+        animate background { duration: 115ms; easing: ease-out; }
+        animate border-color { duration: 115ms; easing: ease-out; }
+
+        AppearanceRow {
+            show_divider: false;
+            title: "Simple Mode";
+            subtitle: "Start as a floating search bar and expand as you type. Hides Dock, Preview & Ask AI.";
+
+            AppearanceToggle {
+                checked: root.state.simple_mode;
+                toggled(v) => { root.state.simple_mode = v; root.state_changed(root.state); }
+            }
+        }
+    }
+
     VerticalLayout {
         spacing: 8px;
 
@@ -490,9 +516,11 @@ export component SettingsAppearanceTab inherits VerticalLayout {
                 AppearanceRow {
                     title: "Live Preview Pane";
                     subtitle: "Show stats, conversions, and quick actions in Root Search";
+                    disabled: root.state.simple_mode;
 
                     AppearanceToggle {
                         checked: root.state.show_root_preview;
+                        disabled: root.state.simple_mode;
                         toggled(v) => { root.state.show_root_preview = v; root.state_changed(root.state); }
                     }
                 }
@@ -500,9 +528,11 @@ export component SettingsAppearanceTab inherits VerticalLayout {
                 AppearanceRow {
                     title: "Favorites Quick-Launch Dock";
                     subtitle: "Show Alt 1–5 icon tiles at the top when Root Search is empty";
+                    disabled: root.state.simple_mode;
 
                     AppearanceToggle {
                         checked: root.state.show_favorites_dock;
+                        disabled: root.state.simple_mode;
                         toggled(v) => { root.state.show_favorites_dock = v; root.state_changed(root.state); }
                     }
                 }
@@ -510,9 +540,11 @@ export component SettingsAppearanceTab inherits VerticalLayout {
                 AppearanceRow {
                     title: "Show Ask AI [Tab] Chip";
                     subtitle: "Display the Ask AI [Tab] shortcut in the Search Bar";
+                    disabled: root.state.simple_mode;
 
                     AppearanceToggle {
                         checked: root.state.show_quick_ai_hint;
+                        disabled: root.state.simple_mode;
                         toggled(v) => { root.state.show_quick_ai_hint = v; root.state_changed(root.state); }
                     }
                 }

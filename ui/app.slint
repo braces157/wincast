@@ -30,13 +30,14 @@ export component AppWindow inherits Window {
     in property <length> window_height: 580px;
     preferred-width: root.window_width;
     preferred-height: root.window_height;
-    min-width: 720px;
-    min-height: 440px;
+    min-width: 560px;
+    min-height: 56px;
 
     in property <bool> dark_mode: true;
     in property <int> surface_opacity_mode: 1;
     in property <int> accent_preset: 0;
     in property <bool> compact_density: false;
+    in property <bool> simple_mode: false;
     in property <bool> show_root_preview: true;
     in property <bool> show_favorites_dock: true;
     in-out property <bool> is_open: false;
@@ -118,12 +119,20 @@ export component AppWindow inherits Window {
     in-out property <string> pending_alias_item_id: "";
     in-out property <string> pending_alias_title: "";
 
-    private property <bool> show_dock_now: root.mode_label == ""
+    private property <bool> is_simple_collapsed: root.simple_mode
+        && !root.settings_open
+        && !root.ai_panel_active
+        && root.mode_label == ""
+        && root.query == "";
+    private property <bool> show_dock_now: !root.simple_mode
+        && root.mode_label == ""
         && root.query == ""
         && root.show_favorites_dock
         && root.dock_items.length > 0;
     private property <bool> show_inspector_now: !root.ai_panel_active
-        && (root.is_split_mode || (root.mode_label == "" && root.show_root_preview && root.results.length > 0));
+        && !root.is_simple_collapsed
+        && (root.is_split_mode
+            || (root.mode_label == "" && !root.simple_mode && root.show_root_preview && root.results.length > 0));
 
     // Core launcher callbacks
     callback query_changed(string);
@@ -376,17 +385,17 @@ export component AppWindow inherits Window {
                 root.tab_pressed();
                 return accept;
             }
-            if (event.text == Key.PageUp && !root.action_panel_open && !root.ai_panel_active && root.results.length > 0) {
+            if (event.text == Key.PageUp && !root.action_panel_open && !root.ai_panel_active && !root.is_simple_collapsed && root.results.length > 0) {
                 root.selected_index = max(0, root.selected_index - 5);
                 root.select_index(root.selected_index);
                 return accept;
             }
-            if (event.text == Key.PageDown && !root.action_panel_open && !root.ai_panel_active && root.results.length > 0) {
+            if (event.text == Key.PageDown && !root.action_panel_open && !root.ai_panel_active && !root.is_simple_collapsed && root.results.length > 0) {
                 root.selected_index = min(root.results.length - 1, root.selected_index + 5);
                 root.select_index(root.selected_index);
                 return accept;
             }
-            if (event.modifiers.alt && !root.action_panel_open) {
+            if (event.modifiers.alt && !root.action_panel_open && !root.is_simple_collapsed) {
                 let quick = event.text == "1" ? 0 : event.text == "2" ? 1 : event.text == "3" ? 2
                     : event.text == "4" ? 3 : event.text == "5" ? 4 : event.text == "6" ? 5
                     : event.text == "7" ? 6 : event.text == "8" ? 7 : event.text == "9" ? 8 : -1;
@@ -410,7 +419,7 @@ export component AppWindow inherits Window {
                             ? root.selected_action_index - 1
                             : root.actions.length - 1;
                     }
-                } else if (!root.ai_panel_active && root.results.length > 0) {
+                } else if (!root.ai_panel_active && !root.is_simple_collapsed && root.results.length > 0) {
                     root.selected_index = root.selected_index > 0
                         ? root.selected_index - 1
                         : root.results.length - 1;
@@ -425,7 +434,7 @@ export component AppWindow inherits Window {
                             ? root.selected_action_index + 1
                             : 0;
                     }
-                } else if (!root.ai_panel_active && root.results.length > 0) {
+                } else if (!root.ai_panel_active && !root.is_simple_collapsed && root.results.length > 0) {
                     root.selected_index = root.selected_index + 1 < root.results.length
                         ? root.selected_index + 1
                         : 0;
@@ -434,6 +443,9 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Return) {
+                if (root.is_simple_collapsed) {
+                    return accept;
+                }
                 if (root.action_panel_open) {
                     if (root.actions.length > 0 && root.selected_action_index >= 0 && root.selected_action_index < root.actions.length) {
                         root.execute_action(root.actions[root.selected_action_index].id);
@@ -458,13 +470,10 @@ export component AppWindow inherits Window {
             y: 0px;
             width: 100%;
             height: 100%;
-            opacity: root.is_open ? 1.0 : 0.0;
             border-radius: 0px;
             background: Theme.surface_window;
             border-width: 0px;
             clip: true;
-
-            animate opacity { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
 
             // Main launcher surface
             VerticalLayout {
@@ -479,19 +488,23 @@ export component AppWindow inherits Window {
                     folder_scope_label: root.folder_scope_label;
                     placeholder_text: root.placeholder_text;
                     is_loading: root.is_loading || root.ai_streaming;
-                    show_quick_ai_hint: root.show_quick_ai_hint;
+                    show_quick_ai_hint: root.show_quick_ai_hint && !root.simple_mode;
                     show_quick_ai_tab_cap: root.settings_state.kb_toggle_actions != "Tab"
                         && root.settings_state.kb_open_settings != "Tab"
                         && root.settings_state.kb_run_admin != "Tab"
                         && root.settings_state.kb_reveal_in_explorer != "Tab";
                     show_file_filter: root.show_file_filter;
                     file_filter_label: root.file_filter_label;
+                    show_bottom_divider: !root.is_simple_collapsed;
+                    show_settings_button: root.is_simple_collapsed;
+                    settings_shortcut: root.settings_state.kb_open_settings;
                     query_changed(text) => { root.query_changed(text); }
                     escape_pressed => { root.escape_pressed(); }
                     back_clicked => { root.back_clicked(); }
                     pop_folder_scope => { root.pop_folder_scope(); }
                     quick_ai_clicked => { root.tab_pressed(); }
                     cycle_file_filter => { root.cycle_file_filter(); }
+                    open_settings => { root.open_settings(); }
                 }
 
                 // Favorites quick-launch dock on empty Root Search
@@ -502,7 +515,7 @@ export component AppWindow inherits Window {
                 }
 
                 // Body: Full-canvas AI panel OR ResultList + Rich Inspector Pane
-                Rectangle {
+                if !root.is_simple_collapsed: Rectangle {
                     vertical-stretch: 1;
                     clip: true;
 
@@ -569,7 +582,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                FooterBar {
+                if !root.is_simple_collapsed: FooterBar {
                     mode_label: root.mode_label;
                     breadcrumb_text: root.breadcrumb_text;
                     primary_action_label: root.ai_panel_active ? "Copy Answer" : root.primary_action_label;
@@ -633,7 +646,7 @@ export component AppWindow inherits Window {
 
             // Action panel overlay anchored cleanly above docked FooterBar
             action_panel := ActionPanel {
-                is_open: root.action_panel_open && !root.settings_open && !root.ai_panel_active;
+                is_open: root.action_panel_open && !root.settings_open && !root.ai_panel_active && !root.is_simple_collapsed;
                 x: 0px;
                 y: Theme.search_bar_height;
                 width: parent.width;
@@ -660,7 +673,9 @@ export component AppWindow inherits Window {
                 height: 32px;
                 width: min(parent.width - 40px, toast_pill_row.preferred-width + 24px);
                 x: (parent.width - self.width) / 2;
-                y: parent.height - Theme.footer_bar_height - self.height - (root.toast_message != "" ? 12px : 2px);
+                y: root.is_simple_collapsed
+                    ? (parent.height - self.height) / 2
+                    : parent.height - Theme.footer_bar_height - self.height - (root.toast_message != "" ? 12px : 2px);
                 border-radius: 16px;
                 background: root.toast_is_warning ? Theme.warning_bg : Theme.toast_bg;
                 border-width: 1px;

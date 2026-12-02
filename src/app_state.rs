@@ -111,45 +111,63 @@ pub fn hide_and_release_ui(
     ui: &Rc<RefCell<UiState>>,
     win: &AppWindow,
 ) {
-    cancel_ai_stream(rt);
-    rt.host.set_logical_open(false);
-    rt.host.set_pause_blur_hide(false);
-    win.set_action_panel_open(false);
-    win.set_settings_open(false);
-    win.set_is_open(false);
+    hide_immediately(rt, win);
 
     let reset_on_hide = rt.settings.read().unwrap_or_else(|e| e.into_inner()).reset_on_hide;
     if reset_on_hide {
         reset_to_root_state(rt, ui, win, false);
     }
+}
 
-    let (rt_c, weak) = (Arc::clone(rt), win.as_weak());
-    Timer::single_shot(Duration::from_millis(115), move || {
-        if let Some(w) = weak.upgrade()
-            && !rt_c.host.is_logical_open()
-            && !rt_c.host.recently_shown()
-        {
-            hide_immediately(&rt_c, &w);
-        }
-    });
+pub fn is_simple_collapsed(rt: &Arc<SharedRuntime>, win: &AppWindow) -> bool {
+    let simple = rt.settings.read().unwrap_or_else(|e| e.into_inner()).simple_mode;
+    simple
+        && !win.get_settings_open()
+        && !win.get_ai_panel_active()
+        && win.get_mode_label().is_empty()
+        && win.get_query().is_empty()
+}
+
+pub fn sync_window_geometry_with_settings(
+    rt: &Arc<SharedRuntime>,
+    win: &AppWindow,
+    settings: &AppSettings,
+) {
+    let is_root = win.get_mode_label().is_empty();
+    let query_empty = win.get_query().is_empty();
+    let settings_open = win.get_settings_open();
+    let ai_panel_active = win.get_ai_panel_active();
+    let (w, h, anchor_h) =
+        settings.target_geometry(is_root, query_empty, settings_open, ai_panel_active);
+    win.set_window_width(w as f32);
+    win.set_window_height(h as f32);
+    rt.host.set_launcher_geometry(w, h, anchor_h);
+}
+
+pub fn sync_window_geometry_for_window(rt: &Arc<SharedRuntime>, win: &AppWindow) {
+    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    sync_window_geometry_with_settings(rt, win, &settings);
 }
 
 pub fn wake_launcher(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
     let _ = rt.ext_host.reap_idle();
-    win.set_is_open(false);
-    rt.host.show_launcher();
-    let weak = win.as_weak();
-    Timer::single_shot(Duration::from_millis(1), move || {
-        if let Some(w) = weak.upgrade() {
-            w.set_is_open(true);
-            if !w.get_settings_open() {
-                w.invoke_focus_and_select_all();
-            }
-        }
-    });
+    win.set_is_open(true);
     if !win.get_settings_open() {
         sync_mode_chrome(rt, ui, win);
-        submit_query(rt, ui, win, win.get_query().to_string());
+    } else {
+        sync_window_geometry_for_window(rt, win);
+    }
+    rt.host.show_launcher();
+    win.window().request_redraw();
+    let rt_fallback = Arc::clone(rt);
+    Timer::single_shot(Duration::from_millis(250), move || {
+        rt_fallback.host.uncloak_if_open();
+    });
+    if !win.get_settings_open() {
+        win.invoke_focus_and_select_all();
+        if !is_simple_collapsed(rt, win) {
+            submit_query(rt, ui, win, win.get_query().to_string());
+        }
     }
 }
 
@@ -165,6 +183,10 @@ pub fn handle_query_changed(
         enter_mode(rt, ui, win, new_mode, stripped);
         return;
     }
+    if is_simple_collapsed(rt, win) {
+        win.set_action_panel_open(false);
+    }
+    sync_window_geometry_for_window(rt, win);
     submit_query(rt, ui, win, raw);
 }
 
@@ -217,7 +239,19 @@ pub fn reset_to_root_state(
     ui.borrow_mut().mode = ViewMode::Root;
     win.set_query(SharedString::new());
     sync_mode_chrome(rt, ui, win);
-    if requery {
+    if is_simple_collapsed(rt, win) {
+        let mut st = ui.borrow_mut();
+        st.results.clear();
+        st.selected_index = 0;
+        st.all_actions.clear();
+        st.result_model.set_vec(Vec::new());
+        win.set_results(ModelRc::from(st.result_model.clone()));
+        win.set_selected_index(0);
+        win.set_is_loading(false);
+        win.set_breadcrumb_text(SharedString::new());
+        win.set_actions(ModelRc::default());
+        clear_inspector_ui(win);
+    } else if requery {
         submit_query(rt, ui, win, String::new());
     }
 }
@@ -244,6 +278,7 @@ fn sync_mode_chrome(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &Ap
     if !mode.is_split_mode() && !mode.is_root() {
         clear_inspector_ui(win);
     }
+    sync_window_geometry_for_window(rt, win);
 }
 
 pub fn submit_query(
@@ -278,6 +313,30 @@ pub fn apply_query_response(
         st.selected_index = 0;
 
         let settings_snap = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if settings_snap.simple_mode
+            && resp.mode.is_root()
+            && resp.is_empty_query
+            && win.get_query().is_empty()
+        {
+            st.results.clear();
+            st.selected_index = 0;
+            st.all_actions.clear();
+            st.result_model.set_vec(Vec::new());
+            win.set_results(ModelRc::from(st.result_model.clone()));
+            win.set_selected_index(0);
+            win.set_is_loading(false);
+            win.set_mode_label(SharedString::from(resp.mode.label()));
+            win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
+            win.set_is_split_mode(false);
+            win.set_show_file_filter(false);
+            win.set_breadcrumb_text(SharedString::new());
+            win.set_actions(ModelRc::default());
+            win.set_primary_action_label(SharedString::from("Open"));
+            clear_inspector_ui(&win);
+            drop(st);
+            sync_window_geometry_with_settings(rt, &win, &settings_snap);
+            return;
+        }
         let dpr = effective_scale_factor(rt, &win);
         let row_icon_px = physical_icon_px(if settings_snap.compact_density { 24.0 } else { 28.0 }, dpr);
         let row_thumb_px = physical_icon_px(if settings_snap.compact_density { 20.0 } else { 24.0 }, dpr);
@@ -360,6 +419,7 @@ pub fn apply_query_response(
     if resp.mode.is_root() && resp.is_empty_query {
         refresh_favorites_dock(rt, ui, &win, win_weak);
     }
+    sync_window_geometry_for_window(rt, &win);
 
     for job in pending {
         let w_weak = win_weak.clone();
@@ -513,7 +573,8 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
     set_actions_model(win, &resolved_actions, "");
     sync_action_target_header(rt, win, &item);
 
-    let wants_inspector = mode.is_split_mode() || (mode.is_root() && settings.show_root_preview);
+    let wants_inspector = mode.is_split_mode()
+        || (mode.is_root() && settings.show_root_preview && !settings.simple_mode);
     if !wants_inspector {
         rt.icons.next_preview_gen();
         clear_inspector_ui(win);
@@ -568,6 +629,9 @@ pub fn execute_selected_action(
     action_override: Option<String>,
 ) {
     let Some(win) = win_weak.upgrade() else { return };
+    if is_simple_collapsed(rt, &win) {
+        return;
+    }
     let (item, action_id) = {
         let st = ui.borrow();
         let Some(item) = st.results.get(st.selected_index).cloned() else { return };
@@ -770,6 +834,7 @@ pub fn handle_escape(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &A
         handle_ai_clear_answer(rt, win);
     } else if !win.get_query().is_empty() {
         win.set_query(SharedString::new());
+        sync_window_geometry_for_window(rt, win);
         submit_query(rt, ui, win, String::new());
     } else if rt.engine.prefs().folder_scope.is_some() {
         handle_pop_folder_scope(rt, ui, win);
@@ -926,6 +991,9 @@ pub fn handle_dispatch_key_chord(
     }
 
     if normalize_keybind(&kb.toggle_actions) == want {
+        if is_simple_collapsed(rt, &win) {
+            return true;
+        }
         let next = !win.get_action_panel_open();
         win.set_action_panel_open(next);
         if next {
@@ -936,7 +1004,7 @@ pub fn handle_dispatch_key_chord(
         return true;
     }
 
-    if win.get_action_panel_open() {
+    if win.get_action_panel_open() || is_simple_collapsed(rt, &win) {
         return false;
     }
 
@@ -991,10 +1059,10 @@ pub fn handle_platform_event(
         }
         PlatformEvent::TrayOpen => {}
         PlatformEvent::TraySettings => {
+            open_settings_view(rt, &win);
             if !rt.host.is_logical_open() {
                 wake_launcher(rt, ui, &win);
             }
-            open_settings_view(rt, &win);
         }
         PlatformEvent::TrayQuit => {
             hide_immediately(rt, &win);
@@ -1084,8 +1152,10 @@ fn dispatch_custom_hotkey(
             };
             if let Some(m) = mode {
                 if let Some(win) = win_weak.upgrade() {
-                    wake_launcher(rt, ui, &win);
                     enter_mode(rt, ui, &win, m, String::new());
+                    if !rt.host.is_logical_open() {
+                        wake_launcher(rt, ui, &win);
+                    }
                 }
             } else {
                 let env = ExecEnv::new(

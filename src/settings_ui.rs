@@ -156,6 +156,7 @@ pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> U
         },
         accent_preset: i32::from(settings.accent_preset.min(5)),
         compact_density: settings.compact_density,
+        simple_mode: settings.simple_mode,
         show_root_preview: settings.show_root_preview,
         show_favorites_dock: settings.show_favorites_dock,
         show_quick_ai_hint: settings.show_quick_ai_hint,
@@ -208,10 +209,8 @@ pub fn apply_settings_to_runtime(
     settings: &AppSettings,
     system_dark: bool,
 ) {
-    let (w, h) = settings.window_size.dimensions();
-    win.set_window_width(w as f32);
-    win.set_window_height(h as f32);
-    rt.host.set_launcher_size(w, h);
+    win.set_simple_mode(settings.simple_mode);
+    crate::app_state::sync_window_geometry_with_settings(rt, win, settings);
     rt.host.set_monitor_target(settings.monitor_preference.to_monitor_target());
 
     let dark = settings.theme_mode.resolve_dark(system_dark);
@@ -422,6 +421,7 @@ pub fn open_settings_view(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     win.set_settings_state(state);
     refresh_settings_lists(rt, win);
     win.set_settings_open(true);
+    crate::app_state::sync_window_geometry_for_window(rt, win);
     win.invoke_sync_settings_drafts();
     rt.host.set_pause_blur_hide(true);
 }
@@ -464,6 +464,7 @@ pub fn close_settings_view(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     win.set_pending_alias_item_id(SharedString::new());
     win.set_pending_alias_title(SharedString::new());
     win.set_settings_open(false);
+    crate::app_state::sync_window_geometry_for_window(rt, win);
     rt.host.set_pause_blur_hide(false);
     win.invoke_focus_input();
 }
@@ -589,6 +590,7 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             };
             next.accent_preset = (incoming.accent_preset.clamp(0, 5)) as u8;
             next.compact_density = incoming.compact_density;
+            next.simple_mode = incoming.simple_mode;
             next.show_root_preview = incoming.show_root_preview;
             next.show_favorites_dock = incoming.show_favorites_dock;
             next.show_quick_ai_hint = incoming.show_quick_ai_hint;
@@ -622,7 +624,10 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             }
 
             apply_settings_to_runtime(&rt, &win, &next, system_uses_dark_mode());
-            if next.show_root_preview != prev.show_root_preview {
+            if next.simple_mode != prev.simple_mode {
+                crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
+                crate::app_state::sync_selection_ui(&rt, &ui, &win);
+            } else if next.show_root_preview != prev.show_root_preview {
                 crate::app_state::sync_selection_ui(&rt, &ui, &win);
             }
             let refreshed = build_ui_settings_state(&rt, "");
