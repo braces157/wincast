@@ -4,7 +4,8 @@
 Wincast is a native Windows 11 launcher built with Rust, Slint (`1.19`), and Win32/DWM Mica & Transient Acrylic (`DWMSBT_MAINWINDOW` / `DWMSBT_TRANSIENTWINDOW`). Its visual language unites **Windows 11 Fluent glass craft** (obsidian/porcelain translucency, luminous `1.5px` top specular accent line, `16px` rounded corners, left vertical selection indicator pills, category-coded gradient icon tiles) with **keyboard-first speed** (fixed-dimension canvas, `Alt 1–5` Favorites Dock, live data-backed Root Inspector, full-canvas AI panel, and instant Appearance personalization).
 
 ### Core Design Principles
-- **Zero window-size jumps**: The window maintains a strictly **fixed size** chosen once in Settings (default **`920 × 580` logical px**). Opening the Favorites Dock, Live Inspector, File Search, Clipboard History, AI Canvas, or Settings subdivides or swaps content *inside* the exact same frame—never mutating `SetWindowPos` width/height on selection or mode change.
+- **Predictable geometry & optional Simple Mode**: In Full Mode, the window maintains a strictly **fixed size** chosen once in Settings (default **`920 × 580` logical px**)—opening the Favorites Dock, Live Inspector, File Search, Clipboard History, AI Canvas, or Settings subdivides or swaps content inside the exact same frame. In **Simple Mode** (*Settings → Appearance*), Root Search opens as a floating **`56px`** search bar anchored to the full preset's top edge and expands downward into a single-column list as you type (`640 × 440` / `720 × 480` / `820 × 540`) without ever shifting the search bar vertically.
+- **Zero-flash instant open**: Cold launch spawns off-screen and cloaked (`DWMWA_CLOAK = TRUE`), and every wake/reopen keeps the window cloaked until Slint's first `RedrawRequested` frame is presented and latched by `DwmFlush()`—eliminating Win32/DWM gray backdrop flashes and full-window CPU opacity fades.
 - **Brand-grounded personalization**: Ships with **6 curated Accent Presets** defaulting to Wincast's own **Fluent Sky (`#60CDFF` on Dark) / Cast Cobalt (`#0052A3` on Light)** matching the Aperture Pane brand mark, alongside Electric Indigo, Orchid Violet, Sunset Coral, Mint Emerald, and Monochrome. All ink tokens clear **WCAG 2.1 AA (`>= 4.5:1`)** across both Dark and Light glass.
 - **Category-coded visual landmarks**: Every built-in command renders inside a crisp rounded gradient tile (`28 × 28px`, `8px` radius) with white vector iconography, while native Win32 app icons sit in aligned frosted cradles and copied hex colors render as live color swatches.
 - **Software-renderer crispness**: Zero heavy Gaussian blurs or stacked drop shadows inside Slint (DWM owns backdrop blur and outer shadow). All chrome uses crisp `1px` hairlines, clean linear gradients, tactile keycaps, and `0%` idle-CPU conditional animations.
@@ -13,14 +14,15 @@ Wincast is a native Windows 11 launcher built with Rust, Slint (`1.19`), and Win
 
 ## 2. Fixed Window Presets & Spatial Grid
 
-| Preset | Dimensions (logical px) | Placement |
-| :--- | :--- | :--- |
-| **Compact** | `780 × 490` | Dead-centered horizontally and vertically on work area |
-| **Default** | `920 × 580` | Dead-centered horizontally and vertically on work area |
-| **Large** | `1040 × 640` | Dead-centered horizontally and vertically on work area |
+| Preset | Full Mode (logical px) | Simple Mode (collapsed → expanded) | Placement |
+| :--- | :--- | :--- | :--- |
+| **Compact** | `780 × 490` | `640 × 56` → `640 × 440` | Centered horizontally; top edge anchored to Full Mode center |
+| **Default** | `920 × 580` | `720 × 56` → `720 × 480` | Centered horizontally; top edge anchored to Full Mode center |
+| **Large** | `1040 × 640` | `820 × 56` → `820 × 540` | Centered horizontally; top edge anchored to Full Mode center |
 
 ### Internal Layout Rules
-- **Root Search**: `SearchBar (58px)` + optional `FavoritesDock (82px, empty query only)` + `53% ResultList` + `1px divider` + `47% Live PreviewPane` (toggleable in Settings → Appearance) + docked `FooterBar (44px)`.
+- **Root Search (Full Mode)**: `SearchBar (56px)` + optional `FavoritesDock (80px, empty query only)` + `53% ResultList` + `1px divider` + `47% Live PreviewPane` (toggleable in Settings → Appearance) + docked `FooterBar (44px)`.
+- **Root Search (Simple Mode)**: Starts as a floating `SearchBar (56px)` with a quiet Settings trigger on the right; typing expands downward into a full-width single-column `ResultList` + docked `FooterBar (44px)` (hiding Favorites Dock, Live Preview Pane, and the Ask AI chip non-destructively). Sub-modes and Settings expand smoothly to Full Mode dimensions at the same top anchor.
 - **Split-pane sub-modes** (Search Files, Clipboard History, Snippets, Quicklinks): Colored mode scope chip in `SearchBar` + optional category filter bar (`Clipboard`: `All / Text / Images / Colors / Links`) + persistent `53% / 47%` split list & inspector + docked `FooterBar (44px)`.
 - **Full-Canvas AI Answer**: Entering a prompt in `Ask AI` (or pressing `Tab` with a query in Root) renders `AiPanel` across the full body canvas with model badge, streaming response, and one-click `Copy Answer` / `Paste to Active App` / `Regenerate` / `Clear` controls.
 - **In-app Settings (`Ctrl+,`)**: Mounted inside the exact same fixed window (`46px` header + `186px` left sidebar with accent indicator & live version status + scrollable pane + `34px` bottom bar). Focus-loss auto-hide is paused while Settings is open.
