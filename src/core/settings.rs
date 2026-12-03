@@ -414,6 +414,18 @@ pub fn format_keybind_display(chord: &str) -> Option<String> {
     Some(pretty.join("+"))
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_clipboard_retention_days() -> u32 {
+    30
+}
+
+fn default_clipboard_max_image_mb() -> u32 {
+    250
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -426,6 +438,14 @@ pub struct AppSettings {
     pub reset_on_hide: bool,
     pub clipboard_enabled: bool,
     pub clipboard_max_items: usize,
+    #[serde(default)]
+    pub clipboard_excluded_apps: Vec<String>,
+    #[serde(default = "default_true")]
+    pub clipboard_bump_on_paste: bool,
+    #[serde(default = "default_clipboard_retention_days")]
+    pub clipboard_retention_days: u32,
+    #[serde(default = "default_clipboard_max_image_mb")]
+    pub clipboard_max_image_mb: u32,
 
     // Appearance
     pub theme_mode: ThemeMode,
@@ -471,6 +491,10 @@ impl Default for AppSettings {
             reset_on_hide: true,
             clipboard_enabled: true,
             clipboard_max_items: 200,
+            clipboard_excluded_apps: Vec::new(),
+            clipboard_bump_on_paste: true,
+            clipboard_retention_days: default_clipboard_retention_days(),
+            clipboard_max_image_mb: default_clipboard_max_image_mb(),
 
             theme_mode: ThemeMode::System,
             window_size: WindowSizePreset::Default,
@@ -588,8 +612,30 @@ impl AppSettings {
         self.aliases.remove(item_id);
     }
 
+    pub fn is_clipboard_app_excluded(&self, source_app: Option<&str>) -> bool {
+        let Some(raw_src) = source_app else {
+            return false;
+        };
+        let src = normalize_process_name(raw_src);
+        if src.is_empty() {
+            return false;
+        }
+        self.clipboard_excluded_apps.iter().any(|entry| {
+            let norm = normalize_process_name(entry);
+            !norm.is_empty() && norm == src
+        })
+    }
+
     fn normalize(&mut self) {
         self.clipboard_max_items = self.clipboard_max_items.clamp(10, 5_000);
+        self.clipboard_retention_days = self.clipboard_retention_days.min(3_650);
+        self.clipboard_max_image_mb = self.clipboard_max_image_mb.min(4_096);
+        self.clipboard_excluded_apps = self
+            .clipboard_excluded_apps
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         self.root_max_files = self.root_max_files.clamp(1, 25);
         if self.accent_preset > 5 {
             self.accent_preset = 0;
@@ -612,6 +658,11 @@ impl AppSettings {
         self.favorites.retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
         self.aliases.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     }
+}
+
+fn normalize_process_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
 pub fn parse_global_hotkey(label: &str) -> Option<(u32, u32, String)> {
@@ -850,5 +901,73 @@ mod tests {
         settings.window_size = WindowSizePreset::Large;
         assert_eq!(settings.target_geometry(true, true, false, false), (820, 56, 640));
         assert_eq!(settings.target_geometry(true, false, false, false), (820, 540, 640));
+    }
+
+    #[test]
+    fn clipboard_excluded_apps_and_bump_on_paste() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        assert!(settings.clipboard_bump_on_paste);
+        assert!(settings.clipboard_excluded_apps.is_empty());
+        assert!(!settings.is_clipboard_app_excluded(Some("KeePass.exe")));
+        assert!(!settings.is_clipboard_app_excluded(None));
+
+        settings.clipboard_excluded_apps = vec![
+            " KeePass.EXE ".into(),
+            "".into(),
+            "   ".into(),
+            "1Password".into(),
+        ];
+        settings.clipboard_bump_on_paste = false;
+        assert!(settings.is_clipboard_app_excluded(Some("keepass")));
+        assert!(settings.is_clipboard_app_excluded(Some("KeePass.exe")));
+        assert!(settings.is_clipboard_app_excluded(Some("1password.exe")));
+        assert!(settings.is_clipboard_app_excluded(Some("1Password")));
+        assert!(!settings.is_clipboard_app_excluded(Some("Code.exe")));
+        assert!(!settings.is_clipboard_app_excluded(Some("   ")));
+        assert!(!settings.is_clipboard_app_excluded(None));
+
+        settings.save(&storage).unwrap();
+        let loaded = AppSettings::load(&storage);
+        assert!(!loaded.clipboard_bump_on_paste);
+        assert_eq!(loaded.clipboard_excluded_apps, vec!["KeePass.EXE", "1Password"]);
+    }
+
+    #[test]
+    fn clipboard_retention_and_image_budget_defaults_and_clamping() {
+        let storage = Storage::open_in_memory().unwrap();
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.clipboard_retention_days, 30);
+        assert_eq!(defaults.clipboard_max_image_mb, 250);
+
+        // Partial JSON without the new fields falls back to defaults.
+        storage
+            .set_setting(SETTINGS_KEY, r#"{"clipboard_max_items":100}"#)
+            .unwrap();
+        let from_partial = AppSettings::load(&storage);
+        assert_eq!(from_partial.clipboard_retention_days, 30);
+        assert_eq!(from_partial.clipboard_max_image_mb, 250);
+
+        // Upper-bound clamping on save/load.
+        let high = AppSettings {
+            clipboard_retention_days: 9_999,
+            clipboard_max_image_mb: 10_000,
+            ..Default::default()
+        };
+        high.save(&storage).unwrap();
+        let loaded_high = AppSettings::load(&storage);
+        assert_eq!(loaded_high.clipboard_retention_days, 3_650);
+        assert_eq!(loaded_high.clipboard_max_image_mb, 4_096);
+
+        // Zero is preserved (never expire / unlimited).
+        let zero = AppSettings {
+            clipboard_retention_days: 0,
+            clipboard_max_image_mb: 0,
+            ..Default::default()
+        };
+        zero.save(&storage).unwrap();
+        let loaded_zero = AppSettings::load(&storage);
+        assert_eq!(loaded_zero.clipboard_retention_days, 0);
+        assert_eq!(loaded_zero.clipboard_max_image_mb, 0);
     }
 }

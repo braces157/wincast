@@ -5,14 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
 
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
     ViewMode,
 };
+use crate::platform::launch::open_on_monitor;
 use crate::providers::Provider;
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -238,7 +236,7 @@ impl Provider for UtilitiesProvider {
         results
     }
 
-    fn execute(&self, item_id: &str, action_id: &str, _env: &ExecEnv) -> Result<ExecOutcome> {
+    fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         if let Some(url) = item_id.strip_prefix("util:url:") {
             return match action_id {
                 "copy" => Ok(ExecOutcome::CopyAndToast {
@@ -246,7 +244,7 @@ impl Provider for UtilitiesProvider {
                     toast: "Copied URL".into(),
                 }),
                 _ => {
-                    shell_open(url)?;
+                    open_on_monitor(url, env.target_monitor)?;
                     Ok(ExecOutcome::Hide)
                 }
             };
@@ -258,7 +256,7 @@ impl Provider for UtilitiesProvider {
                     toast: "Copied path".into(),
                 }),
                 _ => {
-                    shell_open(path)?;
+                    open_on_monitor(path, env.target_monitor)?;
                     Ok(ExecOutcome::Hide)
                 }
             };
@@ -489,24 +487,6 @@ pub fn format_unix_utc(secs: i64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + i64::from(m <= 2);
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
-}
-
-fn shell_open(target: &str) -> Result<()> {
-    let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        return Err(anyhow!("Failed to open {target}"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

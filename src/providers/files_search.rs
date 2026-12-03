@@ -1,8 +1,6 @@
 use std::fs::File;
 use std::io::Read;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,9 +9,8 @@ use directories::UserDirs;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, ILCreateFromPathW, ILFree,
-    SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 use crate::core::types::{
@@ -23,9 +20,12 @@ use crate::core::types::{
 use crate::indexer::FileIndexManager;
 use crate::indexer::arena::FileHit;
 use crate::indexer::service::launch_elevated_service_action;
+use crate::platform::launch::{
+    LaunchOptions, follow_external_launch_onto_monitor, open_on_monitor, shell_execute_on_monitor,
+    snapshot_before_external_launch,
+};
 use crate::providers::Provider;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_RESULTS: usize = 50;
 const MAX_PREVIEW_BYTES: usize = 4096;
 const MAX_PREVIEW_LINES: usize = 18;
@@ -163,7 +163,7 @@ impl Provider for FilesSearchProvider {
         }
     }
 
-    fn execute(&self, item_id: &str, action_id: &str, _env: &ExecEnv) -> Result<ExecOutcome> {
+    fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         match item_id {
             "files:status" | "files:action:rebuild" => {
                 self.index.trigger_rebuild();
@@ -190,7 +190,7 @@ impl Provider for FilesSearchProvider {
         let path = Path::new(path_str);
         match action_id {
             "" | "open" => {
-                shell_open(path_str)?;
+                open_on_monitor(path_str, env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "browse" => Ok(ExecOutcome::SetFolderScope(Some(PathBuf::from(path_str)))),
@@ -203,7 +203,7 @@ impl Provider for FilesSearchProvider {
                 Ok(ExecOutcome::SwitchModeWithQuery(ViewMode::Files, name))
             }
             "reveal" => {
-                reveal_in_explorer(path)?;
+                reveal_in_explorer(path, env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "copy_file" => {
@@ -216,7 +216,7 @@ impl Provider for FilesSearchProvider {
             }
             "open_terminal" => {
                 let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
-                open_terminal_in_dir(dir)?;
+                open_terminal_in_dir(dir, env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "trash" => {
@@ -558,26 +558,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn shell_open(target: &str) -> Result<()> {
-    let (v, f) = (to_wide_null("open"), to_wide_null(target));
-    let h = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(v.as_ptr()),
-            PCWSTR(f.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (h.0 as usize) <= 32 {
-        Err(anyhow!("ShellExecuteW failed for {target}"))
-    } else {
-        Ok(())
-    }
-}
-
-fn reveal_in_explorer(path: &Path) -> Result<()> {
+fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
+    let before = snapshot_before_external_launch(target_monitor);
     let wide = to_wide_null(&path.to_string_lossy());
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
@@ -589,52 +571,45 @@ fn reveal_in_explorer(path: &Path) -> Result<()> {
     if hr.is_ok() {
         unsafe { CoUninitialize() };
     }
-    if !ok {
-        let (v, e, p) = (
-            to_wide_null("open"),
-            to_wide_null("explorer.exe"),
-            to_wide_null(&format!("/select,\"{}\"", path.display())),
-        );
-        unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(v.as_ptr()),
-                PCWSTR(e.as_ptr()),
-                PCWSTR(p.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+    if ok {
+        follow_external_launch_onto_monitor(target_monitor, before);
+        return Ok(());
     }
-    Ok(())
+    let arg = format!("/select,\"{}\"", path.display());
+    shell_execute_on_monitor(LaunchOptions {
+        verb: "open",
+        file: "explorer.exe",
+        args: Some(&arg),
+        dir: None,
+        target_monitor,
+        follow_new_window: true,
+    })
 }
 
-fn open_terminal_in_dir(dir: &Path) -> Result<()> {
+fn open_terminal_in_dir(dir: &Path, target_monitor: isize) -> Result<()> {
     let dir_str = dir.to_string_lossy().to_string();
-    if Command::new("wt.exe")
-        .args(["-d", &dir_str])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+    let wt_args = format!("-d \"{dir_str}\"");
+    if shell_execute_on_monitor(LaunchOptions {
+        verb: "open",
+        file: "wt.exe",
+        args: Some(&wt_args),
+        dir: Some(&dir_str),
+        target_monitor,
+        follow_new_window: true,
+    })
+    .is_ok()
     {
         return Ok(());
     }
-    let (v, e, d) = (to_wide_null("open"), to_wide_null("cmd.exe"), to_wide_null(&dir_str));
-    let h = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(v.as_ptr()),
-            PCWSTR(e.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR(d.as_ptr()),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (h.0 as usize) <= 32 {
-        Err(anyhow!("failed to launch terminal in {dir_str}"))
-    } else {
-        Ok(())
-    }
+    shell_execute_on_monitor(LaunchOptions {
+        verb: "open",
+        file: "cmd.exe",
+        args: None,
+        dir: Some(&dir_str),
+        target_monitor,
+        follow_new_window: true,
+    })
+    .with_context(|| format!("failed to launch terminal in {dir_str}"))
 }
 
 fn move_to_recycle_bin(path: &Path) -> Result<()> {

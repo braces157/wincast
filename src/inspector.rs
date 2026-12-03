@@ -42,6 +42,9 @@ pub fn classify_clipboard_entry(entry: &ClipboardEntry) -> ClipboardFilter {
     if entry.kind == "image" {
         return ClipboardFilter::Images;
     }
+    if entry.kind == "files" {
+        return ClipboardFilter::Files;
+    }
     let body = entry
         .text_content
         .as_deref()
@@ -57,7 +60,7 @@ pub fn classify_clipboard_entry(entry: &ClipboardEntry) -> ClipboardFilter {
 }
 
 pub fn clipboard_entry_color(entry: &ClipboardEntry) -> Option<(u8, u8, u8)> {
-    if entry.kind == "image" {
+    if entry.kind == "image" || entry.kind == "files" {
         return None;
     }
     let body = entry
@@ -301,27 +304,50 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
         ..Default::default()
     };
 
+    let pin_label = item
+        .actions
+        .iter()
+        .find(|a| a.id == "pin")
+        .map(|a| a.title.as_str())
+        .unwrap_or(if item.badge == "Pinned" { "Unpin" } else { "Pin" });
+    let is_files = matches!(&item.icon, IconSource::Symbol(s) if s == "files")
+        || item.badge == "Files";
+
     match &item.preview {
         PreviewContent::ImagePath(p) => {
             snap.eyebrow = "Clipboard Image".into();
             snap.image_path = Some(p.clone());
             snap.meta.push(PreviewMetaRow::new("Type", "PNG Image"));
             snap.meta.push(PreviewMetaRow::new("Captured", item.subtitle.clone()));
+            snap.chips
+                .push(("Open Image".into(), "action".into(), "open_image".into()));
         }
         PreviewContent::Text(full) => {
             let trimmed = full.trim();
-            if let Some((r, g, b)) = parse_color(trimmed) {
+            if is_files {
+                let count = full.lines().filter(|l| !l.trim().is_empty()).count().max(1);
+                snap.eyebrow = "Copied Files".into();
+                snap.text = full.clone();
+                snap.meta.push(PreviewMetaRow::new("Files", count.to_string()));
+                snap.meta.push(PreviewMetaRow::new("Info", item.subtitle.clone()));
+            } else if let Some((r, g, b)) = parse_color(trimmed) {
                 let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                let rgb = format!("rgb({r}, {g}, {b})");
                 let (h, s, l) = rgb_to_hsl(r, g, b);
+                let hsl = format!("hsl({h}, {s}%, {l}%)");
                 snap.eyebrow = "Color Swatch".into();
                 snap.swatch_rgb = Some((r, g, b));
                 snap.text = hex.clone();
-                snap.meta.push(PreviewMetaRow::new("HEX", hex));
+                snap.meta.push(PreviewMetaRow::new("HEX", hex.clone()));
                 snap.meta.push(PreviewMetaRow::new("RGB", format!("{r}, {g}, {b}")));
                 snap.meta.push(PreviewMetaRow::new("HSL", format!("{h}°, {s}%, {l}%")));
                 snap.meta.push(PreviewMetaRow::new("Info", item.subtitle.clone()));
+                snap.chips.push(("Copy HEX".into(), "copy".into(), hex));
+                snap.chips.push(("Copy RGB".into(), "copy".into(), rgb));
+                snap.chips.push(("Copy HSL".into(), "copy".into(), hsl));
             } else {
-                snap.eyebrow = if looks_like_url(trimmed) {
+                let is_link = looks_like_url(trimmed);
+                snap.eyebrow = if is_link {
                     "Copied Link".into()
                 } else if looks_like_code(full) {
                     "Code Snippet".into()
@@ -333,6 +359,13 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
                 snap.meta.push(PreviewMetaRow::new("Characters", full.chars().count().to_string()));
                 snap.meta.push(PreviewMetaRow::new("Lines", full.lines().count().max(1).to_string()));
                 snap.meta.push(PreviewMetaRow::new("Info", item.subtitle.clone()));
+                if is_link {
+                    snap.chips
+                        .push(("Open Link".into(), "action".into(), "open_link".into()));
+                } else {
+                    snap.chips
+                        .push(("Paste Plain".into(), "action".into(), "paste_trimmed".into()));
+                }
             }
         }
         _ => {
@@ -343,6 +376,8 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
     snap.chips_title = "Quick actions".into();
     snap.chips.push(("Paste to Active App".into(), "action".into(), "paste".into()));
     snap.chips.push(("Copy to Clipboard".into(), "action".into(), "copy".into()));
+    snap.chips.push((pin_label.into(), "action".into(), "pin".into()));
+    snap.chips.push(("Delete".into(), "action".into(), "delete".into()));
     snap
 }
 
@@ -803,16 +838,77 @@ mod tests {
             pinned: false,
             created_at: 0,
             last_copied_at: 0,
+            source_app: None,
         }
     }
 
     #[test]
     fn classifies_clipboard_entries_into_filters() {
         assert_eq!(classify_clipboard_entry(&clip("image", "img")), ClipboardFilter::Images);
+        assert_eq!(classify_clipboard_entry(&clip("files", r"C:\a.txt")), ClipboardFilter::Files);
         assert_eq!(classify_clipboard_entry(&clip("text", "#60CDFF")), ClipboardFilter::Colors);
         assert_eq!(classify_clipboard_entry(&clip("text", "rgb(96, 205, 255)")), ClipboardFilter::Colors);
         assert_eq!(classify_clipboard_entry(&clip("text", "https://github.com/braces157/wincast")), ClipboardFilter::Links);
         assert_eq!(classify_clipboard_entry(&clip("text", "hello world")), ClipboardFilter::Text);
+        assert_eq!(ClipboardFilter::All.cycle(true), ClipboardFilter::Text);
+        assert_eq!(ClipboardFilter::Links.cycle(true), ClipboardFilter::Files);
+        assert_eq!(ClipboardFilter::Files.cycle(true), ClipboardFilter::All);
+        assert_eq!(ClipboardFilter::All.cycle(false), ClipboardFilter::Files);
+    }
+
+    #[test]
+    fn builds_context_aware_clipboard_inspector_chips() {
+        use crate::core::types::ActionItem;
+
+        let mk_item = |preview: PreviewContent, icon: IconSource, badge: &str, pinned: bool| ResultItem {
+            id: "clip:1".into(),
+            provider_id: "clipboard",
+            title: "sample".into(),
+            subtitle: "Code · just now".into(),
+            badge: badge.into(),
+            icon,
+            score: 1000,
+            preview,
+            actions: vec![ActionItem::new("pin", if pinned { "Unpin" } else { "Pin" }, "Ctrl+Shift+P")],
+            keywords: Vec::new(),
+        };
+
+        let link = build_clipboard_inspector(&mk_item(
+            PreviewContent::Text("https://example.com".into()),
+            IconSource::Symbol("quicklinks".into()),
+            "Link",
+            false,
+        ));
+        assert!(link.chips.iter().any(|c| c == &("Open Link".into(), "action".into(), "open_link".into())));
+        assert!(link.chips.iter().any(|c| c == &("Pin".into(), "action".into(), "pin".into())));
+        assert!(link.chips.iter().any(|c| c == &("Delete".into(), "action".into(), "delete".into())));
+
+        let color = build_clipboard_inspector(&mk_item(
+            PreviewContent::Text("#60CDFF".into()),
+            IconSource::Symbol("theme".into()),
+            "Color",
+            true,
+        ));
+        assert!(color.chips.iter().any(|c| c.0 == "Copy HEX" && c.1 == "copy" && c.2 == "#60CDFF"));
+        assert!(color.chips.iter().any(|c| c.0 == "Copy RGB" && c.1 == "copy"));
+        assert!(color.chips.iter().any(|c| c.0 == "Copy HSL" && c.1 == "copy"));
+        assert!(color.chips.iter().any(|c| c == &("Unpin".into(), "action".into(), "pin".into())));
+
+        let img = build_clipboard_inspector(&mk_item(
+            PreviewContent::ImagePath(PathBuf::from("a.png")),
+            IconSource::PngPath(PathBuf::from("a.png")),
+            "Image",
+            false,
+        ));
+        assert!(img.chips.iter().any(|c| c == &("Open Image".into(), "action".into(), "open_image".into())));
+
+        let text = build_clipboard_inspector(&mk_item(
+            PreviewContent::Text("hello\nworld".into()),
+            IconSource::Symbol("clipboard".into()),
+            "Text",
+            false,
+        ));
+        assert!(text.chips.iter().any(|c| c == &("Paste Plain".into(), "action".into(), "paste_trimmed".into())));
     }
 
     #[test]

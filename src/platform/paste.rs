@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -26,7 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
 };
 use windows::core::{BOOL, HRESULT, w};
 
@@ -104,11 +105,22 @@ pub fn copy_image_to_clipboard(png_path: &Path, ignore_monitor: bool) -> Result<
     Ok(())
 }
 
-pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
-    let payload = build_hdrop_payload(path);
+pub fn copy_files_to_clipboard(paths: &[PathBuf], ignore_monitor: bool) -> Result<()> {
+    if paths.is_empty() {
+        return Err(anyhow!("no files to copy to clipboard"));
+    }
+    let payload = build_hdrop_payload(paths);
     let _clip = ClipboardGuard::open()?;
     unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
-    set_clipboard_bytes(CF_HDROP.0 as u32, &payload)
+    set_clipboard_bytes(CF_HDROP.0 as u32, &payload)?;
+    if ignore_monitor {
+        set_wincast_ignore_marker()?;
+    }
+    Ok(())
+}
+
+pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    copy_files_to_clipboard(&[path.to_path_buf()], false)
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -172,6 +184,11 @@ pub fn paste_image_to_window(png_path: &Path, target_hwnd: isize) -> Result<Past
     paste_clipboard_into_target(target_hwnd)
 }
 
+pub fn paste_files_to_window(paths: &[PathBuf], target_hwnd: isize) -> Result<PasteResult> {
+    copy_files_to_clipboard(paths, true)?;
+    paste_clipboard_into_target(target_hwnd)
+}
+
 fn paste_clipboard_into_target(target_hwnd: isize) -> Result<PasteResult> {
     if target_hwnd == 0 {
         return Ok(PasteResult::Pasted);
@@ -188,11 +205,15 @@ fn paste_clipboard_into_target(target_hwnd: isize) -> Result<PasteResult> {
         }
         let _ = SetForegroundWindow(hwnd);
     }
-    let deadline = Instant::now() + Duration::from_millis(80);
-    while Instant::now() < deadline && any_modifier_down() {
+    let focus_deadline = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < focus_deadline && unsafe { GetForegroundWindow() } != hwnd {
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(25));
+    let mod_deadline = Instant::now() + Duration::from_millis(80);
+    while Instant::now() < mod_deadline && any_modifier_down() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(10));
     send_ctrl_v();
     Ok(PasteResult::Pasted)
 }
@@ -265,13 +286,13 @@ fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn build_hdrop_payload(path: &Path) -> Vec<u8> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0u16, 0u16])
-        .collect();
+fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.as_os_str().to_string_lossy().encode_utf16());
+        wide.push(0u16);
+    }
+    wide.push(0u16);
     let header = DROPFILES {
         pFiles: size_of::<DROPFILES>() as u32,
         pt: POINT { x: 0, y: 0 },
@@ -347,9 +368,35 @@ mod tests {
 
     #[test]
     fn hdrop_payload_has_header_and_double_null_utf16() {
-        let payload = build_hdrop_payload(Path::new(r"C:\test\a.txt"));
+        let payload = build_hdrop_payload(&[PathBuf::from(r"C:\test\a.txt")]);
         assert!(payload.len() > size_of::<DROPFILES>() + 4);
         assert_eq!(&payload[payload.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hdrop_multi_file_payload_layout() {
+        let paths = vec![
+            PathBuf::from(r"C:\test\a.txt"),
+            PathBuf::from(r"D:\docs\report final.pdf"),
+        ];
+        let payload = build_hdrop_payload(&paths);
+        let hdr_len = size_of::<DROPFILES>();
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize, hdr_len);
+        assert_eq!(i32::from_le_bytes(payload[16..20].try_into().unwrap()), 1);
+
+        let units: Vec<u16> = payload[hdr_len..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let expected: Vec<u16> = r"C:\test\a.txt"
+            .encode_utf16()
+            .chain([0])
+            .chain(r"D:\docs\report final.pdf".encode_utf16())
+            .chain([0, 0])
+            .collect();
+        assert_eq!(units, expected);
     }
 
     #[test]

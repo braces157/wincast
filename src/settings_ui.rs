@@ -6,9 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use slint::{ComponentHandle, ModelRc, SharedString, TimerMode, VecModel, Weak};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
 
 use crate::app_state::{SharedRuntime, UiState, show_toast};
 use crate::core::cleanup_files;
@@ -23,6 +20,7 @@ use crate::extensions::ai_chat::{
 };
 use crate::indexer::format_count;
 use crate::indexer::service::launch_elevated_service_action;
+use crate::platform::launch::open_on_monitor;
 use crate::platform::message_loop::{LoopCommand, MessageLoopHandle};
 use crate::platform::startup::{is_launch_at_startup_enabled, set_launch_at_startup};
 use crate::platform::window_host::{set_backdrop_mode, set_dark_mode, system_uses_dark_mode};
@@ -229,6 +227,12 @@ pub fn apply_settings_to_runtime(
     win.set_show_root_preview(settings.show_root_preview);
     win.set_show_favorites_dock(settings.show_favorites_dock);
     win.set_show_quick_ai_hint(settings.show_quick_ai_hint);
+    win.set_settings_clipboard_bump_on_paste(settings.clipboard_bump_on_paste);
+    win.set_settings_clipboard_excluded_apps(SharedString::from(
+        settings.clipboard_excluded_apps.join(", "),
+    ));
+    win.set_settings_clipboard_retention_days(settings.clipboard_retention_days as i32);
+    win.set_settings_clipboard_max_image_mb(settings.clipboard_max_image_mb as i32);
 
     let disabled_set: HashSet<String> = settings.disabled_providers.iter().cloned().collect();
     rt.engine.update_prefs(|p| {
@@ -417,8 +421,21 @@ pub fn register_saved_global_hotkeys(rt: &Arc<SharedRuntime>, handle: &MessageLo
 pub fn open_settings_view(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     let prev_err = win.get_settings_state().hotkey_error.to_string();
     let state = build_ui_settings_state(rt, &prev_err);
+    let (bump_on_paste, excluded_apps, retention_days, max_image_mb) = {
+        let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+        (
+            s.clipboard_bump_on_paste,
+            s.clipboard_excluded_apps.join(", "),
+            s.clipboard_retention_days as i32,
+            s.clipboard_max_image_mb as i32,
+        )
+    };
     win.set_action_panel_open(false);
     win.set_settings_state(state);
+    win.set_settings_clipboard_bump_on_paste(bump_on_paste);
+    win.set_settings_clipboard_excluded_apps(SharedString::from(excluded_apps));
+    win.set_settings_clipboard_retention_days(retention_days);
+    win.set_settings_clipboard_max_image_mb(max_image_mb);
     refresh_settings_lists(rt, win);
     win.set_settings_open(true);
     crate::app_state::sync_window_geometry_for_window(rt, win);
@@ -511,16 +528,10 @@ fn parse_excludes_input(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn open_folder_in_explorer(path: &std::path::Path) -> anyhow::Result<()> {
+fn open_folder_in_explorer(path: &std::path::Path, target_monitor: isize) -> anyhow::Result<()> {
     let _ = std::fs::create_dir_all(path);
-    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let inst = unsafe {
-        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    if (inst.0 as isize) <= 32 {
-        anyhow::bail!("Could not open {}", path.display());
-    }
-    Ok(())
+    open_on_monitor(&path.to_string_lossy(), target_monitor)
+        .map_err(|_| anyhow::anyhow!("Could not open {}", path.display()))
 }
 
 pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>) {
@@ -635,6 +646,83 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             if new_provider != prev.ai_backend {
                 win.invoke_sync_settings_drafts();
             }
+            flash_settings_status(&ui, &w, &win, "Saved");
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_settings_toggle_clipboard_bump(move |enabled| {
+            let Some(win) = w.upgrade() else { return };
+            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            next.clipboard_bump_on_paste = enabled;
+            if let Err(err) = persist_settings(&rt, &next) {
+                show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
+                return;
+            }
+            win.set_settings_clipboard_bump_on_paste(enabled);
+            flash_settings_status(&ui, &w, &win, "Saved");
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_settings_save_clipboard_excluded_apps(move |raw| {
+            let Some(win) = w.upgrade() else { return };
+            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            next.clipboard_excluded_apps = parse_excludes_input(raw.as_str());
+            if let Err(err) = persist_settings(&rt, &next) {
+                show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
+                return;
+            }
+            win.set_settings_clipboard_excluded_apps(SharedString::from(
+                next.clipboard_excluded_apps.join(", "),
+            ));
+            flash_settings_status(&ui, &w, &win, "Excluded apps saved");
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_settings_set_clipboard_retention_days(move |days| {
+            let Some(win) = w.upgrade() else { return };
+            let clamped = days.max(0) as u32;
+            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            next.clipboard_retention_days = clamped;
+            if let Err(err) = persist_settings(&rt, &next) {
+                show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
+                return;
+            }
+            let pruned = {
+                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = storage.prune_expired_clipboard(clamped).unwrap_or_default();
+                let _ = storage.reclaim_space();
+                removed
+            };
+            cleanup_files(&pruned);
+            win.set_settings_clipboard_retention_days(clamped as i32);
+            crate::app_state::maybe_refresh_clipboard_view(&rt, &ui, &win);
+            flash_settings_status(&ui, &w, &win, "Saved");
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_settings_set_clipboard_max_image_mb(move |mb| {
+            let Some(win) = w.upgrade() else { return };
+            let clamped = mb.max(0) as u32;
+            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            next.clipboard_max_image_mb = clamped;
+            if let Err(err) = persist_settings(&rt, &next) {
+                show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
+                return;
+            }
+            let max_bytes = u64::from(clamped) * 1024 * 1024;
+            let pruned = {
+                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = storage.prune_clipboard_images_to_budget(max_bytes).unwrap_or_default();
+                let _ = storage.reclaim_space();
+                removed
+            };
+            cleanup_files(&pruned);
+            win.set_settings_clipboard_max_image_mb(clamped as i32);
+            crate::app_state::maybe_refresh_clipboard_view(&rt, &ui, &win);
             flash_settings_status(&ui, &w, &win, "Saved");
         });
     }
@@ -775,10 +863,10 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         });
     }
     {
-        let (ui, w) = (Rc::clone(ui), app.as_weak());
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_open_data_folder(move || {
             let Some(win) = w.upgrade() else { return };
-            if let Err(err) = open_folder_in_explorer(&Storage::data_dir()) {
+            if let Err(err) = open_folder_in_explorer(&Storage::data_dir(), rt.host.active_monitor()) {
                 show_toast(&ui, &w, &win, &format!("{err}"), true);
             }
         });
@@ -787,14 +875,18 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_clear_clipboard(move || {
             let Some(win) = w.upgrade() else { return };
-            let removed = rt
-                .storage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear_clipboard_history();
+            let removed = {
+                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                let res = storage.clear_clipboard_history();
+                if res.is_ok() {
+                    let _ = storage.reclaim_space();
+                }
+                res
+            };
             match removed {
                 Ok(paths) => {
                     cleanup_files(&paths);
+                    crate::app_state::maybe_refresh_clipboard_view(&rt, &ui, &win);
                     flash_settings_status(&ui, &w, &win, "Clipboard history cleared");
                 }
                 Err(err) => show_toast(&ui, &w, &win, &format!("Clear failed: {err}"), true),

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -14,6 +14,7 @@ pub use crate::core::{
 pub const CLIPBOARD_MAX_UNPINNED: usize = 500;
 
 const SCHEMA_SQL: &str = "
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
@@ -23,7 +24,8 @@ CREATE TABLE IF NOT EXISTS frecency (
 CREATE TABLE IF NOT EXISTS clipboard_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
     text_content TEXT, image_path TEXT, preview_text TEXT NOT NULL,
-    pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_copied_at INTEGER NOT NULL
+    pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_copied_at INTEGER NOT NULL,
+    source_app TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_clip_sort ON clipboard_history (pinned DESC, last_copied_at DESC);
 CREATE TABLE IF NOT EXISTS quicklinks (
@@ -81,8 +83,26 @@ impl Storage {
     }
 
     fn init(&self) -> Result<()> {
+        let auto_vacuum: i64 = self.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        let page_count: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         self.conn.execute_batch(SCHEMA_SQL)?;
+        if auto_vacuum == 0 && page_count > 0 {
+            self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+        }
+        self.migrate_clipboard_history()?;
         self.seed_default_quicklinks()
+    }
+
+    fn migrate_clipboard_history(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(clipboard_history)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        if !cols.iter().any(|c| c == "source_app") {
+            self.conn
+                .execute("ALTER TABLE clipboard_history ADD COLUMN source_app TEXT", [])?;
+        }
+        Ok(())
     }
 
     fn seed_default_quicklinks(&self) -> Result<()> {
@@ -107,6 +127,11 @@ impl Storage {
 
     pub fn journal_mode(&self) -> Result<String> {
         Ok(self.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    }
+
+    pub fn reclaim_space(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA incremental_vacuum(200);")?;
+        Ok(())
     }
 
     pub fn record_launch(&self, item_key: &str) -> Result<()> {
@@ -181,13 +206,34 @@ impl Storage {
         now: i64,
         max_unpinned: usize,
     ) -> Result<(i64, Vec<String>)> {
+        self.upsert_clipboard_text_internal(text, None, now, max_unpinned)
+    }
+
+    pub fn upsert_clipboard_text_with_source(
+        &self,
+        text: &str,
+        source_app: Option<&str>,
+        max_unpinned: usize,
+    ) -> Result<(i64, Vec<String>)> {
+        self.upsert_clipboard_text_internal(text, source_app, now_epoch_secs(), max_unpinned)
+    }
+
+    fn upsert_clipboard_text_internal(
+        &self,
+        text: &str,
+        source_app: Option<&str>,
+        now: i64,
+        max_unpinned: usize,
+    ) -> Result<(i64, Vec<String>)> {
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         let preview = make_preview(text);
         self.conn.execute(
-            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at)
-             VALUES (?1, 'text', ?2, NULL, ?3, 0, ?4, ?4)
-             ON CONFLICT(hash) DO UPDATE SET last_copied_at = excluded.last_copied_at",
-            params![hash, text, preview, now],
+            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app)
+             VALUES (?1, 'text', ?2, NULL, ?3, 0, ?4, ?4, ?5)
+             ON CONFLICT(hash) DO UPDATE SET
+                 last_copied_at = excluded.last_copied_at,
+                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
+            params![hash, text, preview, now, source_app],
         )?;
         let id: i64 = self.conn.query_row("SELECT id FROM clipboard_history WHERE hash = ?1", params![hash], |r| r.get(0))?;
         Ok((id, self.prune_unpinned_clipboard(max_unpinned.max(1))?))
@@ -204,15 +250,78 @@ impl Storage {
         preview_text: &str,
         max_unpinned: usize,
     ) -> Result<(i64, Vec<String>)> {
+        self.upsert_clipboard_image_with_source(hash, image_path, preview_text, None, max_unpinned)
+    }
+
+    pub fn upsert_clipboard_image_with_source(
+        &self,
+        hash: &str,
+        image_path: &str,
+        preview_text: &str,
+        source_app: Option<&str>,
+        max_unpinned: usize,
+    ) -> Result<(i64, Vec<String>)> {
         let now = now_epoch_secs();
         self.conn.execute(
-            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at)
-             VALUES (?1, 'image', NULL, ?2, ?3, 0, ?4, ?4)
-             ON CONFLICT(hash) DO UPDATE SET last_copied_at = excluded.last_copied_at, image_path = excluded.image_path",
-            params![hash, image_path, preview_text, now],
+            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app)
+             VALUES (?1, 'image', NULL, ?2, ?3, 0, ?4, ?4, ?5)
+             ON CONFLICT(hash) DO UPDATE SET
+                 last_copied_at = excluded.last_copied_at,
+                 image_path = excluded.image_path,
+                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
+            params![hash, image_path, preview_text, now, source_app],
         )?;
         let id: i64 = self.conn.query_row("SELECT id FROM clipboard_history WHERE hash = ?1", params![hash], |r| r.get(0))?;
         Ok((id, self.prune_unpinned_clipboard(max_unpinned.max(1))?))
+    }
+
+    pub fn upsert_clipboard_files_with_source(
+        &self,
+        hash: &str,
+        paths: &[PathBuf],
+        source_app: Option<&str>,
+        max_unpinned: usize,
+    ) -> Result<(i64, Vec<String>)> {
+        let now = now_epoch_secs();
+        let text_content = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first_name = paths
+            .first()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Files".to_string());
+        let preview_text = if paths.len() > 1 {
+            format!("{first_name} (+{} more)", paths.len() - 1)
+        } else {
+            first_name
+        };
+        self.conn.execute(
+            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app)
+             VALUES (?1, 'files', ?2, NULL, ?3, 0, ?4, ?4, ?5)
+             ON CONFLICT(hash) DO UPDATE SET
+                 last_copied_at = excluded.last_copied_at,
+                 text_content = excluded.text_content,
+                 preview_text = excluded.preview_text,
+                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
+            params![hash, text_content, preview_text, now, source_app],
+        )?;
+        let id: i64 = self.conn.query_row("SELECT id FROM clipboard_history WHERE hash = ?1", params![hash], |r| r.get(0))?;
+        Ok((id, self.prune_unpinned_clipboard(max_unpinned.max(1))?))
+    }
+
+    pub fn touch_clipboard_entry(&self, id: i64) -> Result<()> {
+        let now = now_epoch_secs();
+        self.conn.execute(
+            "UPDATE clipboard_history SET last_copied_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
     }
 
     pub fn prune_unpinned_clipboard(&self, max_unpinned: usize) -> Result<Vec<String>> {
@@ -233,6 +342,61 @@ impl Storage {
         Ok(removed)
     }
 
+    pub fn prune_expired_clipboard(&self, retention_days: u32) -> Result<Vec<String>> {
+        self.prune_expired_clipboard_at(retention_days, now_epoch_secs())
+    }
+
+    pub fn prune_expired_clipboard_at(&self, retention_days: u32, now: i64) -> Result<Vec<String>> {
+        if retention_days == 0 {
+            return Ok(Vec::new());
+        }
+        let cutoff = now.saturating_sub(i64::from(retention_days) * 86_400);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, image_path FROM clipboard_history WHERE pinned = 0 AND last_copied_at < ?1",
+        )?;
+        let rows: Vec<(i64, Option<String>)> = stmt
+            .query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut removed = Vec::new();
+        for (id, path) in rows {
+            self.conn.execute("DELETE FROM clipboard_history WHERE id = ?1", params![id])?;
+            if let Some(p) = path {
+                removed.push(p);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn prune_clipboard_images_to_budget(&self, max_bytes: u64) -> Result<Vec<String>> {
+        if max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, image_path FROM clipboard_history
+             WHERE pinned = 0 AND kind = 'image' AND image_path IS NOT NULL
+             ORDER BY last_copied_at DESC, id DESC",
+        )?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut total: u64 = 0;
+        let mut kept: usize = 0;
+        let mut over_budget = false;
+        let mut removed = Vec::new();
+        for (id, path) in rows {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if over_budget || (kept > 0 && total.saturating_add(size) > max_bytes) {
+                over_budget = true;
+                self.conn.execute("DELETE FROM clipboard_history WHERE id = ?1", params![id])?;
+                removed.push(path);
+            } else {
+                total = total.saturating_add(size);
+                kept += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn clipboard_counts(&self) -> Result<(usize, usize)> {
         let total: i64 =
             self.conn.query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))?;
@@ -246,15 +410,76 @@ impl Storage {
 
     pub fn list_clipboard(&self, limit: usize) -> Result<Vec<ClipboardEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at
+            "SELECT id, hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app
              FROM clipboard_history ORDER BY pinned DESC, last_copied_at DESC, id DESC LIMIT ?1",
         )?;
         Ok(stmt.query_map(params![limit as i64], map_clip)?.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn search_clipboard(&self, query: &str, limit: usize) -> Result<Vec<ClipboardEntry>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.list_clipboard(limit);
+        }
+        let pattern = format!("%{}%", escape_sql_like(trimmed));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app
+             FROM clipboard_history
+             WHERE LOWER(preview_text) LIKE LOWER(?1) ESCAPE '\\'
+                OR LOWER(COALESCE(text_content, '')) LIKE LOWER(?1) ESCAPE '\\'
+                OR LOWER(COALESCE(source_app, '')) LIKE LOWER(?1) ESCAPE '\\'
+             ORDER BY pinned DESC, last_copied_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        Ok(stmt
+            .query_map(params![pattern, limit as i64], map_clip)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn cleanup_orphaned_clipboard_images(&self, dir: &Path) -> Result<usize> {
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT image_path FROM clipboard_history WHERE image_path IS NOT NULL")?;
+        let referenced: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|res| res.ok())
+            .filter_map(|p| {
+                Path::new(&p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
+            .collect();
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_png = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if !is_png {
+                continue;
+            }
+            let name_lower = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !referenced.contains(&name_lower) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn get_clipboard(&self, id: i64) -> Result<Option<ClipboardEntry>> {
         Ok(self.conn.query_row(
-            "SELECT id, hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at
+            "SELECT id, hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app
              FROM clipboard_history WHERE id = ?1",
             params![id],
             map_clip,
@@ -397,11 +622,25 @@ impl Storage {
     }
 }
 
+fn escape_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn map_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
     Ok(ClipboardEntry {
         id: r.get(0)?, hash: r.get(1)?, kind: r.get(2)?, text_content: r.get(3)?,
         image_path: r.get(4)?, preview_text: r.get(5)?, pinned: r.get::<_, i64>(6)? != 0,
-        created_at: r.get(7)?, last_copied_at: r.get(8)?,
+        created_at: r.get(7)?, last_copied_at: r.get(8)?, source_app: r.get(9)?,
     })
 }
 
@@ -487,5 +726,251 @@ mod tests {
         let cleared_imgs = s.clear_clipboard_history().unwrap();
         assert_eq!(cleared_imgs, vec!["pin.png".to_string()]);
         assert!(s.list_clipboard(20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clipboard_source_app_migration_files_search_touch_and_orphan_cleanup() {
+        let dir = std::env::temp_dir().join(format!("wincast_clip_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("legacy.db");
+
+        // Create legacy table without source_app column.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clipboard_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                    text_content TEXT, image_path TEXT, preview_text TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_copied_at INTEGER NOT NULL
+                );
+                INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at)
+                VALUES ('legacy1', 'text', 'old value', NULL, 'old value', 0, 100, 100);",
+            )
+            .unwrap();
+        }
+
+        // Opening Storage should migrate cleanly and preserve existing rows.
+        let s = Storage::open(&db).unwrap();
+        let migrated = s.list_clipboard(10).unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].source_app, None);
+
+        // Upsert text, image, and files with source_app.
+        let (t_id, _) = s
+            .upsert_clipboard_text_with_source("100% pure_rust snippet", Some("Code"), 50)
+            .unwrap();
+        assert_eq!(s.get_clipboard(t_id).unwrap().unwrap().source_app.as_deref(), Some("Code"));
+
+        let keep_png = dir.join("keep.png");
+        let orphan_png = dir.join("orphan.png");
+        let note_txt = dir.join("readme.txt");
+        std::fs::write(&keep_png, b"png").unwrap();
+        std::fs::write(&orphan_png, b"png").unwrap();
+        std::fs::write(&note_txt, b"txt").unwrap();
+
+        let (img_id, _) = s
+            .upsert_clipboard_image_with_source(
+                "img_h1",
+                &keep_png.to_string_lossy(),
+                "Image 100x100",
+                Some("SnippingTool"),
+                50,
+            )
+            .unwrap();
+        assert_eq!(
+            s.get_clipboard(img_id).unwrap().unwrap().source_app.as_deref(),
+            Some("SnippingTool")
+        );
+
+        let (f1_id, _) = s
+            .upsert_clipboard_files_with_source(
+                "files_h1",
+                &[PathBuf::from(r"C:\Docs\report.pdf")],
+                Some("Explorer"),
+                50,
+            )
+            .unwrap();
+        let f1 = s.get_clipboard(f1_id).unwrap().unwrap();
+        assert_eq!(f1.kind, "files");
+        assert_eq!(f1.preview_text, "report.pdf");
+        assert_eq!(f1.text_content.as_deref(), Some(r"C:\Docs\report.pdf"));
+
+        let (f2_id, _) = s
+            .upsert_clipboard_files_with_source(
+                "files_h2",
+                &[
+                    PathBuf::from(r"C:\Docs\a.txt"),
+                    PathBuf::from(r"C:\Docs\b.txt"),
+                    PathBuf::from(r"C:\Docs\c.txt"),
+                ],
+                Some("Explorer"),
+                50,
+            )
+            .unwrap();
+        let f2 = s.get_clipboard(f2_id).unwrap().unwrap();
+        assert_eq!(f2.preview_text, "a.txt (+2 more)");
+
+        // Touch bumps last_copied_at.
+        let legacy_id = migrated[0].id;
+        s.touch_clipboard_entry(legacy_id).unwrap();
+        assert!(s.get_clipboard(legacy_id).unwrap().unwrap().last_copied_at > 100);
+
+        // SQLite search_clipboard matches text, source_app, and escapes % / _.
+        assert_eq!(s.search_clipboard("", 50).unwrap().len(), 5);
+        let by_app = s.search_clipboard("snippingtool", 50).unwrap();
+        assert_eq!(by_app.len(), 1);
+        assert_eq!(by_app[0].id, img_id);
+        let escaped = s.search_clipboard("100% pure_rust", 50).unwrap();
+        assert_eq!(escaped.len(), 1);
+        assert_eq!(escaped[0].id, t_id);
+        assert!(s.search_clipboard("100X pureXrust", 50).unwrap().is_empty());
+
+        // Orphan image cleanup deletes only unreferenced .png files.
+        let removed = s.cleanup_orphaned_clipboard_images(&dir).unwrap();
+        assert_eq!(removed, 1);
+        assert!(keep_png.exists());
+        assert!(!orphan_png.exists());
+        assert!(note_txt.exists());
+
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_expired_clipboard_at_respects_ttl_and_pins() {
+        let s = Storage::open_in_memory().unwrap();
+        let now = 1_700_000_000i64;
+        let day = 86_400i64;
+
+        let (old_text_id, _) = s.upsert_clipboard_text_at("old text", now - 40 * day).unwrap();
+        let (recent_text_id, _) = s.upsert_clipboard_text_at("recent text", now - 5 * day).unwrap();
+        let (old_pinned_id, _) = s.upsert_clipboard_text_at("old pinned", now - 90 * day).unwrap();
+        assert!(s.toggle_clipboard_pin(old_pinned_id).unwrap());
+
+        // Insert an old unpinned image and a recent unpinned image with explicit timestamps.
+        let (old_img_id, _) = s
+            .upsert_clipboard_image("img_old", "old_expired.png", "Old img")
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE clipboard_history SET last_copied_at = ?1 WHERE id = ?2",
+                params![now - 31 * day, old_img_id],
+            )
+            .unwrap();
+        let (recent_img_id, _) = s
+            .upsert_clipboard_image("img_new", "recent.png", "Recent img")
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE clipboard_history SET last_copied_at = ?1 WHERE id = ?2",
+                params![now - 10 * day, recent_img_id],
+            )
+            .unwrap();
+
+        // retention_days == 0 disables expiration.
+        assert!(s.prune_expired_clipboard_at(0, now).unwrap().is_empty());
+        assert_eq!(s.list_clipboard(20).unwrap().len(), 5);
+
+        let pruned_paths = s.prune_expired_clipboard_at(30, now).unwrap();
+        assert_eq!(pruned_paths, vec!["old_expired.png".to_string()]);
+        assert!(s.get_clipboard(old_text_id).unwrap().is_none());
+        assert!(s.get_clipboard(old_img_id).unwrap().is_none());
+        assert!(s.get_clipboard(recent_text_id).unwrap().is_some());
+        assert!(s.get_clipboard(recent_img_id).unwrap().is_some());
+        assert!(s.get_clipboard(old_pinned_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_clipboard_images_to_budget_prunes_oldest_unpinned_only() {
+        let dir = std::env::temp_dir().join(format!("wincast_img_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_pinned = dir.join("pinned.png");
+        let p1 = dir.join("img1_oldest.png");
+        let p2 = dir.join("img2_mid.png");
+        let p3 = dir.join("img3_newest.png");
+        std::fs::write(&p_pinned, vec![0u8; 500]).unwrap();
+        std::fs::write(&p1, vec![1u8; 400]).unwrap();
+        std::fs::write(&p2, vec![2u8; 400]).unwrap();
+        std::fs::write(&p3, vec![3u8; 400]).unwrap();
+
+        let s = Storage::open_in_memory().unwrap();
+        let (pin_id, _) = s
+            .upsert_clipboard_image("hp", &p_pinned.to_string_lossy(), "Pinned")
+            .unwrap();
+        assert!(s.toggle_clipboard_pin(pin_id).unwrap());
+
+        let (id1, _) = s
+            .upsert_clipboard_image("h1", &p1.to_string_lossy(), "Img 1")
+            .unwrap();
+        let (id2, _) = s
+            .upsert_clipboard_image("h2", &p2.to_string_lossy(), "Img 2")
+            .unwrap();
+        let (id3, _) = s
+            .upsert_clipboard_image("h3", &p3.to_string_lossy(), "Img 3")
+            .unwrap();
+        s.conn
+            .execute("UPDATE clipboard_history SET last_copied_at = 100 WHERE id = ?1", params![id1])
+            .unwrap();
+        s.conn
+            .execute("UPDATE clipboard_history SET last_copied_at = 200 WHERE id = ?1", params![id2])
+            .unwrap();
+        s.conn
+            .execute("UPDATE clipboard_history SET last_copied_at = 300 WHERE id = ?1", params![id3])
+            .unwrap();
+
+        // max_bytes == 0 disables pruning.
+        assert!(s.prune_clipboard_images_to_budget(0).unwrap().is_empty());
+
+        // Budget 900 bytes keeps newest two unpinned images (400 + 400 = 800 <= 900) and prunes oldest (img1).
+        let removed = s.prune_clipboard_images_to_budget(900).unwrap();
+        assert_eq!(removed, vec![p1.to_string_lossy().into_owned()]);
+        assert!(s.get_clipboard(id1).unwrap().is_none());
+        assert!(s.get_clipboard(id2).unwrap().is_some());
+        assert!(s.get_clipboard(id3).unwrap().is_some());
+        assert!(s.get_clipboard(pin_id).unwrap().is_some());
+
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_vacuum_incremental_and_reclaim_space() {
+        let dir = std::env::temp_dir().join(format!("wincast_vacuum_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // New database gets auto_vacuum = 2 (INCREMENTAL).
+        let fresh_db = dir.join("fresh.db");
+        let fresh = Storage::open(&fresh_db).unwrap();
+        let av_fresh: i64 = fresh.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(av_fresh, 2);
+        fresh.reclaim_space().unwrap();
+        drop(fresh);
+
+        // Existing legacy database with auto_vacuum = 0 (NONE) is upgraded to 2 (INCREMENTAL).
+        let legacy_db = dir.join("legacy.db");
+        {
+            let conn = Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO settings (key, value) VALUES ('k', 'v');",
+            )
+            .unwrap();
+            let av_before: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+            assert_eq!(av_before, 0);
+        }
+
+        let upgraded = Storage::open(&legacy_db).unwrap();
+        let av_after: i64 = upgraded.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(av_after, 2);
+        upgraded.reclaim_space().unwrap();
+        assert_eq!(upgraded.get_setting("k").unwrap().as_deref(), Some("v"));
+
+        drop(upgraded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

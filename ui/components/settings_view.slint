@@ -308,10 +308,15 @@ export component SettingsView inherits Rectangle {
     in property <string> pending_hotkey_title: "";
     in-out property <string> pending_alias_item_id: "";
     in-out property <string> pending_alias_title: "";
+    in-out property <bool> clipboard_bump_on_paste: true;
+    in property <string> clipboard_excluded_apps: "";
+    in-out property <int> clipboard_retention_days: 30;
+    in-out property <int> clipboard_max_image_mb: 250;
 
     // Local draft inputs so typing doesn't commit partial text on every keystroke
     private property <string> draft_indexed_folders: "";
     private property <string> draft_excluded_folders: "";
+    private property <string> draft_clipboard_excluded_apps: "";
     private property <string> draft_ai_model: "";
     private property <string> draft_ai_base_url: "";
     private property <string> draft_ai_system_prompt: "";
@@ -319,6 +324,10 @@ export component SettingsView inherits Rectangle {
 
     callback back_clicked();
     callback state_changed(UiSettingsState);
+    callback toggle_clipboard_bump(bool);
+    callback save_clipboard_excluded_apps(string);
+    callback set_clipboard_retention_days(int);
+    callback set_clipboard_max_image_mb(int);
     callback reset_keybind(string);
     callback remove_favorite(string);
     callback remove_global_hotkey(string);
@@ -353,6 +362,7 @@ export component SettingsView inherits Rectangle {
     public function sync_drafts() {
         root.draft_indexed_folders = root.state.indexed_folders;
         root.draft_excluded_folders = root.state.excluded_folders;
+        root.draft_clipboard_excluded_apps = root.clipboard_excluded_apps;
         root.draft_ai_model = root.state.ai_model;
         root.draft_ai_base_url = root.state.ai_base_url;
         root.draft_ai_system_prompt = root.state.ai_system_prompt;
@@ -808,6 +818,136 @@ export component SettingsView inherits Rectangle {
                                             clicked => { root.state.clipboard_max_items = 1000; root.state_changed(root.state); }
                                         }
                                     }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Auto-Expire Unpinned";
+                                subtitle: "Automatically remove unpinned clipboard entries older than this";
+
+                                Rectangle {
+                                    width: 212px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "7d";
+                                            active: root.clipboard_retention_days == 7;
+                                            clicked => { root.clipboard_retention_days = 7; root.set_clipboard_retention_days(7); }
+                                        }
+                                        SegmentedChip {
+                                            label: "30d";
+                                            active: root.clipboard_retention_days == 30;
+                                            clicked => { root.clipboard_retention_days = 30; root.set_clipboard_retention_days(30); }
+                                        }
+                                        SegmentedChip {
+                                            label: "90d";
+                                            active: root.clipboard_retention_days == 90;
+                                            clicked => { root.clipboard_retention_days = 90; root.set_clipboard_retention_days(90); }
+                                        }
+                                        SegmentedChip {
+                                            label: "Never";
+                                            active: root.clipboard_retention_days == 0;
+                                            clicked => { root.clipboard_retention_days = 0; root.set_clipboard_retention_days(0); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Max Image Cache";
+                                subtitle: "Prune oldest unpinned screenshots when disk cache exceeds this cap";
+
+                                Rectangle {
+                                    width: 244px;
+                                    height: 28px;
+                                    border-radius: Theme.radius_pill;
+                                    background: Theme.surface_input;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        SegmentedChip {
+                                            label: "100 MB";
+                                            active: root.clipboard_max_image_mb == 100;
+                                            clicked => { root.clipboard_max_image_mb = 100; root.set_clipboard_max_image_mb(100); }
+                                        }
+                                        SegmentedChip {
+                                            label: "250 MB";
+                                            active: root.clipboard_max_image_mb == 250;
+                                            clicked => { root.clipboard_max_image_mb = 250; root.set_clipboard_max_image_mb(250); }
+                                        }
+                                        SegmentedChip {
+                                            label: "500 MB";
+                                            active: root.clipboard_max_image_mb == 500;
+                                            clicked => { root.clipboard_max_image_mb = 500; root.set_clipboard_max_image_mb(500); }
+                                        }
+                                        SegmentedChip {
+                                            label: "1 GB";
+                                            active: root.clipboard_max_image_mb == 1024;
+                                            clicked => { root.clipboard_max_image_mb = 1024; root.set_clipboard_max_image_mb(1024); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsRow {
+                                title: "Move Pasted Items to Top";
+                                subtitle: "Bump clipboard entries to the top of history when pasted";
+
+                                SettingsToggle {
+                                    checked: root.clipboard_bump_on_paste;
+                                    toggled(v) => { root.clipboard_bump_on_paste = v; root.toggle_clipboard_bump(v); }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.divider; }
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: stretch;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: "Excluded Apps";
+                                            font-family: Theme.font_sans;
+                                            font-size: 12.5px;
+                                            font-weight: 500;
+                                            color: Theme.text_primary;
+                                        }
+
+                                        Text {
+                                            text: "Ignore copies from these apps (comma-separated process names)";
+                                            font-family: Theme.font_sans;
+                                            font-size: 11px;
+                                            color: Theme.text_muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    SettingsButton {
+                                        label: "Save";
+                                        clicked => { root.save_clipboard_excluded_apps(root.draft_clipboard_excluded_apps); }
+                                    }
+                                }
+
+                                SettingsInput {
+                                    text <=> root.draft_clipboard_excluded_apps;
+                                    placeholder: "KeePass, 1Password, Bitwarden";
                                 }
                             }
                         }

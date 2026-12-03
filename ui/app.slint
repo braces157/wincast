@@ -118,6 +118,10 @@ export component AppWindow inherits Window {
     in property <string> pending_hotkey_title: "";
     in-out property <string> pending_alias_item_id: "";
     in-out property <string> pending_alias_title: "";
+    in-out property <bool> settings_clipboard_bump_on_paste: true;
+    in property <string> settings_clipboard_excluded_apps: "";
+    in-out property <int> settings_clipboard_retention_days: 30;
+    in-out property <int> settings_clipboard_max_image_mb: 250;
 
     private property <bool> is_simple_collapsed: root.simple_mode
         && !root.settings_open
@@ -147,6 +151,7 @@ export component AppWindow inherits Window {
     callback tab_pressed();
     callback cycle_file_filter();
     callback clipboard_filter_selected(int);
+    callback cycle_clipboard_filter(bool);
     callback copy_preview_clicked();
     callback preview_chip_clicked(string, string);
     callback launch_dock_item(int);
@@ -167,6 +172,10 @@ export component AppWindow inherits Window {
     callback toggle_settings();
     callback open_settings();
     callback settings_changed(UiSettingsState);
+    callback settings_toggle_clipboard_bump(bool);
+    callback settings_save_clipboard_excluded_apps(string);
+    callback settings_set_clipboard_retention_days(int);
+    callback settings_set_clipboard_max_image_mb(int);
     callback settings_record_keybind(string, string);
     callback settings_reset_keybind(string);
     callback settings_remove_favorite(string);
@@ -379,6 +388,16 @@ export component AppWindow inherits Window {
                 } else {
                     root.back_clicked();
                 }
+                return accept;
+            }
+            if ((event.text == Key.Tab || event.text == Key.Backtab)
+                && !event.modifiers.control
+                && !event.modifiers.alt
+                && !root.action_panel_open
+                && root.mode_label == "Clipboard")
+            {
+                let forward = !(event.modifiers.shift || event.text == Key.Backtab);
+                root.cycle_clipboard_filter(forward);
                 return accept;
             }
             if (event.text == Key.Tab) {
@@ -620,8 +639,16 @@ export component AppWindow inherits Window {
                 pending_hotkey_title: root.pending_hotkey_title;
                 pending_alias_item_id <=> root.pending_alias_item_id;
                 pending_alias_title <=> root.pending_alias_title;
+                clipboard_bump_on_paste <=> root.settings_clipboard_bump_on_paste;
+                clipboard_excluded_apps: root.settings_clipboard_excluded_apps;
+                clipboard_retention_days <=> root.settings_clipboard_retention_days;
+                clipboard_max_image_mb <=> root.settings_clipboard_max_image_mb;
                 back_clicked => { root.toggle_settings(); }
                 state_changed(s) => { root.settings_changed(s); }
+                toggle_clipboard_bump(v) => { root.settings_toggle_clipboard_bump(v); }
+                save_clipboard_excluded_apps(s) => { root.settings_save_clipboard_excluded_apps(s); }
+                set_clipboard_retention_days(d) => { root.settings_set_clipboard_retention_days(d); }
+                set_clipboard_max_image_mb(mb) => { root.settings_set_clipboard_max_image_mb(mb); }
                 reset_keybind(id) => { root.settings_reset_keybind(id); }
                 remove_favorite(id) => { root.settings_remove_favorite(id); }
                 remove_global_hotkey(id) => { root.settings_remove_global_hotkey(id); }

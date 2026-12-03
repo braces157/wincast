@@ -10,18 +10,19 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::BOOL;
 
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
     ViewMode,
 };
+use crate::platform::launch::{LaunchOptions, shell_execute_on_monitor};
 use crate::providers::Provider;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
@@ -75,7 +76,7 @@ impl AppsProvider {
         })
     }
 
-    pub fn toggle_or_launch(&self, app_id: &str) -> Result<ExecOutcome> {
+    pub fn toggle_or_launch(&self, app_id: &str, target_monitor: isize) -> Result<ExecOutcome> {
         let entry = self.entries.read().ok()
             .and_then(|list| list.iter().find(|e| e.id == app_id).cloned())
             .ok_or_else(|| anyhow!("App not found: {app_id}"))?;
@@ -90,7 +91,7 @@ impl AppsProvider {
             }
             return Ok(ExecOutcome::Hide);
         }
-        launch_target(&entry.target, false)?;
+        launch_target(&entry.target, false, target_monitor)?;
         Ok(ExecOutcome::Hide)
     }
 
@@ -145,7 +146,7 @@ impl Provider for AppsProvider {
         results
     }
 
-    fn execute(&self, item_id: &str, action_id: &str, _env: &ExecEnv) -> Result<ExecOutcome> {
+    fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         if item_id == "apps:refresh" {
             return Ok(ExecOutcome::Toast(format!("Indexed {} applications", self.refresh_now())));
         }
@@ -153,10 +154,10 @@ impl Provider for AppsProvider {
             .and_then(|list| list.iter().find(|e| e.id == item_id).cloned())
             .ok_or_else(|| anyhow!("Application entry not found"))?;
         match action_id {
-            "" | "open" => { launch_target(&entry.target, false)?; Ok(ExecOutcome::Hide) }
-            "run_admin" => { launch_target(&entry.target, true)?; Ok(ExecOutcome::Hide) }
+            "" | "open" => { launch_target(&entry.target, false, env.target_monitor)?; Ok(ExecOutcome::Hide) }
+            "run_admin" => { launch_target(&entry.target, true, env.target_monitor)?; Ok(ExecOutcome::Hide) }
             "reveal" => match &entry.target {
-                AppLaunchTarget::FilePath(p) => { reveal_in_explorer(p)?; Ok(ExecOutcome::Hide) }
+                AppLaunchTarget::FilePath(p) => { reveal_in_explorer(p, env.target_monitor)?; Ok(ExecOutcome::Hide) }
                 AppLaunchTarget::AppsFolderAumid(_) => Ok(ExecOutcome::Toast("Store apps cannot be revealed in Explorer".into())),
             },
             "copy_path" => {
@@ -312,36 +313,36 @@ unsafe fn shell_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> 
     text.map(|s| s.trim().to_string())
 }
 
-fn launch_target(target: &AppLaunchTarget, run_as_admin: bool) -> Result<()> {
-    let verb = if run_as_admin { w!("runas") } else { w!("open") };
+fn launch_target(target: &AppLaunchTarget, run_as_admin: bool, target_monitor: isize) -> Result<()> {
+    let verb = if run_as_admin { "runas" } else { "open" };
     let (file, dir) = match target {
         AppLaunchTarget::FilePath(p) => (
-            to_wide(&p.to_string_lossy()),
-            p.parent().map(|d| to_wide(&d.to_string_lossy())),
+            p.to_string_lossy().into_owned(),
+            p.parent().map(|d| d.to_string_lossy().into_owned()),
         ),
-        AppLaunchTarget::AppsFolderAumid(a) => (to_wide(&format!("shell:AppsFolder\\{a}")), None),
+        AppLaunchTarget::AppsFolderAumid(a) => (format!("shell:AppsFolder\\{a}"), None),
     };
-    let dir_ptr = dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null());
-    let inst = unsafe {
-        ShellExecuteW(None, verb, PCWSTR(file.as_ptr()), PCWSTR::null(), dir_ptr, SW_SHOWNORMAL)
-    };
-    if (inst.0 as isize) <= 32 {
-        return Err(anyhow!("Failed to launch target"));
-    }
-    Ok(())
+    shell_execute_on_monitor(LaunchOptions {
+        verb,
+        file: &file,
+        args: None,
+        dir: dir.as_deref(),
+        target_monitor,
+        follow_new_window: true,
+    })
 }
 
-fn reveal_in_explorer(path: &Path) -> Result<()> {
-    let arg = to_wide(&format!("/select,\"{}\"", path.display()));
-    let inst = unsafe {
-        ShellExecuteW(
-            None, w!("open"), w!("explorer.exe"), PCWSTR(arg.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL,
-        )
-    };
-    if (inst.0 as isize) <= 32 {
-        return Err(anyhow!("Failed to reveal in Explorer")).with_context(|| path.display().to_string());
-    }
-    Ok(())
+fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
+    let arg = format!("/select,\"{}\"", path.display());
+    shell_execute_on_monitor(LaunchOptions {
+        verb: "open",
+        file: "explorer.exe",
+        args: Some(&arg),
+        dir: None,
+        target_monitor,
+        follow_new_window: true,
+    })
+    .with_context(|| path.display().to_string())
 }
 
 fn find_window_for_app(app_name: &str) -> Option<HWND> {
@@ -376,8 +377,4 @@ fn match_score(query: &str, name: &str, keywords: &[String]) -> Option<i64> {
         return Some(400);
     }
     keywords.iter().any(|k| k.contains(query)).then_some(300)
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

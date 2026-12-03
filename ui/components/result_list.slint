@@ -120,6 +120,7 @@ export component ResultList inherits Rectangle {
                 FilterPill { label: "Images"; active: root.clipboard_filter == 2; clicked => { root.clipboard_filter_selected(2); } }
                 FilterPill { label: "Colors"; active: root.clipboard_filter == 3; clicked => { root.clipboard_filter_selected(3); } }
                 FilterPill { label: "Links"; active: root.clipboard_filter == 4; clicked => { root.clipboard_filter_selected(4); } }
+                FilterPill { label: "Files"; active: root.clipboard_filter == 5; clicked => { root.clipboard_filter_selected(5); } }
             }
 
             Rectangle {

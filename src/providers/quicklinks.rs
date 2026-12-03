@@ -1,15 +1,13 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
 
 use crate::core::storage::{Quicklink, Snippet, Storage, expand_quicklink, expand_snippet};
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
     ViewMode,
 };
+use crate::platform::launch::open_on_monitor;
 use crate::platform::paste::read_clipboard_text;
 use crate::providers::Provider;
 
@@ -138,7 +136,7 @@ impl Provider for QuicklinksSnippetsProvider {
             let target = expand_quicklink(&ql.template, arg);
             return match action_id {
                 "" | "open" => {
-                    shell_open(&target)?;
+                    open_on_monitor(&target, env.target_monitor)?;
                     Ok(ExecOutcome::Hide)
                 }
                 "copy_url" => Ok(ExecOutcome::CopyAndToast {
@@ -322,24 +320,6 @@ fn one_line(s: &str) -> String {
         out.push('…');
     }
     out
-}
-
-fn shell_open(target: &str) -> Result<()> {
-    let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let inst = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (inst.0 as isize) <= 32 {
-        return Err(anyhow!("Failed to open quicklink: {target}"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

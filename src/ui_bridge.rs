@@ -267,7 +267,8 @@ pub fn handle_launch_dock_item(
     let Some(win) = win_weak.upgrade() else { return };
     let target = ui.borrow().dock_targets.get(idx).cloned();
     let Some((item_id, provider_id)) = target else { return };
-    let env = ExecEnv::new(rt.host.previous_hwnd(), Arc::clone(&rt.storage), Storage::data_dir());
+    let env = ExecEnv::new(rt.host.previous_hwnd(), Arc::clone(&rt.storage), Storage::data_dir())
+        .with_target_monitor(rt.host.active_monitor());
     match rt.engine.execute(provider_id, &item_id, "", &env) {
         Ok(outcome) => handle_outcome(rt, ui, win_weak, &win, outcome),
         Err(err) => show_toast(ui, win_weak, &win, &format!("Error: {err}"), true),
@@ -282,6 +283,21 @@ pub fn handle_clipboard_filter_selected(
 ) {
     let next = ClipboardFilter::from_index(filter_idx);
     rt.engine.update_prefs(|p| p.clipboard_filter = next);
+    win.set_clipboard_filter(next.as_index());
+    submit_query(rt, ui, win, win.get_query().to_string());
+}
+
+pub fn handle_cycle_clipboard_filter(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win: &AppWindow,
+    forward: bool,
+) {
+    let mut next = ClipboardFilter::All;
+    rt.engine.update_prefs(|p| {
+        p.clipboard_filter = p.clipboard_filter.cycle(forward);
+        next = p.clipboard_filter;
+    });
     win.set_clipboard_filter(next.as_index());
     submit_query(rt, ui, win, win.get_query().to_string());
 }
