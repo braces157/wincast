@@ -107,6 +107,72 @@ pub fn compensate_frame_insets(target: Rect, insets: FrameInsets) -> Rect {
     )
 }
 
+pub fn monitor_count() -> usize {
+    enumerate_monitors().len()
+}
+
+pub fn move_window_to_monitor(target_hwnd: isize, target_monitor: isize) -> Result<SnapOutcome> {
+    if target_hwnd == 0 || target_monitor == 0 {
+        return Ok(SnapOutcome::NoTarget);
+    }
+    let hwnd = HWND(target_hwnd as *mut c_void);
+    // SAFETY: `IsWindow` safely validates any HWND value.
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Ok(SnapOutcome::NoTarget);
+    }
+    if !is_current_process_elevated() && is_window_elevated(target_hwnd) {
+        return Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()));
+    }
+
+    // SAFETY: `MonitorFromWindow` accepts any HWND and returns a valid HMONITOR.
+    let current_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if current_mon.0 as isize == target_monitor {
+        return Ok(SnapOutcome::Snapped);
+    }
+
+    let src_work = monitor_work_rect(current_mon);
+    let dst_mon = HMONITOR(target_monitor as *mut c_void);
+    let dst_work = monitor_work_rect(dst_mon);
+
+    // SAFETY: `IsZoomed` and `ShowWindow` operate on a validated window handle.
+    let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    if was_maximized {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+
+    let insets = query_frame_insets(hwnd);
+    let desired = if was_maximized {
+        dst_work
+    } else {
+        transfer_rect_to_monitor(query_visible_rect(hwnd).unwrap_or(src_work), src_work, dst_work)
+    };
+    let adj = compensate_frame_insets(desired, insets);
+
+    // SAFETY: `SetWindowPos` repositions a validated non-elevated window within `dst_work`.
+    let res = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            adj.left,
+            adj.top,
+            adj.width(),
+            adj.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if let Err(err) = res {
+        if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+            return Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()));
+        }
+        return Err(err.into());
+    }
+    if was_maximized {
+        // SAFETY: Re-maximize onto the destination monitor after repositioning.
+        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+    }
+    Ok(SnapOutcome::Snapped)
+}
+
 pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome> {
     if target_hwnd == 0 {
         return Ok(SnapOutcome::NoTarget);
@@ -301,5 +367,24 @@ mod tests {
 
         let adj_150 = compensate_frame_insets(target, FrameInsets { left: 11, top: 0, right: 11, bottom: 11 });
         assert_eq!(adj_150, Rect::new(-11, 0, 971, 1051));
+    }
+
+    #[test]
+    fn transfer_rect_to_monitor_preserves_bounds_across_different_monitors() {
+        let src = Rect::new(1920, 0, 3840, 1040);
+        let dst = Rect::new(0, 0, 1280, 720);
+        let win = Rect::new(2120, 100, 3520, 1000); // 1400x900 on larger secondary monitor
+
+        let moved = transfer_rect_to_monitor(win, src, dst);
+        assert!(moved.left >= dst.left && moved.right <= dst.right);
+        assert!(moved.top >= dst.top && moved.bottom <= dst.bottom);
+        assert_eq!(moved.width(), 1280);
+        assert_eq!(moved.height(), 720);
+
+        let left_dst = Rect::new(-1920, 0, 0, 1040);
+        let small = Rect::new(2220, 150, 3020, 750); // 800x600
+        let moved_left = transfer_rect_to_monitor(small, src, left_dst);
+        assert!(moved_left.left >= left_dst.left && moved_left.right <= left_dst.right);
+        assert_eq!((moved_left.width(), moved_left.height()), (800, 600));
     }
 }

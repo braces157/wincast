@@ -1,33 +1,40 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Result, anyhow};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F24, VK_SPACE,
 };
+use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE,
-    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
+    WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::platform::icons::dibv5_to_png;
+use crate::platform::icons::{dib_to_png, dibv5_to_png};
 use crate::platform::window_host::system_uses_dark_mode;
 
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
@@ -38,6 +45,7 @@ const CLIPBOARD_DEBOUNCE_MS: u32 = 80;
 const MAX_CLIPBOARD_RETRIES: u8 = 2;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CLIPBOARD_FILES_BYTES: usize = 2 * 1024 * 1024;
 
 static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -52,8 +60,9 @@ pub enum PlatformEvent {
     ShowLauncher,
     HotkeyTriggered { id: i32 },
     HotkeyError(String),
-    ClipboardText { hash: String, text: String },
-    ClipboardImage { hash: String, png_bytes: Vec<u8>, width: u32, height: u32 },
+    ClipboardText { hash: String, text: String, source_app: Option<String> },
+    ClipboardImage { hash: String, png_bytes: Vec<u8>, width: u32, height: u32, source_app: Option<String> },
+    ClipboardFiles { hash: String, paths: Vec<PathBuf>, source_app: Option<String> },
     TrayOpen,
     TraySettings,
     TrayQuit,
@@ -427,29 +436,78 @@ enum ClipboardReadError {
 }
 
 enum RawClipboardData {
-    Utf16Text(Vec<u8>),
-    Png(Vec<u8>),
-    DibV5(Vec<u8>),
+    Files { bytes: Vec<u8>, source_app: Option<String> },
+    Utf16Text { bytes: Vec<u8>, source_app: Option<String> },
+    Png { bytes: Vec<u8>, source_app: Option<String> },
+    DibV5 { bytes: Vec<u8>, source_app: Option<String> },
+    Dib { bytes: Vec<u8>, source_app: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardFormatChoice {
+    Files,
     Text,
     Png,
     DibV5,
+    Dib,
+}
+
+fn is_empty_or_single_line_url_or_path(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let lower = unquoted.to_ascii_lowercase();
+    let is_url = (lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("data:")
+        || lower.starts_with("ftp://"))
+        && !unquoted.chars().any(char::is_whitespace);
+    if is_url {
+        return true;
+    }
+    let bytes = unquoted.as_bytes();
+    let is_drive_path = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc_path = unquoted.starts_with(r"\\");
+    is_drive_path || is_unc_path
 }
 
 fn choose_clipboard_format(
+    has_files: bool,
     has_text: bool,
     has_png: bool,
     has_dibv5: bool,
+    has_dib: bool,
+    peeked_text: Option<&str>,
 ) -> Option<ClipboardFormatChoice> {
+    if has_files {
+        return Some(ClipboardFormatChoice::Files);
+    }
+    if has_text && has_png {
+        if peeked_text.is_some_and(is_empty_or_single_line_url_or_path) {
+            return Some(ClipboardFormatChoice::Png);
+        }
+        return Some(ClipboardFormatChoice::Text);
+    }
     if has_text {
         Some(ClipboardFormatChoice::Text)
     } else if has_png {
         Some(ClipboardFormatChoice::Png)
     } else if has_dibv5 {
         Some(ClipboardFormatChoice::DibV5)
+    } else if has_dib {
+        Some(ClipboardFormatChoice::Dib)
     } else {
         None
     }
@@ -496,30 +554,66 @@ fn snapshot_clipboard(
         return Ok(None);
     }
 
+    let source_app = resolve_clipboard_source_app();
+    let has_files = is_format_present(CF_HDROP.0 as u32);
     let has_text = is_format_present(CF_UNICODETEXT.0 as u32);
     let has_png = fmts.png != 0 && is_format_present(fmts.png);
     let has_dibv5 = is_format_present(CF_DIBV5.0 as u32);
+    let has_dib = is_format_present(CF_DIB.0 as u32);
 
-    match choose_clipboard_format(has_text, has_png, has_dibv5) {
+    let (peeked_raw, peeked_str) = if !has_files && has_text && has_png {
+        let raw = read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES);
+        let decoded = raw.as_deref().map(decode_utf16_string).unwrap_or_default();
+        (raw, Some(decoded))
+    } else {
+        (None, None)
+    };
+
+    match choose_clipboard_format(
+        has_files,
+        has_text,
+        has_png,
+        has_dibv5,
+        has_dib,
+        peeked_str.as_deref(),
+    ) {
+        Some(ClipboardFormatChoice::Files) => Ok(
+            read_clipboard_bytes(CF_HDROP.0 as u32, MAX_CLIPBOARD_FILES_BYTES)
+                .map(|bytes| RawClipboardData::Files { bytes, source_app }),
+        ),
         Some(ClipboardFormatChoice::Text) => {
-            if let Some(raw) =
-                read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES)
+            if let Some(bytes) = peeked_raw
+                .or_else(|| read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES))
             {
-                return Ok(Some(RawClipboardData::Utf16Text(raw)));
+                return Ok(Some(RawClipboardData::Utf16Text { bytes, source_app }));
             }
             if has_png
                 && let Some(bytes) = read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES)
             {
-                return Ok(Some(RawClipboardData::Png(bytes)));
+                return Ok(Some(RawClipboardData::Png { bytes, source_app }));
             }
             Ok(None)
         }
-        Some(ClipboardFormatChoice::Png) => {
-            Ok(read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES).map(RawClipboardData::Png))
+        Some(ClipboardFormatChoice::Png) => Ok(
+            read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES)
+                .map(|bytes| RawClipboardData::Png { bytes, source_app }),
+        ),
+        Some(ClipboardFormatChoice::DibV5) => {
+            if let Some(bytes) = read_clipboard_bytes(CF_DIBV5.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
+            {
+                return Ok(Some(RawClipboardData::DibV5 { bytes, source_app }));
+            }
+            if has_dib
+                && let Some(bytes) =
+                    read_clipboard_bytes(CF_DIB.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
+            {
+                return Ok(Some(RawClipboardData::Dib { bytes, source_app }));
+            }
+            Ok(None)
         }
-        Some(ClipboardFormatChoice::DibV5) => Ok(
-            read_clipboard_bytes(CF_DIBV5.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
-                .map(RawClipboardData::DibV5),
+        Some(ClipboardFormatChoice::Dib) => Ok(
+            read_clipboard_bytes(CF_DIB.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
+                .map(|bytes| RawClipboardData::Dib { bytes, source_app }),
         ),
         None => Ok(None),
     }
@@ -530,12 +624,17 @@ fn dispatch_clipboard_data(
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
 ) {
     match raw {
-        RawClipboardData::Utf16Text(bytes) => {
-            if let Some(ev) = decode_utf16_clipboard_text(&bytes) {
+        RawClipboardData::Files { bytes, source_app } => {
+            if let Some(ev) = decode_dropfiles_clipboard(&bytes, source_app) {
                 on_event(ev);
             }
         }
-        RawClipboardData::Png(bytes) => {
+        RawClipboardData::Utf16Text { bytes, source_app } => {
+            if let Some(ev) = decode_utf16_clipboard_text(&bytes, source_app) {
+                on_event(ev);
+            }
+        }
+        RawClipboardData::Png { bytes, source_app } => {
             let _ = std::thread::Builder::new().name("wincast-clip-png".into()).spawn(move || {
                 if let Some((width, height)) = probe_png_dimensions(&bytes) {
                     let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -544,22 +643,74 @@ fn dispatch_clipboard_data(
                         png_bytes: bytes,
                         width,
                         height,
+                        source_app,
                     });
                 }
             });
         }
-        RawClipboardData::DibV5(dib) => {
+        RawClipboardData::DibV5 { bytes, source_app } => {
             let _ = std::thread::Builder::new().name("wincast-clip-dib".into()).spawn(move || {
-                if let Some((png_bytes, width, height)) = dibv5_to_png(&dib) {
+                if let Some((png_bytes, width, height)) = dibv5_to_png(&bytes) {
                     let hash = blake3::hash(&png_bytes).to_hex().to_string();
-                    on_event(PlatformEvent::ClipboardImage { hash, png_bytes, width, height });
+                    on_event(PlatformEvent::ClipboardImage {
+                        hash,
+                        png_bytes,
+                        width,
+                        height,
+                        source_app,
+                    });
+                }
+            });
+        }
+        RawClipboardData::Dib { bytes, source_app } => {
+            let _ = std::thread::Builder::new().name("wincast-clip-dib".into()).spawn(move || {
+                if let Some((png_bytes, width, height)) = dib_to_png(&bytes) {
+                    let hash = blake3::hash(&png_bytes).to_hex().to_string();
+                    on_event(PlatformEvent::ClipboardImage {
+                        hash,
+                        png_bytes,
+                        width,
+                        height,
+                        source_app,
+                    });
                 }
             });
         }
     }
 }
 
-fn decode_utf16_clipboard_text(raw: &[u8]) -> Option<PlatformEvent> {
+fn resolve_clipboard_source_app() -> Option<String> {
+    let owner = unsafe { GetClipboardOwner() }.ok().filter(|h| !h.0.is_null());
+    if let Some(app) = owner.and_then(window_process_stem) {
+        return Some(app);
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null() {
+        return window_process_stem(fg);
+    }
+    None
+}
+
+fn window_process_stem(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let res = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    res.ok()?;
+    let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+    let stem = Path::new(&exe_path).file_stem()?.to_string_lossy().into_owned();
+    (!stem.is_empty()).then_some(stem)
+}
+
+fn decode_utf16_string(raw: &[u8]) -> String {
     let units: Vec<u16> = raw
         .as_chunks::<2>()
         .0
@@ -567,12 +718,86 @@ fn decode_utf16_clipboard_text(raw: &[u8]) -> Option<PlatformEvent> {
         .map(|c| u16::from_le_bytes(*c))
         .take_while(|&c| c != 0)
         .collect();
-    let text = String::from_utf16_lossy(&units);
-    if text.is_empty() {
+    String::from_utf16_lossy(&units)
+}
+
+fn decode_utf16_clipboard_text(raw: &[u8], source_app: Option<String>) -> Option<PlatformEvent> {
+    let text = decode_utf16_string(raw);
+    if text.trim().is_empty() {
         return None;
     }
     let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-    Some(PlatformEvent::ClipboardText { hash, text })
+    Some(PlatformEvent::ClipboardText { hash, text, source_app })
+}
+
+fn parse_dropfiles_payload(raw: &[u8]) -> Vec<PathBuf> {
+    if raw.len() < size_of::<DROPFILES>() {
+        return Vec::new();
+    }
+    let p_files = u32::from_le_bytes(raw[0..4].try_into().unwrap_or([0; 4])) as usize;
+    let f_wide = i32::from_le_bytes(raw[16..20].try_into().unwrap_or([0; 4])) != 0;
+    if p_files < size_of::<DROPFILES>() || p_files >= raw.len() {
+        return Vec::new();
+    }
+    let data = &raw[p_files..];
+    let mut paths = Vec::new();
+    if f_wide {
+        let mut current = Vec::new();
+        for chunk in data.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(*chunk);
+            if unit == 0 {
+                if current.is_empty() {
+                    break;
+                }
+                let s = String::from_utf16_lossy(&current);
+                if !s.is_empty() {
+                    paths.push(PathBuf::from(s));
+                }
+                current.clear();
+            } else {
+                current.push(unit);
+            }
+        }
+        if !current.is_empty() {
+            let s = String::from_utf16_lossy(&current);
+            if !s.is_empty() {
+                paths.push(PathBuf::from(s));
+            }
+        }
+    } else {
+        for part in data.split(|&b| b == 0) {
+            if part.is_empty() {
+                break;
+            }
+            let s = String::from_utf8_lossy(part).into_owned();
+            if !s.is_empty() {
+                paths.push(PathBuf::from(s));
+            }
+        }
+    }
+    paths
+}
+
+fn hash_file_paths(paths: &[PathBuf]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"files:\n");
+    for (i, path) in paths.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b"\n");
+        }
+        let normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        hasher.update(normalized.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn decode_dropfiles_clipboard(raw: &[u8], source_app: Option<String>) -> Option<PlatformEvent> {
+    let paths = parse_dropfiles_payload(raw);
+    if paths.is_empty() {
+        return None;
+    }
+    let hash = hash_file_paths(&paths);
+    Some(PlatformEvent::ClipboardFiles { hash, paths, source_app })
 }
 
 fn should_ignore_clipboard(fmts: &ClipFormats) -> bool {
@@ -613,36 +838,157 @@ fn probe_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 
     #[test]
-    fn prefers_text_over_synthesized_dibv5() {
+    fn choose_clipboard_format_priorities() {
+        // Priority 1: Files always win.
         assert_eq!(
-            choose_clipboard_format(true, false, true),
-            Some(ClipboardFormatChoice::Text)
+            choose_clipboard_format(true, true, true, true, true, Some("hello world")),
+            Some(ClipboardFormatChoice::Files)
         );
+        // Priority 2: PNG + URL / file path / whitespace prefers PNG.
         assert_eq!(
-            choose_clipboard_format(true, true, true),
-            Some(ClipboardFormatChoice::Text)
-        );
-        assert_eq!(
-            choose_clipboard_format(false, true, true),
+            choose_clipboard_format(
+                false,
+                true,
+                true,
+                true,
+                true,
+                Some("https://example.com/photo.png")
+            ),
             Some(ClipboardFormatChoice::Png)
         );
         assert_eq!(
-            choose_clipboard_format(false, false, true),
+            choose_clipboard_format(
+                false,
+                true,
+                true,
+                false,
+                false,
+                Some(r"C:\Users\me\shot.png")
+            ),
+            Some(ClipboardFormatChoice::Png)
+        );
+        assert_eq!(
+            choose_clipboard_format(false, true, true, false, false, Some("   \t\n ")),
+            Some(ClipboardFormatChoice::Png)
+        );
+        // Priority 2: PNG + normal text or multiline text prefers Text.
+        assert_eq!(
+            choose_clipboard_format(false, true, true, true, false, Some("Hello world")),
+            Some(ClipboardFormatChoice::Text)
+        );
+        assert_eq!(
+            choose_clipboard_format(
+                false,
+                true,
+                true,
+                false,
+                false,
+                Some("https://example.com\nsecond line")
+            ),
+            Some(ClipboardFormatChoice::Text)
+        );
+        // Priority 3: Text -> PNG -> DibV5 -> Dib.
+        assert_eq!(
+            choose_clipboard_format(false, true, false, true, true, None),
+            Some(ClipboardFormatChoice::Text)
+        );
+        assert_eq!(
+            choose_clipboard_format(false, false, true, true, true, None),
+            Some(ClipboardFormatChoice::Png)
+        );
+        assert_eq!(
+            choose_clipboard_format(false, false, false, true, true, None),
             Some(ClipboardFormatChoice::DibV5)
         );
-        assert_eq!(choose_clipboard_format(false, false, false), None);
+        assert_eq!(
+            choose_clipboard_format(false, false, false, false, true, None),
+            Some(ClipboardFormatChoice::Dib)
+        );
+        assert_eq!(choose_clipboard_format(false, false, false, false, false, None), None);
     }
 
     #[test]
-    fn decodes_null_terminated_utf16_clipboard_text() {
+    fn decodes_null_terminated_utf16_and_rejects_whitespace_only() {
         let wide: Vec<u16> = "hello\0ignored".encode_utf16().collect();
         let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
-        match decode_utf16_clipboard_text(&bytes) {
-            Some(PlatformEvent::ClipboardText { text, .. }) => assert_eq!(text, "hello"),
+        match decode_utf16_clipboard_text(&bytes, Some("Code".into())) {
+            Some(PlatformEvent::ClipboardText { text, source_app, .. }) => {
+                assert_eq!(text, "hello");
+                assert_eq!(source_app.as_deref(), Some("Code"));
+            }
             other => panic!("unexpected event: {other:?}"),
         }
-        assert!(decode_utf16_clipboard_text(&[0, 0]).is_none());
+        assert!(decode_utf16_clipboard_text(&[0, 0], None).is_none());
+
+        let ws: Vec<u8> = "  \t\r\n  \0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(decode_utf16_clipboard_text(&ws, None).is_none());
+    }
+
+    #[test]
+    fn decodes_utf16_and_ansi_dropfiles_and_skips_empty() {
+        let hdr_len = size_of::<DROPFILES>();
+        let mut wide_raw = vec![0u8; hdr_len];
+        wide_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
+        wide_raw[16..20].copy_from_slice(&1i32.to_le_bytes());
+        for unit in r"C:\a.txt"
+            .encode_utf16()
+            .chain([0])
+            .chain(r"D:\b\c.png".encode_utf16())
+            .chain([0, 0])
+        {
+            wide_raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        match decode_dropfiles_clipboard(&wide_raw, Some("explorer".into())) {
+            Some(PlatformEvent::ClipboardFiles { hash, paths, source_app }) => {
+                assert!(!hash.is_empty());
+                assert_eq!(
+                    paths,
+                    vec![PathBuf::from(r"C:\a.txt"), PathBuf::from(r"D:\b\c.png")]
+                );
+                assert_eq!(source_app.as_deref(), Some("explorer"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let mut ansi_raw = vec![0u8; hdr_len];
+        ansi_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
+        ansi_raw.extend_from_slice(b"C:\\one.txt\0\0");
+        assert_eq!(parse_dropfiles_payload(&ansi_raw), vec![PathBuf::from(r"C:\one.txt")]);
+
+        let mut empty_raw = vec![0u8; hdr_len];
+        empty_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
+        empty_raw[16..20].copy_from_slice(&1i32.to_le_bytes());
+        empty_raw.extend_from_slice(&[0, 0]);
+        assert!(decode_dropfiles_clipboard(&empty_raw, None).is_none());
+    }
+
+    #[test]
+    fn cf_dib_conversion_from_bitmapinfoheader() {
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 1,
+            biHeight: 1,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut dib = unsafe {
+            std::slice::from_raw_parts(
+                (&header as *const BITMAPINFOHEADER).cast::<u8>(),
+                size_of::<BITMAPINFOHEADER>(),
+            )
+        }
+        .to_vec();
+        dib.extend_from_slice(&[10, 20, 30, 0]);
+        let (png_bytes, w, h) = dib_to_png(&dib).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert!(png_bytes.starts_with(b"\x89PNG"));
     }
 }

@@ -576,6 +576,10 @@ fn load_png_file(path: &Path) -> Option<RgbaIcon> {
 }
 
 pub(crate) fn dibv5_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    dib_to_png(dib)
+}
+
+pub(crate) fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if dib.len() < size_of::<BITMAPINFOHEADER>() {
         return None;
     }
@@ -584,25 +588,30 @@ pub(crate) fn dibv5_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let height_raw = i32::from_le_bytes(dib[8..12].try_into().ok()?);
     let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
     let comp = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
     if hdr_size < size_of::<BITMAPINFOHEADER>()
         || width <= 0
         || height_raw == 0
         || (bpp != 32 && bpp != 24)
+        || (comp != BI_RGB.0 && comp != BI_BITFIELDS.0)
     {
         return None;
     }
     let (w, h) = (width as usize, height_raw.unsigned_abs() as usize);
     let extra = if hdr_size == size_of::<BITMAPINFOHEADER>() && comp == BI_BITFIELDS.0 {
         12
+    } else if hdr_size == size_of::<BITMAPINFOHEADER>() && comp == BI_RGB.0 {
+        clr_used.checked_mul(4)?
     } else {
         0
     };
-    let offset = hdr_size + extra;
-    let stride = (w * usize::from(bpp)).div_ceil(32) * 4;
-    if dib.len() < offset + stride * h {
+    let offset = hdr_size.checked_add(extra)?;
+    let stride = w.checked_mul(usize::from(bpp))?.div_ceil(32).checked_mul(4)?;
+    let pixel_bytes = stride.checked_mul(h)?;
+    if dib.len() < offset.checked_add(pixel_bytes)? {
         return None;
     }
-    let mut rgba = vec![0u8; w * h * 4];
+    let mut rgba = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
     let step = if bpp == 32 { 4 } else { 3 };
     let has_alpha = bpp == 32 && hdr_size >= size_of::<BITMAPV5HEADER>();
     for row in 0..h {
@@ -680,6 +689,61 @@ mod tests {
         let (png_bytes, w, h) = dibv5_to_png(&dib).unwrap();
         assert_eq!((w, h), (1, 1));
         assert!(png_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn cf_dib_24bit_and_32bit_decode_to_valid_png() {
+        // 24-bit bottom-up 2x1 BITMAPINFOHEADER (stride padded to 8 bytes: 6 pixel bytes + 2 pad).
+        let header24 = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 2,
+            biHeight: 1,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut dib24 = unsafe {
+            std::slice::from_raw_parts(
+                (&header24 as *const BITMAPINFOHEADER).cast::<u8>(),
+                size_of::<BITMAPINFOHEADER>(),
+            )
+        }
+        .to_vec();
+        // BGR pixels: (10, 20, 30) and (40, 50, 60) + 2 padding bytes.
+        dib24.extend_from_slice(&[10, 20, 30, 40, 50, 60, 0, 0]);
+        let (png24, w24, h24) = dib_to_png(&dib24).unwrap();
+        assert_eq!((w24, h24), (2, 1));
+        assert!(png24.starts_with(b"\x89PNG"));
+        let mut reader = png::Decoder::new(&png24[..]).read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..info.buffer_size()], &[30, 20, 10, 255, 60, 50, 40, 255]);
+
+        // 32-bit top-down 1x1 BITMAPINFOHEADER (alpha byte ignored -> forced opaque 255).
+        let header32 = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 1,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut dib32 = unsafe {
+            std::slice::from_raw_parts(
+                (&header32 as *const BITMAPINFOHEADER).cast::<u8>(),
+                size_of::<BITMAPINFOHEADER>(),
+            )
+        }
+        .to_vec();
+        dib32.extend_from_slice(&[5, 15, 25, 0]);
+        let (png32, w32, h32) = dib_to_png(&dib32).unwrap();
+        assert_eq!((w32, h32), (1, 1));
+        let mut reader = png::Decoder::new(&png32[..]).read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..info.buffer_size()], &[25, 15, 5, 255]);
     }
 
     #[test]

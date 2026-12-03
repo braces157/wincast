@@ -1,5 +1,6 @@
 pub mod credentials;
 pub mod icons;
+pub mod launch;
 pub mod message_loop;
 pub mod paste;
 pub mod startup;

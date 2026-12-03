@@ -80,6 +80,7 @@ pub enum BackdropMode {
 pub struct WindowHost {
     launcher_hwnd: AtomicIsize,
     previous_hwnd: AtomicIsize,
+    active_monitor: AtomicIsize,
     current_dpi: AtomicU32,
     logical_open: AtomicBool,
     pause_blur_hide: AtomicBool,
@@ -96,6 +97,7 @@ impl WindowHost {
         Self {
             launcher_hwnd: AtomicIsize::new(launcher_hwnd),
             previous_hwnd: AtomicIsize::new(0),
+            active_monitor: AtomicIsize::new(0),
             current_dpi: AtomicU32::new(0),
             logical_open: AtomicBool::new(false),
             pause_blur_hide: AtomicBool::new(false),
@@ -136,6 +138,29 @@ impl WindowHost {
 
     pub fn previous_hwnd(&self) -> isize {
         self.previous_hwnd.load(Ordering::SeqCst)
+    }
+
+    pub fn active_monitor(&self) -> isize {
+        let saved = self.active_monitor.load(Ordering::SeqCst);
+        if saved != 0 {
+            return saved;
+        }
+        let hwnd = self.launcher_hwnd();
+        if hwnd != 0 {
+            // SAFETY: `MonitorFromWindow` accepts any HWND and returns a valid HMONITOR.
+            return unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) }
+                .0 as isize;
+        }
+        self.current_target_monitor()
+    }
+
+    pub fn current_target_monitor(&self) -> isize {
+        // SAFETY: `GetForegroundWindow` takes no arguments and returns a handle or null.
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_raw = fg.0 as isize;
+        let launcher = self.launcher_hwnd();
+        let has_real_fg = fg_raw != 0 && fg_raw != launcher && !is_shell_or_cloaked(fg);
+        select_target_monitor(self.monitor_target(), fg, has_real_fg).0 as isize
     }
 
     pub fn is_visible(&self) -> bool {
@@ -285,6 +310,7 @@ impl WindowHost {
         }
 
         let hmon = select_target_monitor(self.monitor_target(), fg, has_real_fg);
+        self.active_monitor.store(hmon.0 as isize, Ordering::SeqCst);
         let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
         self.current_dpi.store(dpi, Ordering::SeqCst);
         let (logical_w, logical_h, anchor_h) = self.launcher_geometry();

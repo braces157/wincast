@@ -63,7 +63,8 @@ use crate::settings_ui::{
 };
 use crate::ui_bridge::{
     handle_ai_clear_answer, handle_ai_copy_answer, handle_ai_paste_answer, handle_ai_regenerate,
-    handle_clipboard_filter_selected, handle_launch_dock_item, handle_preview_chip_clicked,
+    handle_clipboard_filter_selected, handle_cycle_clipboard_filter, handle_launch_dock_item,
+    handle_preview_chip_clicked,
 };
 
 fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
@@ -231,6 +232,29 @@ fn main() -> anyhow::Result<()> {
 
     let storage = Storage::open_default()?;
     let rt = build_runtime(storage);
+    {
+        let storage_cleanup = Arc::clone(&rt.storage);
+        let clip_dir = Storage::data_dir().join("clipboard");
+        let (retention_days, max_image_mb) = {
+            let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+            (s.clipboard_retention_days, s.clipboard_max_image_mb)
+        };
+        let _ = std::thread::Builder::new()
+            .name("wincast-clip-cleanup".to_string())
+            .spawn(move || {
+                if let Ok(storage) = storage_cleanup.lock() {
+                    if let Ok(pruned) = storage.prune_expired_clipboard(retention_days) {
+                        crate::core::cleanup_files(&pruned);
+                    }
+                    let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
+                    if let Ok(pruned) = storage.prune_clipboard_images_to_budget(max_bytes) {
+                        crate::core::cleanup_files(&pruned);
+                    }
+                    let _ = storage.cleanup_orphaned_clipboard_images(&clip_dir);
+                    let _ = storage.reclaim_space();
+                }
+            });
+    }
     let ui = Rc::new(RefCell::new(UiState::new()));
 
     let app = AppWindow::new()?;
@@ -440,6 +464,14 @@ fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiSt
         app.on_clipboard_filter_selected(move |idx| {
             if let Some(win) = w.upgrade() {
                 handle_clipboard_filter_selected(&rt, &ui, &win, idx);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_cycle_clipboard_filter(move |forward| {
+            if let Some(win) = w.upgrade() {
+                handle_cycle_clipboard_filter(&rt, &ui, &win, forward);
             }
         });
     }

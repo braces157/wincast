@@ -151,6 +151,7 @@ pub enum ClipboardFilter {
     Images,
     Colors,
     Links,
+    Files,
 }
 
 impl ClipboardFilter {
@@ -161,6 +162,7 @@ impl ClipboardFilter {
             Self::Images => 2,
             Self::Colors => 3,
             Self::Links => 4,
+            Self::Files => 5,
         }
     }
 
@@ -170,8 +172,20 @@ impl ClipboardFilter {
             2 => Self::Images,
             3 => Self::Colors,
             4 => Self::Links,
+            5 => Self::Files,
             _ => Self::All,
         }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let count = 6;
+        let cur = self.as_index();
+        let next = if forward {
+            (cur + 1) % count
+        } else {
+            (cur + count - 1) % count
+        };
+        Self::from_index(next)
     }
 }
 
@@ -280,6 +294,9 @@ pub enum ExecOutcome {
     CopyAndToast { text: String, toast: String },
     PasteText(String),
     PasteImage(PathBuf),
+    PasteFiles(Vec<PathBuf>),
+    PauseClipboard { minutes: u32 },
+    ConfirmClearClipboard,
     ShowPreview(PreviewContent),
     RefreshResults,
 }
@@ -331,6 +348,7 @@ impl QueryContext {
 
 pub struct ExecEnv {
     pub previous_hwnd: isize,
+    pub target_monitor: isize,
     pub storage: Arc<Mutex<Storage>>,
     pub clipboard_text: Option<String>,
     pub data_dir: PathBuf,
@@ -340,10 +358,16 @@ impl ExecEnv {
     pub fn new(previous_hwnd: isize, storage: Arc<Mutex<Storage>>, data_dir: PathBuf) -> Self {
         Self {
             previous_hwnd,
+            target_monitor: 0,
             storage,
             clipboard_text: None,
             data_dir,
         }
+    }
+
+    pub fn with_target_monitor(mut self, target_monitor: isize) -> Self {
+        self.target_monitor = target_monitor;
+        self
     }
 }
 
@@ -358,6 +382,8 @@ pub struct ClipboardEntry {
     pub pinned: bool,
     pub created_at: i64,
     pub last_copied_at: i64,
+    #[serde(default)]
+    pub source_app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
@@ -24,8 +24,9 @@ use crate::inspector::build_inspector_for_item;
 use crate::platform::icons::{IconLoader, RgbaIcon, resample_rgba_lanczos3};
 use crate::platform::message_loop::{LoopCommand, MessageLoopHandle, PlatformEvent};
 use crate::platform::paste::{
-    PasteResult, copy_image_to_clipboard, copy_text_to_clipboard, is_current_process_elevated,
-    is_window_elevated, paste_image_to_window, paste_text_to_window, read_clipboard_text,
+    PasteResult, copy_files_to_clipboard, copy_image_to_clipboard, copy_text_to_clipboard,
+    is_current_process_elevated, is_window_elevated, paste_files_to_window, paste_image_to_window,
+    paste_text_to_window, read_clipboard_text,
 };
 use crate::platform::window_host::{WindowHost, set_dark_mode};
 use crate::providers::apps::AppsProvider;
@@ -68,6 +69,8 @@ pub struct UiState {
     pub all_actions: Vec<ActionItem>,
     pub toast_timer: Timer,
     pub settings_status_timer: Timer,
+    pub clipboard_resume_timer: Timer,
+    pub last_clear_confirm: Option<Instant>,
 }
 
 impl Default for UiState {
@@ -82,6 +85,8 @@ impl Default for UiState {
             all_actions: Vec::new(),
             toast_timer: Timer::default(),
             settings_status_timer: Timer::default(),
+            clipboard_resume_timer: Timer::default(),
+            last_clear_confirm: None,
         }
     }
 }
@@ -695,8 +700,12 @@ pub fn execute_selected_action(
         return;
     }
 
-    let env =
-        ExecEnv::new(rt.host.previous_hwnd(), Arc::clone(&rt.storage), Storage::data_dir());
+    let env = ExecEnv::new(
+        rt.host.previous_hwnd(),
+        Arc::clone(&rt.storage),
+        Storage::data_dir(),
+    )
+    .with_target_monitor(rt.host.active_monitor());
 
     if is_slow_command(item.provider_id, &item.id) {
         win.set_is_loading(true);
@@ -761,6 +770,110 @@ pub(crate) fn handle_outcome(
         },
         ExecOutcome::PasteText(text) => paste_or_warn(rt, ui, win_weak, win, Ok(text)),
         ExecOutcome::PasteImage(path) => paste_or_warn(rt, ui, win_weak, win, Err(path)),
+        ExecOutcome::PasteFiles(paths) => paste_files_or_warn(rt, ui, win_weak, win, paths),
+        ExecOutcome::PauseClipboard { minutes } => {
+            if minutes == 0 {
+                ui.borrow().clipboard_resume_timer.stop();
+                if let Some(h) = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    h.send(LoopCommand::SetClipboardPaused(false));
+                }
+                show_toast(ui, win_weak, win, "Clipboard history resumed", false);
+            } else {
+                if let Some(h) = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    h.send(LoopCommand::SetClipboardPaused(true));
+                }
+                let rt_resume = Arc::clone(rt);
+                let w_resume = win_weak.clone();
+                ui.borrow().clipboard_resume_timer.start(
+                    TimerMode::SingleShot,
+                    Duration::from_secs(u64::from(minutes) * 60),
+                    move || {
+                        let enabled = rt_resume
+                            .settings
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clipboard_enabled;
+                        if enabled {
+                            if let Some(h) = rt_resume
+                                .msg_loop
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                            {
+                                h.send(LoopCommand::SetClipboardPaused(false));
+                            }
+                            crate::with_ui_ctx(|_, ui_ctx, _| {
+                                if let Some(w) = w_resume.upgrade() {
+                                    show_toast(
+                                        ui_ctx,
+                                        &w_resume,
+                                        &w,
+                                        "Clipboard history resumed",
+                                        false,
+                                    );
+                                }
+                            });
+                        }
+                    },
+                );
+                show_toast(
+                    ui,
+                    win_weak,
+                    win,
+                    &format!("Clipboard history paused for {minutes}m"),
+                    false,
+                );
+            }
+        }
+        ExecOutcome::ConfirmClearClipboard => {
+            let confirmed = {
+                let mut st = ui.borrow_mut();
+                let within_window = st
+                    .last_clear_confirm
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(5));
+                if within_window {
+                    st.last_clear_confirm = None;
+                    true
+                } else {
+                    st.last_clear_confirm = Some(Instant::now());
+                    false
+                }
+            };
+            if !confirmed {
+                show_toast(
+                    ui,
+                    win_weak,
+                    win,
+                    "Press Ctrl+Shift+Del again within 5s to clear unpinned history",
+                    true,
+                );
+            } else {
+                let res = {
+                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    let res = storage.clear_unpinned_clipboard();
+                    if res.is_ok() {
+                        let _ = storage.reclaim_space();
+                    }
+                    res
+                };
+                match res {
+                    Ok(removed) => {
+                        cleanup_files(&removed);
+                        submit_query(rt, ui, win, win.get_query().to_string());
+                        show_toast(
+                            ui,
+                            win_weak,
+                            win,
+                            "Cleared unpinned clipboard history",
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        show_toast(ui, win_weak, win, &format!("Clear failed: {err}"), true);
+                    }
+                }
+            }
+        }
         ExecOutcome::ShowPreview(PreviewContent::AiStream { prompt, loading: true, .. }) => {
             start_ai_canvas_stream(rt, win_weak, win, prompt);
         }
@@ -816,6 +929,25 @@ pub(crate) fn paste_or_warn(
         Err(p) => paste_image_to_window(&p, target),
     };
     if let Ok(PasteResult::CopiedAdminFallback(msg)) = res {
+        show_toast(ui, win_weak, win, &msg, true);
+    }
+}
+
+pub(crate) fn paste_files_or_warn(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win_weak: &Weak<AppWindow>,
+    win: &AppWindow,
+    paths: Vec<PathBuf>,
+) {
+    let target = rt.host.previous_hwnd();
+    if !is_current_process_elevated() && is_window_elevated(target) {
+        let _ = copy_files_to_clipboard(&paths, true);
+        show_toast(ui, win_weak, win, "Copied — press Ctrl+V (target window is Admin)", true);
+        return;
+    }
+    hide_immediately(rt, win);
+    if let Ok(PasteResult::CopiedAdminFallback(msg)) = paste_files_to_window(&paths, target) {
         show_toast(ui, win_weak, win, &msg, true);
     }
 }
@@ -1084,42 +1216,111 @@ pub fn handle_platform_event(
             win.set_settings_state(st);
             show_toast(ui, win_weak, &win, &msg, true);
         }
-        PlatformEvent::ClipboardText { text, .. } => {
-            let (enabled, limit) = {
+        PlatformEvent::ClipboardText { text, source_app, .. } => {
+            let (allowed, limit) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
-                (s.clipboard_enabled, s.clipboard_max_items)
+                (
+                    s.clipboard_enabled && !s.is_clipboard_app_excluded(source_app.as_deref()),
+                    s.clipboard_max_items,
+                )
             };
-            if enabled {
-                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok((_, p)) = storage.upsert_clipboard_text_with_limit(&text, limit) {
-                    cleanup_files(&p);
+            if allowed {
+                let saved = {
+                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    storage.upsert_clipboard_text_with_source(&text, source_app.as_deref(), limit)
+                };
+                if let Ok((_, pruned)) = saved {
+                    cleanup_files(&pruned);
+                    maybe_refresh_clipboard_view(rt, ui, &win);
                 }
             }
         }
-        PlatformEvent::ClipboardImage { hash, png_bytes, width, height } => {
-            let (enabled, limit) = {
+        PlatformEvent::ClipboardImage { hash, png_bytes, width, height, source_app } => {
+            let (allowed, limit, max_image_mb) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
-                (s.clipboard_enabled, s.clipboard_max_items)
+                (
+                    s.clipboard_enabled && !s.is_clipboard_app_excluded(source_app.as_deref()),
+                    s.clipboard_max_items,
+                    s.clipboard_max_image_mb,
+                )
             };
-            if !enabled {
+            if !allowed {
                 return;
             }
             let dir = Storage::data_dir().join("clipboard");
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("{hash}.png"));
-            if std::fs::write(&path, &png_bytes).is_ok() {
-                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok((_, p)) = storage.upsert_clipboard_image_with_limit(
-                    &hash,
-                    &path.to_string_lossy(),
-                    &format!("Image {width}x{height}"),
-                    limit,
-                ) {
-                    cleanup_files(&p);
+            let write_ok = if path.exists() {
+                true
+            } else {
+                std::fs::write(&path, &png_bytes).is_ok()
+            };
+            if write_ok {
+                let (saved, budget_pruned) = {
+                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    let res = storage.upsert_clipboard_image_with_source(
+                        &hash,
+                        &path.to_string_lossy(),
+                        &format!("Image {width}x{height}"),
+                        source_app.as_deref(),
+                        limit,
+                    );
+                    let budget = if res.is_ok() {
+                        let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
+                        storage.prune_clipboard_images_to_budget(max_bytes).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (res, budget)
+                };
+                if let Ok((_, pruned)) = saved {
+                    cleanup_files(&pruned);
+                    cleanup_files(&budget_pruned);
+                    maybe_refresh_clipboard_view(rt, ui, &win);
+                }
+            }
+        }
+        PlatformEvent::ClipboardFiles { hash, paths, source_app } => {
+            let (allowed, limit) = {
+                let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    s.clipboard_enabled && !s.is_clipboard_app_excluded(source_app.as_deref()),
+                    s.clipboard_max_items,
+                )
+            };
+            if allowed && !paths.is_empty() {
+                let saved = {
+                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                    storage.upsert_clipboard_files_with_source(
+                        &hash,
+                        &paths,
+                        source_app.as_deref(),
+                        limit,
+                    )
+                };
+                if let Ok((_, pruned)) = saved {
+                    cleanup_files(&pruned);
+                    maybe_refresh_clipboard_view(rt, ui, &win);
                 }
             }
         }
         PlatformEvent::HotkeyTriggered { id } => dispatch_custom_hotkey(rt, ui, win_weak, id),
+    }
+}
+
+pub fn maybe_refresh_clipboard_view(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win: &AppWindow,
+) {
+    if matches!(ui.borrow().mode, ViewMode::Clipboard)
+        && (win.get_is_open() || rt.host.is_logical_open())
+    {
+        submit_query(rt, ui, win, win.get_query().to_string());
+    }
+    if win.get_settings_open() {
+        let prev_err = win.get_settings_state().hotkey_error.to_string();
+        win.set_settings_state(crate::settings_ui::build_ui_settings_state(rt, &prev_err));
     }
 }
 
@@ -1138,7 +1339,9 @@ fn dispatch_custom_hotkey(
         .and_then(|v| v.into_iter().find(|b| b.id == hotkey_id.to_string()));
     let Some(b) = binding else { return };
     match b.target_type.as_str() {
-        "app" => { let _ = rt.apps.toggle_or_launch(&b.target_id); }
+        "app" => {
+            let _ = rt.apps.toggle_or_launch(&b.target_id, rt.host.current_target_monitor());
+        }
         "window" => { let _ = execute_snap_by_id(&b.target_id, rt.host.snapshot_previous_window()); }
         "command" => {
             let mode = match b.target_id.as_str() {
@@ -1162,7 +1365,8 @@ fn dispatch_custom_hotkey(
                     rt.host.snapshot_previous_window(),
                     Arc::clone(&rt.storage),
                     Storage::data_dir(),
-                );
+                )
+                .with_target_monitor(rt.host.current_target_monitor());
                 if let Ok(outcome) = rt.engine.execute("system_commands", &b.target_id, "run", &env)
                     && let Some(win) = win_weak.upgrade()
                 {
@@ -1192,7 +1396,8 @@ fn dispatch_custom_hotkey(
                 rt.host.snapshot_previous_window(),
                 Arc::clone(&rt.storage),
                 Storage::data_dir(),
-            );
+            )
+            .with_target_monitor(rt.host.current_target_monitor());
             let _ = rt.engine.execute("quicklinks", &b.target_id, "open", &env);
         }
         _ => {}

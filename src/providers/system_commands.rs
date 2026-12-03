@@ -14,10 +14,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_MUTE,
 };
 use windows::Win32::UI::Shell::{
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, ShellExecuteW,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 use windows::core::{PCWSTR, s, w};
 
@@ -26,6 +26,7 @@ use crate::core::types::{
     ViewMode,
 };
 use crate::indexer::service::launch_elevated_service_action;
+use crate::platform::launch::open_on_monitor;
 use crate::providers::Provider;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -52,6 +53,18 @@ const COMMANDS: &[CommandDef] = &[
         subtitle: "Browse and paste recent text and image copies",
         badge: "Command", symbol: "clipboard", destructive: false,
         keywords: &["cb", "clip", "clipboard", "history", "paste"],
+    },
+    CommandDef {
+        id: "sys:pause_clipboard", title: "Pause Clipboard History (5 min)",
+        subtitle: "Temporarily pause recording new clipboard entries for 5 minutes",
+        badge: "System", symbol: "clipboard", destructive: false,
+        keywords: &["pause", "clipboard", "history", "privacy", "incognito", "stop"],
+    },
+    CommandDef {
+        id: "sys:resume_clipboard", title: "Resume Clipboard History",
+        subtitle: "Resume recording clipboard history immediately",
+        badge: "System", symbol: "clipboard", destructive: false,
+        keywords: &["resume", "clipboard", "history", "start", "enable"],
     },
     CommandDef {
         id: "mode:files", title: "Search Files",
@@ -289,10 +302,12 @@ impl Provider for SystemCommandsProvider {
         results
     }
 
-    fn execute(&self, item_id: &str, _action_id: &str, _env: &ExecEnv) -> Result<ExecOutcome> {
+    fn execute(&self, item_id: &str, _action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         match item_id {
             "sys:settings" => Ok(ExecOutcome::OpenSettings),
             "mode:clipboard" => Ok(ExecOutcome::SwitchMode(ViewMode::Clipboard)),
+            "sys:pause_clipboard" => Ok(ExecOutcome::PauseClipboard { minutes: 5 }),
+            "sys:resume_clipboard" => Ok(ExecOutcome::PauseClipboard { minutes: 0 }),
             "mode:files" => Ok(ExecOutcome::SwitchMode(ViewMode::Files)),
             "mode:window_mgr" => Ok(ExecOutcome::SwitchMode(ViewMode::WindowManager)),
             "mode:snippets" => Ok(ExecOutcome::SwitchMode(ViewMode::Snippets)),
@@ -309,7 +324,7 @@ impl Provider for SystemCommandsProvider {
                 restart_explorer()?;
                 Ok(ExecOutcome::Toast("Restarted Windows Explorer".into()))
             }
-            "sys:installed_apps" => { open_uri("ms-settings:appsfeatures")?; Ok(ExecOutcome::Hide) }
+            "sys:installed_apps" => { open_on_monitor("ms-settings:appsfeatures", env.target_monitor)?; Ok(ExecOutcome::Hide) }
             "sys:refresh_apps" => {
                 if let Some(cb) = &self.on_refresh_apps {
                     cb();
@@ -334,12 +349,12 @@ impl Provider for SystemCommandsProvider {
             "sys:media_next" => { send_media_vk(VK_MEDIA_NEXT_TRACK); Ok(ExecOutcome::Hide) }
             "sys:media_prev" => { send_media_vk(VK_MEDIA_PREV_TRACK); Ok(ExecOutcome::Hide) }
             "sys:volume_mute" => { send_media_vk(VK_VOLUME_MUTE); Ok(ExecOutcome::Hide) }
-            "sys:task_manager" => { open_uri("taskmgr.exe")?; Ok(ExecOutcome::Hide) }
-            "sys:windows_settings" => { open_uri("ms-settings:")?; Ok(ExecOutcome::Hide) }
+            "sys:task_manager" => { open_on_monitor("taskmgr.exe", env.target_monitor)?; Ok(ExecOutcome::Hide) }
+            "sys:windows_settings" => { open_on_monitor("ms-settings:", env.target_monitor)?; Ok(ExecOutcome::Hide) }
             "sys:scripts_folder" => {
-                let dir = _env.data_dir.join("scripts");
+                let dir = env.data_dir.join("scripts");
                 let _ = std::fs::create_dir_all(&dir);
-                open_uri(&dir.to_string_lossy())?;
+                open_on_monitor(&dir.to_string_lossy(), env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "sys:copy_ip" => {
@@ -470,17 +485,6 @@ fn restart_explorer() -> Result<()> {
     Ok(())
 }
 
-fn open_uri(uri: &str) -> Result<()> {
-    let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
-    let inst = unsafe {
-        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    if (inst.0 as isize) <= 32 {
-        return Err(anyhow!("Failed to open {uri}"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU64;
@@ -507,5 +511,21 @@ mod tests {
         assert!(provider.query(&mk("sleep")).is_empty());
         assert!(provider.query(&mk("settings")).iter().any(|r| r.id == "sys:settings"));
         assert!(provider.query(&mk("files")).iter().any(|r| r.id == "mode:files"));
+    }
+
+    #[test]
+    fn pause_and_resume_clipboard_commands() {
+        use std::sync::Mutex;
+        use crate::core::storage::Storage;
+
+        let provider = SystemCommandsProvider::new(None, None);
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let env = ExecEnv::new(0, storage, std::env::temp_dir());
+
+        let pause = provider.execute("sys:pause_clipboard", "run", &env).unwrap();
+        assert!(matches!(pause, ExecOutcome::PauseClipboard { minutes: 5 }));
+
+        let resume = provider.execute("sys:resume_clipboard", "run", &env).unwrap();
+        assert!(matches!(resume, ExecOutcome::PauseClipboard { minutes: 0 }));
     }
 }
