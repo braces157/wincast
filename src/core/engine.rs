@@ -100,6 +100,12 @@ impl SearchEngine {
         if let Some(rest) = raw_query.strip_prefix("wm ").or_else(|| raw_query.strip_prefix("w ")) {
             return Some((ViewMode::WindowManager, rest.trim().to_string()));
         }
+        if raw_query.len() >= 5 && raw_query[..5].eq_ignore_ascii_case("kill ") {
+            return Some((ViewMode::KillProcess, raw_query[5..].trim().to_string()));
+        }
+        if raw_query.len() >= 3 && raw_query[..3].eq_ignore_ascii_case("kp ") {
+            return Some((ViewMode::KillProcess, raw_query[3..].trim().to_string()));
+        }
         None
     }
 
@@ -213,7 +219,9 @@ impl SearchEngine {
             .find(|p| p.id() == provider_id)
             .ok_or_else(|| anyhow::anyhow!("unknown provider: {provider_id}"))?;
         let outcome = provider.execute(item_id, action_id, env)?;
-        if let Ok(storage) = env.storage.lock() {
+        if provider_id != "kill_process"
+            && let Ok(storage) = env.storage.lock()
+        {
             let _ = storage.record_launch(item_id);
         }
         Ok(outcome)
@@ -570,6 +578,9 @@ mod tests {
         assert_eq!(engine.route_query("'Cargo.toml", &ViewMode::Root), (ViewMode::Files, "Cargo.toml".into()));
         assert_eq!(engine.route_query("cb hello", &ViewMode::Root), (ViewMode::Clipboard, "hello".into()));
         assert_eq!(engine.route_query("ai rust", &ViewMode::Root), (ViewMode::AiChat, "rust".into()));
+        assert_eq!(engine.route_query("kill chrome", &ViewMode::Root), (ViewMode::KillProcess, "chrome".into()));
+        assert_eq!(engine.route_query("Kill ", &ViewMode::Root), (ViewMode::KillProcess, "".into()));
+        assert_eq!(engine.route_query("kp node", &ViewMode::Root), (ViewMode::KillProcess, "node".into()));
 
         let stale = Arc::new(StaticProvider { id: "apps", mode: ViewMode::Root, items: vec![item("app:1", "Notepad")], abort_check: true });
         let engine2 = SearchEngine::new(vec![stale], Arc::clone(&storage));

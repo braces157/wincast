@@ -109,6 +109,7 @@ pub fn section_for_provider(provider_id: &str, badge: &str) -> &'static str {
         "apps" => "Applications",
         "windows_open" => "Open Windows",
         "window_commands" => "Window Management",
+        "kill_process" => "Running Processes",
         "clipboard" => "Clipboard",
         "files" => "Files",
         "quicklinks" => if badge == "Snippet" { "Snippets" } else { "Quicklinks" },

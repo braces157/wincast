@@ -2,6 +2,7 @@ pub mod apps;
 pub mod calculator;
 pub mod clipboard;
 pub mod files_search;
+pub mod kill_process;
 pub mod quicklinks;
 pub mod system_commands;
 pub mod utilities;
