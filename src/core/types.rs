@@ -15,6 +15,7 @@ pub enum ViewMode {
     Snippets,
     Quicklinks,
     WindowManager,
+    KillProcess,
     AiChat,
     Settings,
     Extension { id: String, title: String },
@@ -29,6 +30,7 @@ impl ViewMode {
             Self::Snippets => "Snippets".to_string(),
             Self::Quicklinks => "Quicklinks".to_string(),
             Self::WindowManager => "Window".to_string(),
+            Self::KillProcess => "Kill Process".to_string(),
             Self::AiChat => "AI Chat".to_string(),
             Self::Settings => "Settings".to_string(),
             Self::Extension { title, .. } => title.clone(),
@@ -43,6 +45,7 @@ impl ViewMode {
             Self::Snippets => "Search or expand snippets...",
             Self::Quicklinks => "Search quicklinks...",
             Self::WindowManager => "Search open windows or layouts...",
+            Self::KillProcess => "Filter running processes by name or PID...",
             Self::AiChat => "Ask AI anything...",
             Self::Settings => "",
             Self::Extension { .. } => "Search extension...",
@@ -56,7 +59,7 @@ impl ViewMode {
     pub fn is_split_mode(&self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Clipboard | Self::Snippets | Self::AiChat
+            Self::Files | Self::Clipboard | Self::Snippets | Self::AiChat | Self::KillProcess
         )
     }
 }
@@ -299,6 +302,7 @@ pub enum ExecOutcome {
     ConfirmClearClipboard,
     ShowPreview(PreviewContent),
     RefreshResults,
+    RefreshAndToast(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

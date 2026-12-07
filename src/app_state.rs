@@ -412,6 +412,8 @@ pub fn apply_query_response(
             String::new()
         } else if matches!(resp.mode, ViewMode::Clipboard) {
             if result_count == 1 { "· 1 item".into() } else { format!("· {result_count} items") }
+        } else if matches!(resp.mode, ViewMode::KillProcess) {
+            if result_count == 1 { "· 1 process".into() } else { format!("· {result_count} processes") }
         } else if !resp.is_empty_query && result_count > 0 {
             if result_count == 1 { "· 1 result".into() } else { format!("· {result_count} results") }
         } else {
@@ -579,6 +581,7 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
     sync_action_target_header(rt, win, &item);
 
     let wants_inspector = mode.is_split_mode()
+        || win.get_is_split_mode()
         || (mode.is_root() && settings.show_root_preview && !settings.simple_mode);
     if !wants_inspector {
         rt.icons.next_preview_gen();
@@ -616,6 +619,7 @@ fn set_actions_model(win: &AppWindow, actions: &[ActionItem], filter: &str) {
 
 fn is_slow_command(provider_id: &str, item_id: &str) -> bool {
     provider_id == "scripts"
+        || provider_id == "kill_process"
         || matches!(
             item_id,
             "sys:refresh_apps"
@@ -904,6 +908,10 @@ pub(crate) fn handle_outcome(
             apply_inspector_snapshot(rt, win, &snap);
         }
         ExecOutcome::RefreshResults => submit_query(rt, ui, win, win.get_query().to_string()),
+        ExecOutcome::RefreshAndToast(msg) => {
+            submit_query(rt, ui, win, win.get_query().to_string());
+            show_toast(ui, win_weak, win, &msg, false);
+        }
     }
 }
 
@@ -1348,6 +1356,7 @@ fn dispatch_custom_hotkey(
                 "mode:clipboard" => Some(ViewMode::Clipboard),
                 "mode:files" => Some(ViewMode::Files),
                 "mode:window_mgr" => Some(ViewMode::WindowManager),
+                "mode:kill_process" => Some(ViewMode::KillProcess),
                 "mode:snippets" => Some(ViewMode::Snippets),
                 "mode:quicklinks" => Some(ViewMode::Quicklinks),
                 "mode:ai_chat" => Some(ViewMode::AiChat),

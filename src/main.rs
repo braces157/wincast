@@ -52,6 +52,7 @@ use crate::providers::apps::AppsProvider;
 use crate::providers::calculator::CalculatorProvider;
 use crate::providers::clipboard::ClipboardProvider;
 use crate::providers::files_search::FilesSearchProvider;
+use crate::providers::kill_process::KillProcessProvider;
 use crate::providers::quicklinks::QuicklinksSnippetsProvider;
 use crate::providers::system_commands::SystemCommandsProvider;
 use crate::providers::utilities::UtilitiesProvider;
@@ -99,6 +100,7 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
         apps.clone(),
         open_windows.clone(),
         Arc::new(WindowCommandsProvider::new()),
+        Arc::new(KillProcessProvider::new()),
         Arc::new(QuicklinksSnippetsProvider::new(Arc::clone(&storage))),
         Arc::new(ClipboardProvider::new(Arc::clone(&storage))),
         Arc::new(FilesSearchProvider::new(Arc::clone(&file_index))),

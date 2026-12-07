@@ -515,6 +515,13 @@ export component SettingsHotkeysTab inherits VerticalLayout {
             start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
         }
         QuickBindRow {
+            title: "Kill Process";
+            subtitle: "Jump straight to the running process list";
+            target_key: "global:command:mode:kill_process";
+            is_recording: root.recording_keybind == "global:command:mode:kill_process";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
             title: "Window: Left Half";
             subtitle: "Snap active window to left 50% of screen";
             target_key: "global:window:wm:left_half";
