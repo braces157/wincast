@@ -105,6 +105,7 @@ export component ModeIcon inherits Image {
         : root.mode_label == "Snippets" ? @image-url("../../assets/icons/snippets.svg")
         : root.mode_label == "Quicklinks" ? @image-url("../../assets/icons/quicklinks.svg")
         : root.mode_label == "Window" ? @image-url("../../assets/icons/window.svg")
+        : root.mode_label == "Kill Process" ? @image-url("../../assets/icons/kill.svg")
         : root.mode_label == "Settings" ? @image-url("../../assets/icons/settings.svg")
         : @image-url("../../assets/icons/script.svg");
 }
@@ -129,6 +130,7 @@ export component IconBadge inherits Rectangle {
         || root.icon_key == "snippets"
         || root.icon_key == "calculator"
         || root.icon_key == "window"
+        || root.icon_key == "kill"
         || root.icon_key == "settings"
         || root.icon_key == "script"
         || root.icon_key == "trash"
@@ -182,6 +184,7 @@ export component IconBadge inherits Rectangle {
             : root.icon_key == "snippets" ? @image-url("../../assets/icons/crafted/snippets.svg")
             : root.icon_key == "calculator" ? @image-url("../../assets/icons/crafted/calculator.svg")
             : root.icon_key == "window" ? @image-url("../../assets/icons/crafted/window.svg")
+            : root.icon_key == "kill" ? @image-url("../../assets/icons/crafted/kill.svg")
             : root.icon_key == "settings" ? @image-url("../../assets/icons/crafted/settings.svg")
             : root.icon_key == "trash" ? @image-url("../../assets/icons/crafted/trash.svg")
             : root.icon_key == "image" ? @image-url("../../assets/icons/crafted/image.svg")

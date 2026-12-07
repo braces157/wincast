@@ -79,6 +79,12 @@ const COMMANDS: &[CommandDef] = &[
         keywords: &["window", "windows", "snap", "tile", "layout", "wm"],
     },
     CommandDef {
+        id: "mode:kill_process", title: "Kill Process",
+        subtitle: "Search and terminate running processes",
+        badge: "Command", symbol: "kill", destructive: false,
+        keywords: &["kill", "kp", "process", "processes", "terminate", "end", "task", "stop", "force", "quit", "pid", "ram", "memory"],
+    },
+    CommandDef {
         id: "mode:snippets", title: "Snippets",
         subtitle: "Expand dynamic text templates into the active app",
         badge: "Command", symbol: "snippets", destructive: false,
@@ -310,6 +316,7 @@ impl Provider for SystemCommandsProvider {
             "sys:resume_clipboard" => Ok(ExecOutcome::PauseClipboard { minutes: 0 }),
             "mode:files" => Ok(ExecOutcome::SwitchMode(ViewMode::Files)),
             "mode:window_mgr" => Ok(ExecOutcome::SwitchMode(ViewMode::WindowManager)),
+            "mode:kill_process" => Ok(ExecOutcome::SwitchMode(ViewMode::KillProcess)),
             "mode:snippets" => Ok(ExecOutcome::SwitchMode(ViewMode::Snippets)),
             "mode:quicklinks" => Ok(ExecOutcome::SwitchMode(ViewMode::Quicklinks)),
             "mode:ai_chat" => Ok(ExecOutcome::SwitchMode(ViewMode::AiChat)),
@@ -527,5 +534,17 @@ mod tests {
 
         let resume = provider.execute("sys:resume_clipboard", "run", &env).unwrap();
         assert!(matches!(resume, ExecOutcome::PauseClipboard { minutes: 0 }));
+
+        let kill_hits = provider.query(&QueryContext {
+            raw_query: "kill".into(),
+            query: "kill".into(),
+            mode: ViewMode::Root,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: SearchPrefs::default(),
+        });
+        assert!(kill_hits.iter().any(|r| r.id == "mode:kill_process"));
+        let switch = provider.execute("mode:kill_process", "run", &env).unwrap();
+        assert!(matches!(switch, ExecOutcome::SwitchMode(ViewMode::KillProcess)));
     }
 }

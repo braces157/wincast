@@ -275,6 +275,7 @@ pub fn resolve_item_title_and_kind(rt: &Arc<SharedRuntime>, id: &str) -> (String
         "mode:clipboard" => Some(("Clipboard History", "Command")),
         "mode:files" => Some(("Search Files", "Command")),
         "mode:window_mgr" => Some(("Window Management", "Command")),
+        "mode:kill_process" => Some(("Kill Process", "Command")),
         "mode:snippets" => Some(("Snippets", "Command")),
         "mode:quicklinks" => Some(("Quicklinks", "Command")),
         "mode:ai_chat" => Some(("Ask AI", "Command")),

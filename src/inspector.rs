@@ -177,6 +177,7 @@ fn resolve_dock_candidate(rt: &SharedRuntime, id: &str) -> Option<DockCandidate>
         "mode:files" => ("Files", "files", "system_commands"),
         "mode:clipboard" => ("Clipboard", "clipboard", "system_commands"),
         "mode:window_mgr" => ("Layouts", "window", "system_commands"),
+        "mode:kill_process" => ("Kill Process", "kill", "system_commands"),
         "mode:quicklinks" => ("Quicklinks", "quicklinks", "system_commands"),
         "mode:snippets" => ("Snippets", "snippets", "system_commands"),
         "sys:settings" => ("Settings", "settings", "system_commands"),
@@ -211,6 +212,7 @@ pub fn build_inspector_for_item(
         "quicklinks" => build_quicklink_snippet_inspector(item),
         "windows_open" => build_open_window_inspector(item),
         "window_commands" => build_window_command_inspector(item),
+        "kill_process" => build_process_inspector(item),
         "ai_chat" => build_ai_command_inspector(rt, item),
         _ => build_generic_inspector(item),
     }
@@ -512,6 +514,7 @@ fn build_command_inspector(
         "mode:files" => "Local file search · Prefix f".to_string(),
         "mode:clipboard" => "Clipboard history & swatches".to_string(),
         "mode:window_mgr" => "Snap & arrange active windows".to_string(),
+        "mode:kill_process" => "Terminate running processes · Prefix kill".to_string(),
         "sys:settings" => "Preferences, hotkeys & themes".to_string(),
         _ => settings
             .aliases
@@ -602,6 +605,11 @@ fn build_command_inspector(
             snap.chips.push(("Center (70%)".into(), "snap".into(), "wm:center_70".into()));
             snap.chips.push(("Maximize".into(), "snap".into(), "wm:maximize".into()));
         }
+        "mode:kill_process" => {
+            snap.chips_title = "Quick actions".into();
+            snap.chips.push(("Open Running Processes".into(), "action".into(), "run".into()));
+            snap.chips.push(("Prefix shortcut: kill <name>".into(), "query".into(), "kill ".into()));
+        }
         "sys:settings" => {
             snap.meta.push(PreviewMetaRow::new("Shortcut", settings.keybinds.open_settings.clone()));
             snap.meta.push(PreviewMetaRow::new("Hotkey", settings.hotkey_label.clone()));
@@ -689,6 +697,54 @@ fn build_open_window_inspector(item: &ResultItem) -> InspectorSnapshot {
             ("Focus Window".into(), "action".into(), "focus".into()),
             ("Close Window".into(), "action".into(), "close".into()),
         ],
+        ..Default::default()
+    }
+}
+
+fn build_process_inspector(item: &ResultItem) -> InspectorSnapshot {
+    let mut stats = Vec::new();
+    let mut meta = Vec::new();
+    let mut text = String::new();
+    if let PreviewContent::Rich { text: win_title, meta: rows, .. } = &item.preview {
+        text = win_title.clone();
+        for row in rows {
+            match row.label.as_str() {
+                "Memory" | "Processes" | "PID" if stats.len() < 3 => {
+                    stats.push((row.value.clone(), row.label.clone()));
+                }
+                _ => meta.push(row.clone()),
+            }
+        }
+    }
+
+    let primary_label = item
+        .actions
+        .first()
+        .map(|a| a.title.clone())
+        .unwrap_or_else(|| "Kill Process".into());
+    let mut chips = vec![(primary_label, "action".into(), "kill".into())];
+    if let Some(kill_all) = item.actions.iter().find(|a| a.id == "kill_all") {
+        chips.push((kill_all.title.clone(), "action".into(), "kill_all".into()));
+    }
+    if let Some(kill_single) = item.actions.iter().find(|a| a.id == "kill_single") {
+        chips.push((kill_single.title.clone(), "action".into(), "kill_single".into()));
+    }
+    chips.push(("Copy PID".into(), "action".into(), "copy_pid".into()));
+    if item.actions.iter().any(|a| a.id == "reveal") {
+        chips.push(("Reveal in Explorer".into(), "action".into(), "reveal".into()));
+    }
+
+    InspectorSnapshot {
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        eyebrow: "Running Process".into(),
+        text,
+        icon_source: item.icon.clone(),
+        icon_key: "kill".into(),
+        stats,
+        meta,
+        chips_title: "Process actions".into(),
+        chips,
         ..Default::default()
     }
 }
