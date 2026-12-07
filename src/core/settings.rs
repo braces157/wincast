@@ -970,4 +970,52 @@ mod tests {
         assert_eq!(loaded_zero.clipboard_retention_days, 0);
         assert_eq!(loaded_zero.clipboard_max_image_mb, 0);
     }
+
+    #[test]
+    fn default_keybinds_are_normalized_and_conflict_free() {
+        let kb = Keybinds::default();
+        let all = [
+            ("toggle_actions", &kb.toggle_actions),
+            ("open_settings", &kb.open_settings),
+            ("cycle_file_filter", &kb.cycle_file_filter),
+            ("toggle_favorite", &kb.toggle_favorite),
+            ("assign_hotkey", &kb.assign_hotkey),
+            ("run_admin", &kb.run_admin),
+            ("reveal_in_explorer", &kb.reveal_in_explorer),
+            ("copy_path", &kb.copy_path),
+            ("open_in_terminal", &kb.open_in_terminal),
+            ("show_in_files", &kb.show_in_files),
+            ("delete_item", &kb.delete_item),
+            ("pin_item", &kb.pin_item),
+            ("close_window", &kb.close_window),
+            ("quit_app", &kb.quit_app),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for (name, chord) in all {
+            assert!(!chord.is_empty(), "default keybind {name} must not be empty");
+            let normalized = normalize_keybind(chord);
+            assert!(!normalized.is_empty(), "default keybind {name}={chord:?} is invalid");
+            let display = format_keybind_display(chord)
+                .unwrap_or_else(|| panic!("default keybind {name}={chord:?} failed display format"));
+            assert_eq!(
+                &display, chord,
+                "default keybind {name} should use canonical display form ({display})"
+            );
+            if let Some(prev) = seen.insert(normalized.clone(), name) {
+                panic!("default keybind conflict: {prev} and {name} both bind {normalized}");
+            }
+        }
+    }
+
+    #[test]
+    fn window_size_presets_match_launcher_size_dimensions() {
+        for preset in [WindowSizePreset::Compact, WindowSizePreset::Default, WindowSizePreset::Large]
+        {
+            assert_eq!(
+                preset.dimensions(),
+                preset.to_launcher_size().logical_dimensions(),
+                "WindowSizePreset::{preset:?} drifted from LauncherSize"
+            );
+        }
+    }
 }

@@ -226,9 +226,7 @@ export global Theme {
             : root.accent_preset == 5 ? #52525B
             : #2563EB);
 
-    out property <color> accent_text_on: root.dark_mode
-        ? (root.accent_preset == 1 ? #FFFFFF : #09131C)
-        : #FFFFFF;
+    out property <color> accent_text_on: root.dark_mode ? #09131C : #FFFFFF;
 
     out property <color> accent_soft_bg: root.dark_mode
         ? (root.accent_preset == 1 ? rgba(110, 139, 255, 0.17)
