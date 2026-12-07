@@ -57,7 +57,7 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/clipboard-dark.png" alt="Clipboard History (Dark)">
-      <br><sub><strong>Clipboard History</strong> — All / Text / Images / Colors / Links filters &amp; live color swatch hero</sub>
+      <br><sub><strong>Clipboard History</strong> — All / Text / Images / Colors / Links / Files filters &amp; live color swatch hero</sub>
     </td>
   </tr>
   <tr>
@@ -94,7 +94,7 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
 | **Search Files (`f `)** | Inline Root Search file hits + dedicated split-pane view with `All` / `Folders` / `Documents` / `Images` / `Code` / `Archives` filters (`Ctrl+F`), folder drill-in (`Tab`), lazy code & image preview, `Everything`-style operators (`ext:rs !target`) |
 | **Favorites, Hotkeys & Aliases** | Pin items to the top (`Ctrl+D`), bind global Windows hotkeys to any app/command/window layout (`Ctrl+H`), set short custom aliases (`f` → Search Files, `v` → VS Code) |
 | **Window Management (`wm `)** | DWM shadow-compensated snapping: Halves, Thirds, Two-Thirds, Center 70%, Maximize, Next/Previous Monitor — all bindable to global hotkeys |
-| **Clipboard History (`cb `)** | Local SQLite + async PNG thumbnail history with `All / Text / Images / Colors / Links` filter pills, live color swatches, pinning, deduplication, direct paste (`SendInput`), and automatic UIPI elevation fallback |
+| **Clipboard History (`cb `)** | Local SQLite + async PNG thumbnail history with `All / Text / Images / Colors / Links / Files` filter pills, live color swatches, pinning, deduplication, direct paste (`SendInput`), and automatic UIPI elevation fallback |
 | **Quicklinks & Snippets** | Built-in Library manager in Settings (`{query}` URL templates + `{date}`, `{time}`, `{clipboard}` snippet tokens) |
 | **Calculator & Utilities** | Instant math, unit & live/offline multi-currency conversions (`fend-core`) with big-metric Inspector hero, direct URL/path opener, HEX/RGB/HSL color converter, UUID v4 & strong password generator, Unix epoch converter |
 | **Full-Canvas Ask AI (`ai ` / `Tab`)** | Streaming AI chat rendered across the full body canvas with structured monospace code blocks, **Ollama**, **OpenAI**, **Anthropic**, **Gemini**, **DeepSeek**, and OpenAI-compatible endpoints, plus Windows Credential Manager API key storage |
@@ -177,7 +177,7 @@ wincast/
 └── website/               # Interactive Wincast landing page & live launcher showcase
 ```
 
-See [DESIGN.md](DESIGN.md) for the full visual system, spacing scale, and verified WCAG 2.1 contrast tables.
+Visual tokens and automated WCAG 2.1 AA / brand-SVG invariants are defined and enforced directly in [ui/theme.slint](ui/theme.slint) and [tests/design_invariants.rs](tests/design_invariants.rs).
 
 ---
 

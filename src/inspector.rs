@@ -599,11 +599,13 @@ fn build_command_inspector(
             snap.chips.push(("Browse Snippets".into(), "action".into(), "run".into()));
         }
         "mode:window_mgr" => {
-            snap.chips_title = "Instant layouts".into();
+            snap.chips_title = "Instant layouts & desktops".into();
             snap.chips.push(("Left Half".into(), "snap".into(), "wm:left_half".into()));
             snap.chips.push(("Right Half".into(), "snap".into(), "wm:right_half".into()));
             snap.chips.push(("Center (70%)".into(), "snap".into(), "wm:center_70".into()));
             snap.chips.push(("Maximize".into(), "snap".into(), "wm:maximize".into()));
+            snap.chips.push(("Prev Desktop".into(), "snap".into(), "wm:prev_desktop".into()));
+            snap.chips.push(("Next Desktop".into(), "snap".into(), "wm:next_desktop".into()));
         }
         "mode:kill_process" => {
             snap.chips_title = "Quick actions".into();
@@ -750,18 +752,23 @@ fn build_process_inspector(item: &ResultItem) -> InspectorSnapshot {
 }
 
 fn build_window_command_inspector(item: &ResultItem) -> InspectorSnapshot {
+    let is_desktop = item.badge == "Desktop";
     InspectorSnapshot {
         title: item.title.clone(),
-        subtitle: "Window Layout".into(),
-        eyebrow: "Window Management".into(),
+        subtitle: if is_desktop { "Virtual Desktop".into() } else { "Window Layout".into() },
+        eyebrow: if is_desktop { "Virtual Desktops".into() } else { "Window Management".into() },
         text: item.subtitle.clone(),
         icon_source: item.icon.clone(),
         icon_key: match &item.icon {
             IconSource::Symbol(s) => s.clone(),
             _ => "window".into(),
         },
-        chips_title: "Apply".into(),
-        chips: vec![(format!("Snap: {}", item.title), "action".into(), "snap".into())],
+        chips_title: if is_desktop { "Run".into() } else { "Apply".into() },
+        chips: vec![(
+            if is_desktop { item.title.clone() } else { format!("Snap: {}", item.title) },
+            "action".into(),
+            "snap".into(),
+        )],
         ..Default::default()
     }
 }

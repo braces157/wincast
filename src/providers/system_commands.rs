@@ -74,9 +74,9 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         id: "mode:window_mgr", title: "Window Management",
-        subtitle: "Snap, tile, and move windows across monitors",
+        subtitle: "Snap, tile, move windows across monitors & switch virtual desktops",
         badge: "Command", symbol: "window", destructive: false,
-        keywords: &["window", "windows", "snap", "tile", "layout", "wm"],
+        keywords: &["window", "windows", "snap", "tile", "layout", "wm", "desktop", "virtual", "workspace", "switch"],
     },
     CommandDef {
         id: "mode:kill_process", title: "Kill Process",
