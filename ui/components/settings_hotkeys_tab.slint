@@ -557,6 +557,48 @@ export component SettingsHotkeysTab inherits VerticalLayout {
             start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
         }
         QuickBindRow {
+            title: "Desktop: Next Desktop";
+            subtitle: "Switch to the next Windows virtual desktop";
+            target_key: "global:window:wm:next_desktop";
+            is_recording: root.recording_keybind == "global:window:wm:next_desktop";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Desktop: Previous Desktop";
+            subtitle: "Switch to the previous Windows virtual desktop";
+            target_key: "global:window:wm:prev_desktop";
+            is_recording: root.recording_keybind == "global:window:wm:prev_desktop";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Desktop: Move Window to Next";
+            subtitle: "Move active window to the next virtual desktop";
+            target_key: "global:window:wm:move_next_desktop";
+            is_recording: root.recording_keybind == "global:window:wm:move_next_desktop";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Desktop: Move Window to Previous";
+            subtitle: "Move active window to the previous virtual desktop";
+            target_key: "global:window:wm:move_prev_desktop";
+            is_recording: root.recording_keybind == "global:window:wm:move_prev_desktop";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Desktop: New Desktop";
+            subtitle: "Create and switch to a new virtual desktop";
+            target_key: "global:window:wm:new_desktop";
+            is_recording: root.recording_keybind == "global:window:wm:new_desktop";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
+            title: "Desktop: Close Desktop";
+            subtitle: "Close the current virtual desktop";
+            target_key: "global:window:wm:close_desktop";
+            is_recording: root.recording_keybind == "global:window:wm:close_desktop";
+            start_bind(k) => { root.recording_keybind = (root.recording_keybind == k ? "" : k); }
+        }
+        QuickBindRow {
             title: "Play / Pause Media";
             subtitle: "Toggle music/video playback globally";
             target_key: "global:command:sys:media_play_pause";

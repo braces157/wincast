@@ -301,6 +301,12 @@ pub fn resolve_item_title_and_kind(rt: &Arc<SharedRuntime>, id: &str) -> (String
         "wm:maximize" => Some(("Window: Maximize", "Window")),
         "wm:next_monitor" => Some(("Window: Next Monitor", "Window")),
         "wm:prev_monitor" => Some(("Window: Previous Monitor", "Window")),
+        "wm:next_desktop" => Some(("Desktop: Next Desktop", "Desktop")),
+        "wm:prev_desktop" => Some(("Desktop: Previous Desktop", "Desktop")),
+        "wm:new_desktop" => Some(("Desktop: New Desktop", "Desktop")),
+        "wm:close_desktop" => Some(("Desktop: Close Desktop", "Desktop")),
+        "wm:move_next_desktop" => Some(("Desktop: Move Window to Next", "Desktop")),
+        "wm:move_prev_desktop" => Some(("Desktop: Move Window to Previous", "Desktop")),
         _ => None,
     };
     if let Some((t, k)) = known {

@@ -4,5 +4,6 @@ pub mod launch;
 pub mod message_loop;
 pub mod paste;
 pub mod startup;
+pub mod virtual_desktop;
 pub mod window_host;
 pub mod window_mgr;
