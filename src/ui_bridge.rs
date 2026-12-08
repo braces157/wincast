@@ -275,6 +275,45 @@ pub fn handle_launch_dock_item(
     }
 }
 
+pub fn handle_reorder_dock_item(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win_weak: &Weak<AppWindow>,
+    from_idx: usize,
+    to_idx: usize,
+) {
+    let Some(win) = win_weak.upgrade() else { return };
+    let visible_ids: Vec<String> = ui
+        .borrow()
+        .dock_targets
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !next.reorder_dock_favorites(&visible_ids, from_idx, to_idx) {
+        return;
+    }
+
+    let save_res = {
+        let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+        next.save(&storage)
+    };
+    if let Err(err) = save_res {
+        show_toast(ui, win_weak, &win, &format!("Save failed: {err}"), true);
+        return;
+    }
+
+    rt.engine.update_prefs(|p| p.favorites = next.favorites.clone());
+    *rt.settings.write().unwrap_or_else(|e| e.into_inner()) = next;
+    refresh_favorites_dock(rt, ui, &win, win_weak);
+    crate::settings_ui::refresh_settings_lists(rt, &win);
+
+    if win.get_query().is_empty() && win.get_mode_label().is_empty() {
+        submit_query(rt, ui, &win, String::new());
+    }
+}
+
 pub fn handle_clipboard_filter_selected(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,

@@ -111,6 +111,24 @@ pub fn format_relative_age(delta_secs: i64) -> String {
     }
 }
 
+const MAX_DOCK_TITLE_CHARS: usize = 16;
+
+pub fn truncate_dock_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.chars().count() <= MAX_DOCK_TITLE_CHARS {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(MAX_DOCK_TITLE_CHARS - 1).collect();
+    let clean = prefix.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | '[' | '-' | '–' | '—' | ':')
+    });
+    if clean.is_empty() {
+        format!("{prefix}…")
+    } else {
+        format!("{clean}…")
+    }
+}
+
 pub fn build_favorites_dock(
     rt: &SharedRuntime,
     settings: &AppSettings,
@@ -124,6 +142,7 @@ pub fn build_favorites_dock(
             break;
         }
         if let Some(mut cand) = resolve_dock_candidate(rt, fav_id) {
+            cand.title = truncate_dock_title(&cand.title);
             cand.slot_hint = format!("Alt {}", out.len() + 1);
             seen.push(cand.id.clone());
             out.push(cand);
@@ -146,6 +165,7 @@ pub fn build_favorites_dock(
             continue;
         }
         if let Some(mut cand) = resolve_dock_candidate(rt, id) {
+            cand.title = truncate_dock_title(&cand.title);
             cand.slot_hint = format!("Alt {}", out.len() + 1);
             seen.push(cand.id.clone());
             out.push(cand);
@@ -996,5 +1016,20 @@ mod tests {
         assert_eq!(blocks[0], ("Run this:".into(), false));
         assert_eq!(blocks[1], ("Get-Process".into(), true));
         assert_eq!(blocks[2], ("Done.".into(), false));
+    }
+
+    #[test]
+    fn truncates_long_dock_titles_cleanly() {
+        assert_eq!(truncate_dock_title("Antigravity"), "Antigravity");
+        assert_eq!(truncate_dock_title("Windows Terminal"), "Windows Terminal");
+        assert_eq!(
+            truncate_dock_title("Discord Phoenix (Development)"),
+            "Discord Phoenix…"
+        );
+        assert_eq!(
+            truncate_dock_title("Some Long App (Dev)"),
+            "Some Long App…"
+        );
+        assert_eq!(truncate_dock_title("  Files  "), "Files");
     }
 }

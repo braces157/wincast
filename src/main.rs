@@ -65,7 +65,7 @@ use crate::settings_ui::{
 use crate::ui_bridge::{
     handle_ai_clear_answer, handle_ai_copy_answer, handle_ai_paste_answer, handle_ai_regenerate,
     handle_clipboard_filter_selected, handle_cycle_clipboard_filter, handle_launch_dock_item,
-    handle_preview_chip_clicked,
+    handle_preview_chip_clicked, handle_reorder_dock_item,
 };
 
 fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
@@ -490,6 +490,14 @@ fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiSt
         app.on_launch_dock_item(move |idx| {
             if idx >= 0 {
                 handle_launch_dock_item(&rt, &ui, &w, idx as usize);
+            }
+        });
+    }
+    {
+        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
+        app.on_reorder_dock_item(move |from_idx, to_idx| {
+            if from_idx >= 0 && to_idx >= 0 {
+                handle_reorder_dock_item(&rt, &ui, &w, from_idx as usize, to_idx as usize);
             }
         });
     }
