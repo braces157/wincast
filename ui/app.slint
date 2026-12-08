@@ -155,6 +155,7 @@ export component AppWindow inherits Window {
     callback copy_preview_clicked();
     callback preview_chip_clicked(string, string);
     callback launch_dock_item(int);
+    callback reorder_dock_item(int, int);
     callback customize_favorites();
     callback fallback_search_files();
     callback fallback_ask_ai();
@@ -530,6 +531,7 @@ export component AppWindow inherits Window {
                 if root.show_dock_now: FavoritesDock {
                     items: root.dock_items;
                     launch_dock_item(i) => { root.launch_dock_item(i); }
+                    reorder_dock_item(from, to) => { root.reorder_dock_item(from, to); }
                     customize_favorites => { root.customize_favorites(); }
                 }
 
