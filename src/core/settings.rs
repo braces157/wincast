@@ -599,6 +599,52 @@ impl AppSettings {
         }
     }
 
+    /// Reorder the visible Favorites Dock by moving `from_idx` to `to_idx`.
+    /// Preserves any favorites beyond the visible dock slots and only promotes
+    /// starter items when needed to keep the moved item at `to_idx`.
+    pub fn reorder_dock_favorites(
+        &mut self,
+        visible_dock_ids: &[String],
+        from_idx: usize,
+        to_idx: usize,
+    ) -> bool {
+        if visible_dock_ids.is_empty()
+            || from_idx >= visible_dock_ids.len()
+            || to_idx >= visible_dock_ids.len()
+            || from_idx == to_idx
+        {
+            return false;
+        }
+
+        let mut reordered = visible_dock_ids.to_vec();
+        let moved = reordered.remove(from_idx);
+        reordered.insert(to_idx, moved);
+
+        let existing_set: std::collections::HashSet<&str> =
+            self.favorites.iter().map(String::as_str).collect();
+        let last_needed = reordered
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(idx, id)| *idx == to_idx || existing_set.contains(id.as_str()))
+            .map(|(idx, _)| idx)
+            .unwrap_or(to_idx);
+
+        let mut next: Vec<String> = reordered.into_iter().take(last_needed + 1).collect();
+        let mut seen: std::collections::HashSet<String> = next.iter().cloned().collect();
+        for fav in &self.favorites {
+            if seen.insert(fav.clone()) {
+                next.push(fav.clone());
+            }
+        }
+
+        if next == self.favorites {
+            return false;
+        }
+        self.favorites = next;
+        true
+    }
+
     pub fn set_alias(&mut self, item_id: &str, alias: &str) {
         let clean = alias.trim().to_lowercase();
         if clean.is_empty() {
@@ -1017,5 +1063,62 @@ mod tests {
                 "WindowSizePreset::{preset:?} drifted from LauncherSize"
             );
         }
+    }
+
+    #[test]
+    fn reorder_dock_favorites_reorders_without_unnecessary_starter_promotion() {
+        let mut settings = AppSettings {
+            favorites: vec!["app:a".into(), "app:b".into()],
+            ..Default::default()
+        };
+        let visible: Vec<String> = vec![
+            "app:a".into(),
+            "app:b".into(),
+            "mode:ai_chat".into(),
+            "mode:files".into(),
+            "mode:clipboard".into(),
+        ];
+
+        // Swap two favorites -> starters stay unpromoted.
+        assert!(settings.reorder_dock_favorites(&visible, 1, 0));
+        assert_eq!(settings.favorites, vec!["app:b", "app:a"]);
+
+        // Drag a starter to slot 0 -> only that starter is promoted.
+        let visible2: Vec<String> = vec![
+            "app:b".into(),
+            "app:a".into(),
+            "mode:ai_chat".into(),
+            "mode:files".into(),
+            "mode:clipboard".into(),
+        ];
+        assert!(settings.reorder_dock_favorites(&visible2, 4, 0));
+        assert_eq!(settings.favorites, vec!["mode:clipboard", "app:b", "app:a"]);
+
+        // Drag a favorite past a starter -> materializes prefix needed to hold its slot.
+        let visible3: Vec<String> = vec![
+            "mode:clipboard".into(),
+            "app:b".into(),
+            "app:a".into(),
+            "mode:ai_chat".into(),
+            "mode:files".into(),
+        ];
+        assert!(settings.reorder_dock_favorites(&visible3, 0, 3));
+        assert_eq!(
+            settings.favorites,
+            vec!["app:b", "app:a", "mode:ai_chat", "mode:clipboard"]
+        );
+
+        // Preserves overflow favorites beyond the 5 visible dock slots.
+        let mut overflow = AppSettings {
+            favorites: vec!["f1".into(), "f2".into(), "f3".into(), "f4".into(), "f5".into(), "f6".into()],
+            ..Default::default()
+        };
+        let vis_overflow: Vec<String> = vec!["f1".into(), "f2".into(), "f3".into(), "f4".into(), "f5".into()];
+        assert!(overflow.reorder_dock_favorites(&vis_overflow, 0, 2));
+        assert_eq!(overflow.favorites, vec!["f2", "f3", "f1", "f4", "f5", "f6"]);
+
+        // No-op on same index or out-of-bounds.
+        assert!(!overflow.reorder_dock_favorites(&vis_overflow, 2, 2));
+        assert!(!overflow.reorder_dock_favorites(&vis_overflow, 9, 0));
     }
 }
