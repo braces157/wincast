@@ -123,6 +123,11 @@ impl Provider for ClipboardProvider {
                 let trimmed = collapse_whitespace(&text);
                 Ok(ExecOutcome::PasteText(trimmed))
             }
+            "smart_paste" => {
+                let entry = load_entry(&env.storage, clip_id)?;
+                let text = entry.text_content.unwrap_or(entry.preview_text);
+                Ok(ExecOutcome::SwitchModeWithQuery(ViewMode::SmartPaste, text))
+            }
             "copy" => {
                 let entry = load_entry(&env.storage, clip_id)?;
                 if entry.kind == "image" {
@@ -359,6 +364,7 @@ fn entry_to_result(
             actions.push(ActionItem::new("open_image", "Open Image", "Ctrl+O"));
         }
         ClipboardFilter::Text => {
+            actions.push(ActionItem::new("smart_paste", "Smart Paste / Translate", "Ctrl+T"));
             actions.push(ActionItem::new("paste_trimmed", "Paste Plain", "Ctrl+Shift+V"));
         }
         _ => {}

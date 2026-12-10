@@ -110,6 +110,11 @@ impl SearchEngine {
         {
             return Some((ViewMode::KillProcess, raw_query[3..].trim().to_string()));
         }
+        if let Some(prefix) = raw_query.get(..3)
+            && prefix.eq_ignore_ascii_case("sp ")
+        {
+            return Some((ViewMode::SmartPaste, raw_query[3..].trim().to_string()));
+        }
         None
     }
 
@@ -223,7 +228,7 @@ impl SearchEngine {
             .find(|p| p.id() == provider_id)
             .ok_or_else(|| anyhow::anyhow!("unknown provider: {provider_id}"))?;
         let outcome = provider.execute(item_id, action_id, env)?;
-        if provider_id != "kill_process"
+        if !matches!(provider_id, "kill_process" | "smart_paste")
             && let Ok(storage) = env.storage.lock()
         {
             let _ = storage.record_launch(item_id);
@@ -359,9 +364,14 @@ fn rank_results(
     let mut fav_hits: Vec<(usize, ResultItem)> = Vec::new();
     let mut frecency_hits: Vec<(ResultItem, i64)> = Vec::new();
 
+    let is_smart_paste = matches!(ctx.mode, ViewMode::SmartPaste);
     for mut item in items {
         if ctx.is_cancelled() {
             return None;
+        }
+        if is_smart_paste {
+            ranked.push(item);
+            continue;
         }
         let fav_pos = ctx.prefs.favorites.iter().position(|id| id == &item.id);
         let alias_opt = ctx.prefs.aliases.get(&item.id).map(String::as_str);
@@ -585,6 +595,8 @@ mod tests {
         assert_eq!(engine.route_query("kill chrome", &ViewMode::Root), (ViewMode::KillProcess, "chrome".into()));
         assert_eq!(engine.route_query("Kill ", &ViewMode::Root), (ViewMode::KillProcess, "".into()));
         assert_eq!(engine.route_query("kp node", &ViewMode::Root), (ViewMode::KillProcess, "node".into()));
+        assert_eq!(engine.route_query("sp 今天天气真不错", &ViewMode::Root), (ViewMode::SmartPaste, "今天天气真不错".into()));
+        assert_eq!(engine.route_query("SP ", &ViewMode::Root), (ViewMode::SmartPaste, "".into()));
         assert_eq!(engine.route_query("你好", &ViewMode::Root), (ViewMode::Root, "你好".into()));
         assert_eq!(engine.route_query("éé", &ViewMode::Root), (ViewMode::Root, "éé".into()));
 

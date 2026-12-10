@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod files_search;
 pub mod kill_process;
 pub mod quicklinks;
+pub mod smart_paste;
 pub mod system_commands;
 pub mod utilities;
 pub mod window_commands;

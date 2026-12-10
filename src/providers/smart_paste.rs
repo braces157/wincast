@@ -1,0 +1,944 @@
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use lru::LruCache;
+
+use crate::core::types::{
+    ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, PreviewMetaRow, QueryContext,
+    ResultItem, ViewMode,
+};
+use crate::extensions::ai_chat::{AiConfig, AiStreamEvent, start_stream};
+use crate::providers::Provider;
+
+pub const ITEM_TRANSLATE_FAST: &str = "sp:translate_fast";
+pub const ITEM_TRANSLATE_AI: &str = "sp:translate_ai";
+pub const ITEM_CLEAN_TEXT: &str = "sp:clean";
+pub const ITEM_SINGLE_LINE: &str = "sp:single_line";
+pub const ITEM_CLEAN_URL: &str = "sp:clean_url";
+pub const ITEM_FIX_GRAMMAR: &str = "sp:grammar";
+pub const ITEM_SUMMARIZE: &str = "sp:summarize";
+
+const TRANSLATE_CACHE_CAP: usize = 128;
+const GTX_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
+const MAX_TRANSLATE_CHARS: usize = 8_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationResult {
+    pub translated: String,
+    pub detected_lang_code: String,
+    pub detected_lang_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedScript {
+    Chinese,
+    Japanese,
+    Korean,
+    Vietnamese,
+    Cyrillic,
+    Arabic,
+    Thai,
+    NonAsciiOther,
+    EnglishAscii,
+}
+
+impl DetectedScript {
+    pub fn is_likely_non_english(self) -> bool {
+        !matches!(self, Self::EnglishAscii)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Chinese => "Chinese (CJK)",
+            Self::Japanese => "Japanese",
+            Self::Korean => "Korean",
+            Self::Vietnamese => "Vietnamese",
+            Self::Cyrillic => "Cyrillic",
+            Self::Arabic => "Arabic",
+            Self::Thai => "Thai",
+            Self::NonAsciiOther => "Non-English (Auto)",
+            Self::EnglishAscii => "English",
+        }
+    }
+}
+
+fn translation_cache() -> &'static Mutex<LruCache<(String, String), TranslationResult>> {
+    static CACHE: OnceLock<Mutex<LruCache<(String, String), TranslationResult>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(TRANSLATE_CACHE_CAP).expect("non-zero cache capacity"),
+        ))
+    })
+}
+
+pub fn lookup_cached_translation(text: &str, target_lang: &str) -> Option<TranslationResult> {
+    let key = (text.trim().to_string(), target_lang.to_ascii_lowercase());
+    if key.0.is_empty() {
+        return None;
+    }
+    let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&key).cloned()
+}
+
+fn store_cached_translation(text: &str, target_lang: &str, result: &TranslationResult) {
+    let key = (text.trim().to_string(), target_lang.to_ascii_lowercase());
+    if key.0.is_empty() {
+        return;
+    }
+    let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.put(key, result.clone());
+}
+
+pub fn translate_to_english_cached(text: &str) -> Result<TranslationResult> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Nothing to translate"));
+    }
+    if let Some(hit) = lookup_cached_translation(trimmed, "en") {
+        return Ok(hit);
+    }
+    let res = translate_via_gtx(trimmed, "en")?;
+    store_cached_translation(trimmed, "en", &res);
+    Ok(res)
+}
+
+fn translate_via_gtx(text: &str, target_lang: &str) -> Result<TranslationResult> {
+    let clipped: String = text.chars().take(MAX_TRANSLATE_CHARS).collect();
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .build(),
+    );
+
+    let mut response = agent
+        .post(GTX_ENDPOINT)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .send_form([
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", target_lang),
+            ("dt", "t"),
+            ("q", clipped.as_str()),
+        ])
+        .context("Google Translate request failed")?;
+
+    let json: serde_json::Value = response
+        .body_mut()
+        .read_json()
+        .context("Failed to parse Google Translate JSON")?;
+
+    let mut parsed = parse_gtx_response(&json)?;
+    let script = detect_script(&clipped);
+    if script.is_likely_non_english()
+        && matches!(
+            parsed.detected_lang_code.to_ascii_lowercase().as_str(),
+            "" | "auto" | "en"
+        )
+    {
+        parsed.detected_lang_name = script.display_name().to_string();
+    }
+    Ok(parsed)
+}
+
+pub fn parse_gtx_response(json: &serde_json::Value) -> Result<TranslationResult> {
+    let segments = json
+        .get(0)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Unexpected translate response format"))?;
+
+    let mut translated = String::new();
+    for seg in segments {
+        if let Some(chunk) = seg.get(0).and_then(|v| v.as_str()) {
+            translated.push_str(chunk);
+        }
+    }
+    let translated = translated.trim().to_string();
+    if translated.is_empty() {
+        return Err(anyhow!("Translate returned empty text"));
+    }
+
+    let code = json
+        .get(2)
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .trim()
+        .to_string();
+    let name = language_display_name(&code);
+
+    Ok(TranslationResult {
+        translated,
+        detected_lang_code: code,
+        detected_lang_name: name,
+    })
+}
+
+pub fn language_display_name(code: &str) -> String {
+    match code.to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-hans" => "Chinese (Simplified)".into(),
+        "zh-tw" | "zh-hant" => "Chinese (Traditional)".into(),
+        "ja" => "Japanese".into(),
+        "ko" => "Korean".into(),
+        "vi" => "Vietnamese".into(),
+        "en" => "English".into(),
+        "es" => "Spanish".into(),
+        "fr" => "French".into(),
+        "de" => "German".into(),
+        "it" => "Italian".into(),
+        "pt" | "pt-br" | "pt-pt" => "Portuguese".into(),
+        "ru" => "Russian".into(),
+        "ar" => "Arabic".into(),
+        "th" => "Thai".into(),
+        "id" => "Indonesian".into(),
+        "ms" => "Malay".into(),
+        "hi" => "Hindi".into(),
+        "nl" => "Dutch".into(),
+        "pl" => "Polish".into(),
+        "tr" => "Turkish".into(),
+        "uk" => "Ukrainian".into(),
+        "auto" | "" => "Auto-detected".into(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+pub fn detect_script(text: &str) -> DetectedScript {
+    let mut has_cjk = false;
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_cyrillic = false;
+    let mut has_arabic = false;
+    let mut has_thai = false;
+    let mut has_vietnamese = false;
+    let mut has_other_non_ascii_letter = false;
+
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            continue;
+        }
+        match ch as u32 {
+            0x3040..=0x30FF | 0x31F0..=0x31FF => has_kana = true,
+            0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => has_hangul = true,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF => has_cjk = true,
+            0x0400..=0x04FF => has_cyrillic = true,
+            0x0600..=0x06FF => has_arabic = true,
+            0x0E00..=0x0E7F => has_thai = true,
+            _ if is_vietnamese_char(ch) => has_vietnamese = true,
+            _ if ch.is_alphabetic() => has_other_non_ascii_letter = true,
+            _ => {}
+        }
+    }
+
+    if has_kana {
+        DetectedScript::Japanese
+    } else if has_hangul {
+        DetectedScript::Korean
+    } else if has_cjk {
+        DetectedScript::Chinese
+    } else if has_vietnamese {
+        DetectedScript::Vietnamese
+    } else if has_cyrillic {
+        DetectedScript::Cyrillic
+    } else if has_arabic {
+        DetectedScript::Arabic
+    } else if has_thai {
+        DetectedScript::Thai
+    } else if has_other_non_ascii_letter {
+        DetectedScript::NonAsciiOther
+    } else {
+        DetectedScript::EnglishAscii
+    }
+}
+
+fn is_vietnamese_char(ch: char) -> bool {
+    matches!(
+        ch,
+        'ă' | 'Ă' | 'â' | 'Â' | 'đ' | 'Đ' | 'ê' | 'Ê' | 'ô' | 'Ô' | 'ơ' | 'Ơ' | 'ư' | 'Ư'
+            | '\u{1EA0}'..='\u{1EF9}'
+    )
+}
+
+pub fn clean_plain_text(text: &str) -> String {
+    let stripped: String = text
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}'
+            )
+        })
+        .collect();
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in normalized.lines() {
+        let collapsed: String = raw_line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if collapsed.is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(collapsed);
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+pub fn join_single_line(text: &str) -> String {
+    clean_plain_text(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const TRACKING_PARAMS: &[&str] = &[
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "fbclid",
+    "gclid",
+    "dclid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "si",
+    "spm",
+    "ref_src",
+    "ref_url",
+    "feature",
+];
+
+pub fn strip_tracking_params(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let (before_frag, frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let (base, query) = before_frag.split_once('?')?;
+
+    let mut kept = Vec::new();
+    let mut removed_any = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        if TRACKING_PARAMS.contains(&key.as_str()) || key.starts_with("utm_") {
+            removed_any = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !removed_any {
+        return None;
+    }
+
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
+}
+
+pub fn sanitize_ai_paste_output(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Strip a single wrapping markdown code fence if the model emitted one
+    if s.starts_with("```")
+        && s.ends_with("```")
+        && s.len() >= 6
+        && let Some(first_nl) = s.find('\n')
+    {
+        let inner = &s[first_nl + 1..s.len() - 3];
+        s = inner.trim().to_string();
+    }
+    // Strip matching straight quotes only if the entire output is a single quoted line
+    if !s.contains('\n')
+        && s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('“') && s.ends_with('”')))
+    {
+        let mut chars = s.chars();
+        chars.next();
+        chars.next_back();
+        s = chars.as_str().trim().to_string();
+    }
+    s
+}
+
+fn run_ai_transform_blocking(config: &AiConfig, system_prompt: &str, user_prompt: &str) -> Result<String> {
+    let mut cfg = config.clone();
+    cfg.system_prompt = Some(system_prompt.to_string());
+
+    let (tx, rx) = mpsc::channel::<AiStreamEvent>();
+    let _handle = start_stream(
+        cfg,
+        user_prompt.to_string(),
+        Box::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+
+    let mut buf = String::new();
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(45)) {
+        match ev {
+            AiStreamEvent::Delta(d) => buf.push_str(&d),
+            AiStreamEvent::Done => break,
+            AiStreamEvent::Error(e) => return Err(anyhow!(e)),
+            AiStreamEvent::Cancelled => return Err(anyhow!("AI request cancelled")),
+        }
+    }
+    let cleaned = sanitize_ai_paste_output(&buf);
+    if cleaned.is_empty() {
+        return Err(anyhow!("AI returned empty text"));
+    }
+    Ok(cleaned)
+}
+
+pub struct SmartPasteProvider {
+    ai_config: Arc<RwLock<AiConfig>>,
+    last_source: RwLock<String>,
+}
+
+impl SmartPasteProvider {
+    pub fn new(ai_config: Arc<RwLock<AiConfig>>) -> Self {
+        Self {
+            ai_config,
+            last_source: RwLock::new(String::new()),
+        }
+    }
+
+    fn current_ai_config(&self) -> AiConfig {
+        self.ai_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn resolve_source_for_query(&self, query: &str) -> (String, bool) {
+        let trimmed = query.trim();
+        if !trimmed.is_empty() {
+            return (trimmed.to_string(), false);
+        }
+        let clip = crate::platform::paste::read_clipboard_text()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        (clip, true)
+    }
+
+    fn resolve_source_for_exec(&self, env: &ExecEnv) -> String {
+        if let Ok(guard) = self.last_source.read()
+            && !guard.trim().is_empty()
+        {
+            return guard.clone();
+        }
+        env.clipboard_text
+            .clone()
+            .or_else(crate::platform::paste::read_clipboard_text)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+}
+
+impl Provider for SmartPasteProvider {
+    fn id(&self) -> &'static str {
+        "smart_paste"
+    }
+
+    fn prefix(&self) -> Option<&'static str> {
+        Some("sp ")
+    }
+
+    fn supports_mode(&self, mode: &ViewMode) -> bool {
+        matches!(mode, ViewMode::SmartPaste)
+    }
+
+    fn query(&self, ctx: &QueryContext) -> Vec<ResultItem> {
+        if ctx.is_cancelled() {
+            return Vec::new();
+        }
+        if !matches!(ctx.mode, ViewMode::SmartPaste) {
+            return Vec::new();
+        }
+
+        let (source, from_clipboard) = self.resolve_source_for_query(&ctx.query);
+        if let Ok(mut guard) = self.last_source.write() {
+            *guard = source.clone();
+        }
+
+        let script = detect_script(&source);
+        let cleaned_url = strip_tracking_params(&source);
+        let is_multiline = source.lines().count() > 1;
+        let has_messy_ws = source != clean_plain_text(&source);
+        let is_foreign = script.is_likely_non_english();
+        let source_tag = if source.is_empty() {
+            "Clipboard is empty — paste or type text above".to_string()
+        } else if from_clipboard {
+            format!("From clipboard · {} chars", source.chars().count())
+        } else {
+            format!("{} · {} chars", script.display_name(), source.chars().count())
+        };
+
+        let cached_tr = (!source.is_empty())
+            .then(|| lookup_cached_translation(&source, "en"))
+            .flatten();
+
+        let (s_tr_fast, s_tr_ai, s_clean, s_single, s_grammar, s_sum) = if is_foreign {
+            (10_000, 9_500, 8_500, 7_500, 8_000, 7_000)
+        } else if has_messy_ws || is_multiline {
+            (7_500, 7_000, 10_000, 9_500, 9_000, 8_000)
+        } else {
+            (7_500, 7_000, 9_000, 8_000, 10_000, 8_500)
+        };
+
+        let mut items = Vec::new();
+
+        if let Some(clean_u) = cleaned_url {
+            items.push(make_sp_item(
+                ITEM_CLEAN_URL,
+                "Clean Tracking URL",
+                "Strip utm_*, fbclid, gclid, si params",
+                "Offline",
+                "quicklinks",
+                10_500,
+                PreviewContent::Rich {
+                    title: "Clean Tracking URL".into(),
+                    text: clean_u.clone(),
+                    is_code: false,
+                    image_path: None,
+                    meta: vec![
+                        PreviewMetaRow::new("Detected", "URL with tracking params"),
+                        PreviewMetaRow::new("Engine", "Local (0ms)"),
+                        PreviewMetaRow::new(
+                            "Length",
+                            format!("{} → {} chars", source.chars().count(), clean_u.chars().count()),
+                        ),
+                    ],
+                },
+            ));
+        }
+
+        // 1. Fast Translate -> English (Google Translate gtx)
+        let tr_preview = if source.is_empty() {
+            PreviewContent::Rich {
+                title: "Translate → English".into(),
+                text: source_tag.clone(),
+                is_code: false,
+                image_path: None,
+                meta: vec![PreviewMetaRow::new("Engine", "Google Translate (Fast)")],
+            }
+        } else if let Some(hit) = cached_tr {
+            PreviewContent::Rich {
+                title: "Translate → English".into(),
+                text: hit.translated.clone(),
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Detected", hit.detected_lang_name),
+                    PreviewMetaRow::new("Engine", "Google Translate (Cached)"),
+                    PreviewMetaRow::new(
+                        "Length",
+                        format!(
+                            "{} → {} chars",
+                            source.chars().count(),
+                            hit.translated.chars().count()
+                        ),
+                    ),
+                ],
+            }
+        } else {
+            PreviewContent::Rich {
+                title: "Translate → English".into(),
+                text: source.clone(),
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Detected", script.display_name()),
+                    PreviewMetaRow::new("Engine", "Google Translate (Fast)"),
+                    PreviewMetaRow::new("Status", "Translating…"),
+                ],
+            }
+        };
+
+        items.push(make_sp_item(
+            ITEM_TRANSLATE_FAST,
+            "Translate → English",
+            if source.is_empty() {
+                "Auto-detect any language → EN"
+            } else {
+                &source_tag
+            },
+            "Fast",
+            "clipboard",
+            s_tr_fast,
+            tr_preview,
+        ));
+
+        // 2. AI Natural Translate -> English
+        let ai_cfg = self.current_ai_config();
+        let ai_engine_label = format!("{} · {}", ai_cfg.backend.as_str(), ai_cfg.model);
+        items.push(make_sp_item(
+            ITEM_TRANSLATE_AI,
+            "Translate (AI Natural)",
+            &format!("Natural English phrasing · {ai_engine_label}"),
+            "AI",
+            "ai",
+            s_tr_ai,
+            PreviewContent::Rich {
+                title: "Translate (AI Natural)".into(),
+                text: if source.is_empty() {
+                    source_tag.clone()
+                } else {
+                    source.clone()
+                },
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Detected", script.display_name()),
+                    PreviewMetaRow::new("Engine", ai_engine_label.clone()),
+                    PreviewMetaRow::new("Action", "Press Enter to translate & paste"),
+                ],
+            },
+        ));
+
+        // 3. Clean Plain Text (Offline)
+        let cleaned_text = clean_plain_text(&source);
+        items.push(make_sp_item(
+            ITEM_CLEAN_TEXT,
+            "Clean Plain Text",
+            "Trim, normalize spaces & strip hidden chars",
+            "Offline",
+            "clipboard",
+            s_clean,
+            PreviewContent::Rich {
+                title: "Clean Plain Text".into(),
+                text: if source.is_empty() {
+                    source_tag.clone()
+                } else {
+                    cleaned_text.clone()
+                },
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Detected", script.display_name()),
+                    PreviewMetaRow::new("Engine", "Local (0ms)"),
+                    PreviewMetaRow::new(
+                        "Length",
+                        format!(
+                            "{} → {} chars",
+                            source.chars().count(),
+                            cleaned_text.chars().count()
+                        ),
+                    ),
+                ],
+            },
+        ));
+
+        // 4. Fix Grammar & Polish (AI)
+        items.push(make_sp_item(
+            ITEM_FIX_GRAMMAR,
+            "Fix Grammar & Polish",
+            &format!("Clear, natural English · {ai_engine_label}"),
+            "AI",
+            "ai",
+            s_grammar,
+            PreviewContent::Rich {
+                title: "Fix Grammar & Polish".into(),
+                text: if source.is_empty() {
+                    source_tag.clone()
+                } else {
+                    source.clone()
+                },
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Detected", script.display_name()),
+                    PreviewMetaRow::new("Engine", ai_engine_label.clone()),
+                    PreviewMetaRow::new("Action", "Press Enter to polish & paste"),
+                ],
+            },
+        ));
+
+        // 5. Join into Single Line (Offline)
+        let single_line = join_single_line(&source);
+        items.push(make_sp_item(
+            ITEM_SINGLE_LINE,
+            "Join into Single Line",
+            "Collapse line breaks into one clean line",
+            "Offline",
+            "clipboard",
+            s_single,
+            PreviewContent::Rich {
+                title: "Join into Single Line".into(),
+                text: if source.is_empty() {
+                    source_tag.clone()
+                } else {
+                    single_line.clone()
+                },
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Lines", format!("{} → 1", source.lines().count().max(1))),
+                    PreviewMetaRow::new("Engine", "Local (0ms)"),
+                    PreviewMetaRow::new(
+                        "Length",
+                        format!(
+                            "{} → {} chars",
+                            source.chars().count(),
+                            single_line.chars().count()
+                        ),
+                    ),
+                ],
+            },
+        ));
+
+        // 6. Summarize (AI)
+        items.push(make_sp_item(
+            ITEM_SUMMARIZE,
+            "Summarize",
+            &format!("Concise bullet points · {ai_engine_label}"),
+            "AI",
+            "ai",
+            s_sum,
+            PreviewContent::Rich {
+                title: "Summarize".into(),
+                text: if source.is_empty() {
+                    source_tag
+                } else {
+                    source
+                },
+                is_code: false,
+                image_path: None,
+                meta: vec![
+                    PreviewMetaRow::new("Detected", script.display_name()),
+                    PreviewMetaRow::new("Engine", ai_engine_label),
+                    PreviewMetaRow::new("Action", "Press Enter to summarize & paste"),
+                ],
+            },
+        ));
+
+        items
+    }
+
+    fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
+        let source = self.resolve_source_for_exec(env);
+        if source.is_empty() {
+            return Ok(ExecOutcome::Toast(
+                "Nothing to transform — paste text or copy something first".into(),
+            ));
+        }
+
+        let transformed = match item_id {
+            ITEM_TRANSLATE_FAST => match translate_to_english_cached(&source) {
+                Ok(res) => res.translated,
+                Err(gtx_err) => {
+                    // Graceful fallback to configured AI backend if available
+                    let cfg = self.current_ai_config();
+                    run_ai_transform_blocking(
+                        &cfg,
+                        "Translate the user's text into natural English. Return ONLY the translated text with no explanation or quotes.",
+                        &source,
+                    )
+                    .map_err(|_| gtx_err)?
+                }
+            },
+            ITEM_TRANSLATE_AI => {
+                let cfg = self.current_ai_config();
+                run_ai_transform_blocking(
+                    &cfg,
+                    "Translate the user's text into natural, idiomatic English. Preserve meaning and tone. Return ONLY the translated text with no preamble, quotes, or explanation.",
+                    &source,
+                )?
+            }
+            ITEM_CLEAN_TEXT => clean_plain_text(&source),
+            ITEM_SINGLE_LINE => join_single_line(&source),
+            ITEM_CLEAN_URL => strip_tracking_params(&source).unwrap_or(source),
+            ITEM_FIX_GRAMMAR => {
+                let cfg = self.current_ai_config();
+                run_ai_transform_blocking(
+                    &cfg,
+                    "Fix grammar, spelling, and clarity while preserving the author's meaning. Return ONLY the improved text with no preamble or explanation.",
+                    &source,
+                )?
+            }
+            ITEM_SUMMARIZE => {
+                let cfg = self.current_ai_config();
+                run_ai_transform_blocking(
+                    &cfg,
+                    "Summarize the user's text into concise bullet points in English. Return ONLY the bullet points with no preamble.",
+                    &source,
+                )?
+            }
+            other => return Err(anyhow!("unknown Smart Paste transform: {other}")),
+        };
+
+        if action_id == "copy" {
+            return Ok(ExecOutcome::CopyAndToast {
+                text: transformed,
+                toast: "Copied transformed text".into(),
+            });
+        }
+        Ok(ExecOutcome::PasteText(transformed))
+    }
+}
+
+fn make_sp_item(
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    badge: &str,
+    icon_symbol: &str,
+    score: i64,
+    preview: PreviewContent,
+) -> ResultItem {
+    ResultItem {
+        id: id.to_string(),
+        provider_id: "smart_paste",
+        title: title.to_string(),
+        subtitle: subtitle.to_string(),
+        badge: badge.to_string(),
+        icon: IconSource::Symbol(icon_symbol.to_string()),
+        score,
+        preview,
+        actions: vec![
+            ActionItem::new("paste", "Paste to Active App", "Enter"),
+            ActionItem::new("copy", "Copy Transformed Text", "Ctrl+Shift+C"),
+        ],
+        keywords: vec!["smart".into(), "paste".into(), "translate".into(), "sp".into()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::storage::Storage;
+    use crate::extensions::ai_chat::AiBackend;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn detects_scripts_accurately() {
+        assert_eq!(detect_script("今天天气真不错，我们去吃饭吧"), DetectedScript::Chinese);
+        assert_eq!(detect_script("お疲れ様です、明日の会議は10時からです"), DetectedScript::Japanese);
+        assert_eq!(detect_script("안녕하세요 오늘 날씨가 좋네요"), DetectedScript::Korean);
+        assert_eq!(detect_script("Hôm nay trời đẹp quá, đi ăn cơm nhé"), DetectedScript::Vietnamese);
+        assert_eq!(detect_script("Привет, как дела?"), DetectedScript::Cyrillic);
+        assert_eq!(detect_script("Hello world 123!"), DetectedScript::EnglishAscii);
+        assert!(detect_script("今天天气真不错").is_likely_non_english());
+        assert!(!detect_script("Hello world").is_likely_non_english());
+    }
+
+    #[test]
+    fn parses_google_gtx_json_response() {
+        let payload = serde_json::json!([
+            [
+                ["The weather is really nice today, ", "今天天气真不错，", null, null, 10],
+                ["let's go eat.", "我们去吃饭吧", null, null, 10]
+            ],
+            null,
+            "zh-CN"
+        ]);
+        let parsed = parse_gtx_response(&payload).unwrap();
+        assert_eq!(parsed.translated, "The weather is really nice today, let's go eat.");
+        assert_eq!(parsed.detected_lang_code, "zh-CN");
+        assert_eq!(parsed.detected_lang_name, "Chinese (Simplified)");
+    }
+
+    #[test]
+    fn cleans_text_and_joins_single_line() {
+        let messy = "  hello\u{200B}   world \r\n\r\n\r\n  second\t line  \n";
+        assert_eq!(clean_plain_text(messy), "hello world\n\nsecond line");
+        assert_eq!(join_single_line(messy), "hello world second line");
+    }
+
+    #[test]
+    fn strips_tracking_url_params_only_when_present() {
+        let dirty = "https://example.com/watch?v=abc123&utm_source=twitter&si=xyz&fbclid=999#t=10";
+        assert_eq!(
+            strip_tracking_params(dirty).as_deref(),
+            Some("https://example.com/watch?v=abc123#t=10")
+        );
+        assert_eq!(strip_tracking_params("https://example.com/watch?v=abc123"), None);
+        assert_eq!(strip_tracking_params("not a url"), None);
+    }
+
+    #[test]
+    fn sanitizes_ai_paste_output() {
+        assert_eq!(sanitize_ai_paste_output("```text\nHello there\n```"), "Hello there");
+        assert_eq!(sanitize_ai_paste_output("\"Hello there\""), "Hello there");
+        assert_eq!(sanitize_ai_paste_output("Line 1\nLine 2"), "Line 1\nLine 2");
+    }
+
+    #[test]
+    fn smart_ranks_foreign_vs_english_inputs() {
+        let cfg = Arc::new(RwLock::new(AiConfig::for_backend(AiBackend::Ollama)));
+        let provider = SmartPasteProvider::new(cfg);
+
+        let zh_ctx = QueryContext {
+            raw_query: "sp 今天天气真不错".into(),
+            query: "今天天气真不错".into(),
+            mode: ViewMode::SmartPaste,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: Default::default(),
+        };
+        let mut zh_items = provider.query(&zh_ctx);
+        zh_items.sort_by_key(|b| std::cmp::Reverse(b.score));
+        assert_eq!(zh_items[0].id, ITEM_TRANSLATE_FAST);
+        assert_eq!(zh_items[1].id, ITEM_TRANSLATE_AI);
+
+        let en_ctx = QueryContext {
+            raw_query: "sp   messy   text  ".into(),
+            query: "  messy   text  ".into(),
+            mode: ViewMode::SmartPaste,
+            generation: 2,
+            cancel_gen: Arc::new(AtomicU64::new(2)),
+            prefs: Default::default(),
+        };
+        let mut en_items = provider.query(&en_ctx);
+        en_items.sort_by_key(|b| std::cmp::Reverse(b.score));
+        assert_eq!(en_items[0].id, ITEM_CLEAN_TEXT);
+    }
+
+    #[test]
+    fn executes_offline_transforms_into_paste_and_copy() {
+        let cfg = Arc::new(RwLock::new(AiConfig::for_backend(AiBackend::Ollama)));
+        let provider = SmartPasteProvider::new(cfg);
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let mut env = ExecEnv::new(0, storage, std::env::temp_dir());
+        env.clipboard_text = Some("  hello   world \n line 2 ".into());
+
+        let paste_out = provider.execute(ITEM_SINGLE_LINE, "paste", &env).unwrap();
+        assert!(matches!(paste_out, ExecOutcome::PasteText(ref t) if t == "hello world line 2"));
+
+        let copy_out = provider.execute(ITEM_CLEAN_TEXT, "copy", &env).unwrap();
+        assert!(matches!(
+            copy_out,
+            ExecOutcome::CopyAndToast { ref text, .. } if text == "hello world\nline 2"
+        ));
+    }
+}
