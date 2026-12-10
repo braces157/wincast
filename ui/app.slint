@@ -67,6 +67,7 @@ export component AppWindow inherits Window {
     in property <bool> has_preview_image: false;
     in property <bool> preview_loading: false;
     in property <bool> preview_is_code: false;
+    in property <bool> preview_is_hero_text: false;
     in property <bool> preview_copyable: false;
     in property <image> preview_icon;
     in property <bool> preview_has_icon: false;
@@ -587,6 +588,7 @@ export component AppWindow inherits Window {
                             has_preview_image: root.has_preview_image;
                             preview_loading: root.preview_loading;
                             preview_is_code: root.preview_is_code;
+                            preview_is_hero_text: root.preview_is_hero_text;
                             preview_copyable: root.preview_copyable;
                             preview_icon: root.preview_icon;
                             preview_has_icon: root.preview_has_icon;

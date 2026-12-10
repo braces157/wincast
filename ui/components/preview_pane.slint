@@ -12,6 +12,7 @@ export component PreviewPane inherits Rectangle {
     in property <bool> has_preview_image: false;
     in property <bool> preview_loading: false;
     in property <bool> preview_is_code: false;
+    in property <bool> preview_is_hero_text: false;
     in property <bool> preview_copyable: false;
     in property <image> preview_icon;
     in property <bool> preview_has_icon: false;
@@ -335,8 +336,32 @@ export component PreviewPane inherits Rectangle {
                     }
                 }
 
-                // 7. Body / Description Text (omitted when Big Metric or Color Swatch already presents value)
-                if root.preview_text != "" && !root.preview_is_code && root.preview_big_value == "" && !root.preview_has_swatch: Text {
+                // 6b. Hero Output Card (Smart Paste translations & transformed text)
+                if root.preview_text != "" && root.preview_is_hero_text && !root.preview_is_code && root.preview_big_value == "" && !root.preview_has_swatch: Rectangle {
+                    border-radius: Theme.radius_panel;
+                    background: Theme.surface_card;
+                    border-width: 1px;
+                    border-color: Theme.accent_border;
+
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 13px;
+                        padding-bottom: 13px;
+
+                        Text {
+                            text: root.preview_text;
+                            font-family: Theme.font_sans;
+                            font-size: 16px;
+                            font-weight: 500;
+                            color: Theme.text_selected_primary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // 7. Body / Description Text (omitted when Big Metric, Hero Output, or Color Swatch already presents value)
+                if root.preview_text != "" && !root.preview_is_code && !root.preview_is_hero_text && root.preview_big_value == "" && !root.preview_has_swatch: Text {
                     text: root.preview_text;
                     font-family: root.has_preview_image ? Theme.font_mono : Theme.font_sans;
                     font-size: root.has_preview_image ? Theme.font_caption : 12.5px;

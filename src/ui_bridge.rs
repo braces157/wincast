@@ -65,6 +65,7 @@ pub fn clear_inspector_ui(win: &AppWindow) {
     win.set_preview_big_value(SharedString::new());
     win.set_preview_text(SharedString::new());
     win.set_preview_is_code(false);
+    win.set_preview_is_hero_text(false);
     win.set_preview_copyable(false);
     win.set_preview_image(Image::default());
     win.set_has_preview_image(false);
@@ -91,6 +92,7 @@ pub fn apply_inspector_snapshot(
     win.set_preview_eyebrow(SharedString::from(snap.eyebrow.as_str()));
     win.set_preview_big_value(SharedString::from(snap.big_value.as_str()));
     win.set_preview_is_code(snap.is_code);
+    win.set_preview_is_hero_text(snap.is_hero_text);
     win.set_preview_copyable(snap.copyable);
     win.set_preview_loading(snap.loading);
 
