@@ -414,6 +414,8 @@ pub fn apply_query_response(
             if result_count == 1 { "· 1 item".into() } else { format!("· {result_count} items") }
         } else if matches!(resp.mode, ViewMode::KillProcess) {
             if result_count == 1 { "· 1 process".into() } else { format!("· {result_count} processes") }
+        } else if matches!(resp.mode, ViewMode::SmartPaste) {
+            if result_count == 1 { "· 1 transform".into() } else { format!("· {result_count} transforms") }
         } else if !resp.is_empty_query && result_count > 0 {
             if result_count == 1 { "· 1 result".into() } else { format!("· {result_count} results") }
         } else {
@@ -591,6 +593,73 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
 
     let snap = build_inspector_for_item(rt, &item, &settings);
     apply_inspector_snapshot(rt, win, &snap);
+    if item.provider_id == "smart_paste"
+        && item.id == crate::providers::smart_paste::ITEM_TRANSLATE_FAST
+        && snap.loading
+        && !snap.text.trim().is_empty()
+    {
+        schedule_smart_paste_translate_preview(rt, win, snap.text);
+    }
+}
+
+fn schedule_smart_paste_translate_preview(
+    rt: &Arc<SharedRuntime>,
+    win: &AppWindow,
+    source: String,
+) {
+    let preview_gen = rt.icons.next_preview_gen();
+    let rt_icons = Arc::clone(&rt.icons);
+    let w_weak = win.as_weak();
+    let src_len = source.chars().count();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        if !rt_icons.is_preview_gen_current(preview_gen) {
+            return;
+        }
+        let outcome = crate::providers::smart_paste::translate_to_english_cached(&source);
+        let _ = slint::invoke_from_event_loop(move || {
+            if !rt_icons.is_preview_gen_current(preview_gen) {
+                return;
+            }
+            let Some(w) = w_weak.upgrade() else { return };
+            w.set_preview_loading(false);
+            match outcome {
+                Ok(res) => {
+                    let out_len = res.translated.chars().count();
+                    w.set_preview_text(SharedString::from(res.translated.as_str()));
+                    w.set_preview_copyable(true);
+                    let meta = vec![
+                        crate::UiMetaRow {
+                            label: "Detected".into(),
+                            value: res.detected_lang_name.into(),
+                        },
+                        crate::UiMetaRow {
+                            label: "Engine".into(),
+                            value: "Google Translate".into(),
+                        },
+                        crate::UiMetaRow {
+                            label: "Length".into(),
+                            value: format!("{src_len} → {out_len} chars").into(),
+                        },
+                    ];
+                    w.set_preview_meta(ModelRc::new(VecModel::from(meta)));
+                }
+                Err(err) => {
+                    let meta = vec![
+                        crate::UiMetaRow {
+                            label: "Engine".into(),
+                            value: "Google Translate".into(),
+                        },
+                        crate::UiMetaRow {
+                            label: "Status".into(),
+                            value: format!("Error: {err}").into(),
+                        },
+                    ];
+                    w.set_preview_meta(ModelRc::new(VecModel::from(meta)));
+                }
+            }
+        });
+    });
 }
 
 pub fn filter_actions(ui: &Rc<RefCell<UiState>>, win: &AppWindow, filter: &str) {
@@ -620,6 +689,7 @@ fn set_actions_model(win: &AppWindow, actions: &[ActionItem], filter: &str) {
 fn is_slow_command(provider_id: &str, item_id: &str) -> bool {
     provider_id == "scripts"
         || provider_id == "kill_process"
+        || provider_id == "smart_paste"
         || matches!(
             item_id,
             "sys:refresh_apps"
@@ -1357,6 +1427,7 @@ fn dispatch_custom_hotkey(
                 "mode:files" => Some(ViewMode::Files),
                 "mode:window_mgr" => Some(ViewMode::WindowManager),
                 "mode:kill_process" => Some(ViewMode::KillProcess),
+                "mode:smart_paste" => Some(ViewMode::SmartPaste),
                 "mode:snippets" => Some(ViewMode::Snippets),
                 "mode:quicklinks" => Some(ViewMode::Quicklinks),
                 "mode:ai_chat" => Some(ViewMode::AiChat),

@@ -85,6 +85,12 @@ const COMMANDS: &[CommandDef] = &[
         keywords: &["kill", "kp", "process", "processes", "terminate", "end", "task", "stop", "force", "quit", "pid", "ram", "memory"],
     },
     CommandDef {
+        id: "mode:smart_paste", title: "Smart Paste",
+        subtitle: "Translate any language to English, clean text, or polish with AI and paste",
+        badge: "Command", symbol: "clipboard", destructive: false,
+        keywords: &["smart", "paste", "sp", "translate", "english", "chinese", "japanese", "vietnamese", "clean", "grammar", "rewrite"],
+    },
+    CommandDef {
         id: "mode:snippets", title: "Snippets",
         subtitle: "Expand dynamic text templates into the active app",
         badge: "Command", symbol: "snippets", destructive: false,
@@ -317,6 +323,7 @@ impl Provider for SystemCommandsProvider {
             "mode:files" => Ok(ExecOutcome::SwitchMode(ViewMode::Files)),
             "mode:window_mgr" => Ok(ExecOutcome::SwitchMode(ViewMode::WindowManager)),
             "mode:kill_process" => Ok(ExecOutcome::SwitchMode(ViewMode::KillProcess)),
+            "mode:smart_paste" => Ok(ExecOutcome::SwitchMode(ViewMode::SmartPaste)),
             "mode:snippets" => Ok(ExecOutcome::SwitchMode(ViewMode::Snippets)),
             "mode:quicklinks" => Ok(ExecOutcome::SwitchMode(ViewMode::Quicklinks)),
             "mode:ai_chat" => Ok(ExecOutcome::SwitchMode(ViewMode::AiChat)),

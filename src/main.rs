@@ -54,6 +54,7 @@ use crate::providers::clipboard::ClipboardProvider;
 use crate::providers::files_search::FilesSearchProvider;
 use crate::providers::kill_process::KillProcessProvider;
 use crate::providers::quicklinks::QuicklinksSnippetsProvider;
+use crate::providers::smart_paste::SmartPasteProvider;
 use crate::providers::system_commands::SystemCommandsProvider;
 use crate::providers::utilities::UtilitiesProvider;
 use crate::providers::window_commands::WindowCommandsProvider;
@@ -109,6 +110,7 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
                 .with_ntfs_status(ntfs_status_cb),
         ),
         Arc::new(ScriptCommandsProvider::new(Vec::new())),
+        Arc::new(SmartPasteProvider::new(Arc::clone(&ai_config))),
         Arc::new(AiChatProvider::new_shared(Arc::clone(&ai_config))),
     ];
 

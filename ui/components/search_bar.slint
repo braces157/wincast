@@ -39,6 +39,7 @@ export component SearchBar inherits Rectangle {
         : root.mode_label == "Snippets" ? "snippets"
         : root.mode_label == "Quicklinks" ? "quicklinks"
         : root.mode_label == "Window" ? "window"
+        : root.mode_label == "Smart Paste" ? "clipboard"
         : root.mode_label == "Settings" ? "settings"
         : "script";
 

@@ -17,6 +17,7 @@ pub struct InspectorSnapshot {
     pub big_value: String,
     pub text: String,
     pub is_code: bool,
+    pub is_hero_text: bool,
     pub image_path: Option<PathBuf>,
     pub icon_key: String,
     pub icon_source: IconSource,
@@ -233,6 +234,7 @@ pub fn build_inspector_for_item(
         "windows_open" => build_open_window_inspector(item),
         "window_commands" => build_window_command_inspector(item),
         "kill_process" => build_process_inspector(item),
+        "smart_paste" => build_smart_paste_inspector(item),
         "ai_chat" => build_ai_command_inspector(rt, item),
         _ => build_generic_inspector(item),
     }
@@ -385,6 +387,8 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
                     snap.chips
                         .push(("Open Link".into(), "action".into(), "open_link".into()));
                 } else {
+                    snap.chips
+                        .push(("Smart Paste / Translate".into(), "action".into(), "smart_paste".into()));
                     snap.chips
                         .push(("Paste Plain".into(), "action".into(), "paste_trimmed".into()));
                 }
@@ -767,6 +771,41 @@ fn build_process_inspector(item: &ResultItem) -> InspectorSnapshot {
         meta,
         chips_title: "Process actions".into(),
         chips,
+        ..Default::default()
+    }
+}
+
+fn build_smart_paste_inspector(item: &ResultItem) -> InspectorSnapshot {
+    let mut text = String::new();
+    let mut meta = Vec::new();
+    if let PreviewContent::Rich { text: body, meta: rows, .. } = &item.preview {
+        text = body.clone();
+        meta = rows.clone();
+    }
+    let loading = meta
+        .iter()
+        .any(|r| r.label == "Status" && r.value.contains("Translating"));
+    let eyebrow = match item.badge.as_str() {
+        "Fast" => "Smart Paste · Translate",
+        "Offline" => "Smart Paste · Offline",
+        "AI" => "Smart Paste · AI",
+        _ => "Smart Paste",
+    };
+
+    InspectorSnapshot {
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        eyebrow: eyebrow.into(),
+        text: text.clone(),
+        is_hero_text: true,
+        copyable: !loading && !text.is_empty(),
+        loading,
+        meta,
+        chips_title: "Quick actions".into(),
+        chips: vec![
+            ("Paste to Active App".into(), "action".into(), "paste".into()),
+            ("Copy Transformed Text".into(), "action".into(), "copy".into()),
+        ],
         ..Default::default()
     }
 }
