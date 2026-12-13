@@ -126,7 +126,13 @@ All launcher & action shortcuts can be customized in **Settings → Shortcuts** 
 
 ## External hotkey integrations
 
-Hotkey tools can toggle a running Wincast instance by posting `Wincast_Toggle` to its message-only window. This avoids combining a simulated keypress with a modifier the user is already holding. Use `Wincast_Show` to open or refocus the launcher without closing it.
+Hotkey tools and window managers can toggle a running Wincast instance in three ways (all avoiding simulated keystrokes):
+
+1. **Targeted message (recommended):** post `Wincast_Toggle` to Wincast's `HWND_MESSAGE` window (`WincastMessageWindow`).
+2. **Broadcast message:** send `Wincast_Toggle` via `HWND_BROADCAST` (received by Wincast's hidden top-level `WincastBroadcastWindow`, with UIPI message filtering allowed for cross-elevation tools).
+3. **CLI flag:** run `wincast.exe --toggle` (or `--show`), which grants foreground permission to the running instance and exits immediately.
+
+Use `Wincast_Show` to open or refocus the launcher without closing it.
 
 ```cpp
 #include <windows.h>

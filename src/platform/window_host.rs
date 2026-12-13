@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, w};
 
 const TRAY_DEBOUNCE: Duration = Duration::from_millis(150);
-const SHOW_BLUR_GRACE: Duration = Duration::from_millis(120);
+const SHOW_BLUR_GRACE: Duration = Duration::from_millis(250);
 const DEFAULT_WIDTH: i32 = 920;
 const DEFAULT_HEIGHT: i32 = 580;
 const MIN_LAUNCHER_WIDTH: i32 = 560;
@@ -83,6 +83,7 @@ pub struct WindowHost {
     active_monitor: AtomicIsize,
     current_dpi: AtomicU32,
     logical_open: AtomicBool,
+    focus_received_since_show: AtomicBool,
     pause_blur_hide: AtomicBool,
     cloaked: AtomicBool,
     pending_uncloak: AtomicBool,
@@ -100,6 +101,7 @@ impl WindowHost {
             active_monitor: AtomicIsize::new(0),
             current_dpi: AtomicU32::new(0),
             logical_open: AtomicBool::new(false),
+            focus_received_since_show: AtomicBool::new(false),
             pause_blur_hide: AtomicBool::new(false),
             cloaked: AtomicBool::new(false),
             pending_uncloak: AtomicBool::new(false),
@@ -212,9 +214,20 @@ impl WindowHost {
         }
     }
 
+    pub fn mark_focused(&self) {
+        if self.is_logical_open() {
+            self.focus_received_since_show.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn has_received_focus_since_show(&self) -> bool {
+        self.focus_received_since_show.load(Ordering::SeqCst)
+    }
+
     pub fn should_hide_on_blur(&self) -> bool {
         self.is_logical_open()
             && self.is_visible()
+            && self.has_received_focus_since_show()
             && !self.recently_shown()
             && !self.is_blur_hide_paused()
     }
@@ -317,6 +330,7 @@ impl WindowHost {
         let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
 
         self.logical_open.store(true, Ordering::SeqCst);
+        self.focus_received_since_show.store(fg_raw == hwnd_raw, Ordering::SeqCst);
         if let Ok(mut guard) = self.last_shown_at.lock() {
             *guard = Some(Instant::now());
         }
@@ -334,6 +348,9 @@ impl WindowHost {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
             force_foreground(hwnd);
+            if GetForegroundWindow() == hwnd {
+                self.focus_received_since_show.store(true, Ordering::SeqCst);
+            }
         }
         if needs_cloak {
             self.pending_uncloak.store(true, Ordering::SeqCst);
@@ -357,6 +374,7 @@ impl WindowHost {
 
     pub fn hide_launcher(&self) {
         self.logical_open.store(false, Ordering::SeqCst);
+        self.focus_received_since_show.store(false, Ordering::SeqCst);
         self.pending_uncloak.store(false, Ordering::SeqCst);
         let hwnd_raw = self.launcher_hwnd();
         if hwnd_raw == 0 {
@@ -718,8 +736,16 @@ mod tests {
         assert!(host.should_ignore_tray_open());
 
         assert!(!host.is_logical_open());
+        assert!(!host.has_received_focus_since_show());
+        host.mark_focused();
+        assert!(!host.has_received_focus_since_show());
         host.set_logical_open(true);
         assert!(host.is_logical_open());
+        host.mark_focused();
+        assert!(host.has_received_focus_since_show());
+        host.hide_launcher();
+        assert!(!host.has_received_focus_since_show());
+        host.set_logical_open(true);
 
         assert!(!host.is_blur_hide_paused());
         host.set_pause_blur_hide(true);

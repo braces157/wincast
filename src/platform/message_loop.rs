@@ -4,6 +4,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -25,12 +26,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
-    WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    ASFW_ANY, AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE,
+    KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -42,6 +44,7 @@ pub const WIN_TAP_HOTKEY_ID: i32 = 2;
 const WM_APP_CMD: u32 = WM_APP + 1;
 const CLIPBOARD_TIMER_ID: usize = 1;
 const CLIPBOARD_DEBOUNCE_MS: u32 = 80;
+const EXTERNAL_TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(50);
 const MAX_CLIPBOARD_RETRIES: u8 = 2;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
@@ -113,8 +116,22 @@ impl MessageLoopHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingInstanceAction {
+    Show,
+    Toggle,
+}
+
 pub fn notify_existing_instance() -> bool {
-    let msg = unsafe { RegisterWindowMessageW(w!("Wincast_Show")) };
+    signal_existing_instance(ExistingInstanceAction::Show)
+}
+
+pub fn signal_existing_instance(action: ExistingInstanceAction) -> bool {
+    let msg_name = match action {
+        ExistingInstanceAction::Show => w!("Wincast_Show"),
+        ExistingInstanceAction::Toggle => w!("Wincast_Toggle"),
+    };
+    let msg = unsafe { RegisterWindowMessageW(msg_name) };
     if msg == 0 {
         return false;
     }
@@ -123,7 +140,17 @@ pub fn notify_existing_instance() -> bool {
     }) else {
         return false;
     };
-    !hwnd.0.is_null() && unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_ok() }
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut existing_pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut existing_pid)) };
+    if existing_pid != 0 {
+        // Grant foreground activation permission from this newly launched foreground
+        // process so the existing background instance can reliably focus itself.
+        let _ = unsafe { AllowSetForegroundWindow(existing_pid) };
+    }
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 struct ClipFormats {
@@ -176,12 +203,68 @@ struct LoopState {
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     commands: Arc<Mutex<VecDeque<LoopCommand>>>,
     launcher_messages: LauncherMessages,
+    broadcast_hwnd: Option<HWND>,
+    last_external_trigger: Option<(u32, Instant)>,
     formats: ClipFormats,
     registered_hotkeys: HashSet<i32>,
     current_toggle_hotkey: (u32, u32, String),
     clipboard_paused: bool,
     last_clipboard_seq: u32,
     clipboard_retry_count: u8,
+}
+
+fn should_accept_external_message(
+    last: &mut Option<(u32, Instant)>,
+    msg: u32,
+    now: Instant,
+) -> bool {
+    if let Some((prev_msg, prev_at)) = *last
+        && prev_msg == msg
+        && now.saturating_duration_since(prev_at) < EXTERNAL_TRIGGER_DEDUP_WINDOW
+    {
+        return false;
+    }
+    *last = Some((msg, now));
+    true
+}
+
+unsafe fn allow_uipi_launcher_messages(hwnd: HWND, msgs: &LauncherMessages) {
+    for msg in [msgs.show, msgs.toggle] {
+        if msg != 0 {
+            let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None) };
+        }
+    }
+}
+
+fn create_broadcast_window(hinstance: Option<HINSTANCE>) -> Option<HWND> {
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(broadcast_wnd_proc),
+        hInstance: hinstance.unwrap_or_default(),
+        lpszClassName: w!("WincastBroadcastWindow"),
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassW(&wc) };
+
+    // Hidden top-level tool window (never shown) so HWND_BROADCAST messages such as
+    // Wincast_Toggle, Wincast_Show, and WM_SETTINGCHANGE reach Wincast even though
+    // Win32 never delivers broadcasts to HWND_MESSAGE windows.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("WincastBroadcastWindow"),
+            w!("WincastBroadcast"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+    }
+    .ok()
 }
 
 fn run_loop(
@@ -222,12 +305,23 @@ fn run_loop(
         }
     };
 
+    let broadcast_hwnd = create_broadcast_window(hinstance);
+    let launcher_messages = LauncherMessages::register();
+    unsafe {
+        allow_uipi_launcher_messages(hwnd, &launcher_messages);
+        if let Some(bh) = broadcast_hwnd {
+            allow_uipi_launcher_messages(bh, &launcher_messages);
+        }
+    }
+
     let default_mods = (MOD_ALT | MOD_NOREPEAT).0;
     let default_vk = u32::from(VK_SPACE.0);
     let mut state = Box::new(LoopState {
         on_event: Arc::clone(&on_event),
         commands,
-        launcher_messages: LauncherMessages::register(),
+        launcher_messages,
+        broadcast_hwnd,
+        last_external_trigger: None,
         formats: ClipFormats::register(),
         registered_hotkeys: HashSet::new(),
         current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
@@ -251,7 +345,12 @@ fn run_loop(
     }
     let _ = unsafe { AddClipboardFormatListener(hwnd) };
     let state_ptr = Box::into_raw(state);
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        if let Some(bh) = broadcast_hwnd {
+            SetWindowLongPtrW(bh, GWLP_USERDATA, state_ptr as isize);
+        }
+    }
 
     let _tray: Option<TrayIcon> = init_tray(Arc::clone(&on_event));
     MESSAGE_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -265,6 +364,10 @@ fn run_loop(
             DispatchMessageW(&msg);
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if let Some(bh) = (*state_ptr).broadcast_hwnd.take() {
+            SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(bh);
+        }
         drop(Box::from_raw(state_ptr));
     }
     MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
@@ -311,6 +414,42 @@ fn build_tray_icon() -> Result<Icon> {
         .map_err(|e| anyhow!("tray icon resource {res_id} error: {e}"))
 }
 
+fn dispatch_external_launcher_message(state: &mut LoopState, msg: u32, event: PlatformEvent) {
+    if !should_accept_external_message(&mut state.last_external_trigger, msg, Instant::now()) {
+        return;
+    }
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    (state.on_event)(event);
+}
+
+unsafe extern "system" fn broadcast_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LoopState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *ptr };
+
+    if let Some(event) = state.launcher_messages.event(msg) {
+        dispatch_external_launcher_message(state, msg, event);
+        return LRESULT(0);
+    }
+    if msg == WM_SETTINGCHANGE {
+        if lparam.0 != 0
+            && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
+                == Some("ImmersiveColorSet")
+        {
+            (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LoopState;
     if ptr.is_null() {
@@ -319,8 +458,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let state = unsafe { &mut *ptr };
 
     if let Some(event) = state.launcher_messages.event(msg) {
-        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        (state.on_event)(event);
+        dispatch_external_launcher_message(state, msg, event);
         return LRESULT(0);
     }
     match msg {
@@ -372,6 +510,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = UnregisterHotKey(Some(hwnd), id);
                 }
                 state.registered_hotkeys.clear();
+                if let Some(bh) = state.broadcast_hwnd.take() {
+                    SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(bh);
+                }
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -872,6 +1014,31 @@ mod tests {
         assert!(matches!(messages.event(toggle), Some(PlatformEvent::ToggleLauncher)));
         assert!(messages.event(WM_HOTKEY).is_none());
         assert!(LauncherMessages { show: 0, toggle: 0 }.event(0).is_none());
+    }
+
+    #[test]
+    fn external_trigger_dedup_suppresses_duplicate_burst_only() {
+        let base = Instant::now();
+        let mut last = None;
+        assert!(should_accept_external_message(&mut last, 0xC100, base));
+        // Duplicate same message within 50ms (e.g. caller sent both targeted + broadcast) is suppressed.
+        assert!(!should_accept_external_message(
+            &mut last,
+            0xC100,
+            base + Duration::from_millis(20),
+        ));
+        // A different message ID is accepted immediately.
+        assert!(should_accept_external_message(
+            &mut last,
+            0xC101,
+            base + Duration::from_millis(25),
+        ));
+        // Same message after the dedup window elapses is accepted again.
+        assert!(should_accept_external_message(
+            &mut last,
+            0xC101,
+            base + Duration::from_millis(90),
+        ));
     }
 
     #[test]
