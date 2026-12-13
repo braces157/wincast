@@ -148,10 +148,34 @@ impl ClipFormats {
     }
 }
 
+struct LauncherMessages {
+    show: u32,
+    toggle: u32,
+}
+
+impl LauncherMessages {
+    fn register() -> Self {
+        Self {
+            show: unsafe { RegisterWindowMessageW(w!("Wincast_Show")) },
+            toggle: unsafe { RegisterWindowMessageW(w!("Wincast_Toggle")) },
+        }
+    }
+
+    fn event(&self, msg: u32) -> Option<PlatformEvent> {
+        // Registration failure returns zero, which is also WM_NULL.
+        match msg {
+            0 => None,
+            m if m == self.show => Some(PlatformEvent::ShowLauncher),
+            m if m == self.toggle => Some(PlatformEvent::ToggleLauncher),
+            _ => None,
+        }
+    }
+}
+
 struct LoopState {
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     commands: Arc<Mutex<VecDeque<LoopCommand>>>,
-    show_msg: u32,
+    launcher_messages: LauncherMessages,
     formats: ClipFormats,
     registered_hotkeys: HashSet<i32>,
     current_toggle_hotkey: (u32, u32, String),
@@ -200,11 +224,10 @@ fn run_loop(
 
     let default_mods = (MOD_ALT | MOD_NOREPEAT).0;
     let default_vk = u32::from(VK_SPACE.0);
-    let show_msg = unsafe { RegisterWindowMessageW(w!("Wincast_Show")) };
     let mut state = Box::new(LoopState {
         on_event: Arc::clone(&on_event),
         commands,
-        show_msg,
+        launcher_messages: LauncherMessages::register(),
         formats: ClipFormats::register(),
         registered_hotkeys: HashSet::new(),
         current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
@@ -295,9 +318,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
     let state = unsafe { &mut *ptr };
 
-    if msg == state.show_msg && state.show_msg != 0 {
+    if let Some(event) = state.launcher_messages.event(msg) {
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        (state.on_event)(PlatformEvent::ShowLauncher);
+        (state.on_event)(event);
         return LRESULT(0);
     }
     match msg {
@@ -839,6 +862,17 @@ fn probe_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
+
+    #[test]
+    fn launcher_messages_distinguish_show_and_toggle() {
+        let messages = LauncherMessages::register();
+        let show = unsafe { RegisterWindowMessageW(w!("Wincast_Show")) };
+        let toggle = unsafe { RegisterWindowMessageW(w!("Wincast_Toggle")) };
+        assert!(matches!(messages.event(show), Some(PlatformEvent::ShowLauncher)));
+        assert!(matches!(messages.event(toggle), Some(PlatformEvent::ToggleLauncher)));
+        assert!(messages.event(WM_HOTKEY).is_none());
+        assert!(LauncherMessages { show: 0, toggle: 0 }.event(0).is_none());
+    }
 
     #[test]
     fn choose_clipboard_format_priorities() {

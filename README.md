@@ -124,6 +124,22 @@ All launcher & action shortcuts can be customized in **Settings → Shortcuts** 
 
 ---
 
+## External hotkey integrations
+
+Hotkey tools can toggle a running Wincast instance by posting `Wincast_Toggle` to its message-only window. This avoids combining a simulated keypress with a modifier the user is already holding. Use `Wincast_Show` to open or refocus the launcher without closing it.
+
+```cpp
+#include <windows.h>
+
+bool ToggleWincast() {
+    const UINT message = RegisterWindowMessageW(L"Wincast_Toggle");
+    const HWND window = FindWindowExW(HWND_MESSAGE, nullptr, L"WincastMessageWindow", L"Wincast");
+    return message != 0 && window != nullptr && PostMessageW(window, message, 0, 0);
+}
+```
+
+Post once per tap. A successful return means Windows queued the message. If Wincast is unavailable, skip the tap to avoid a shortcut collision. If multiple profiles are running, use `GetWindowThreadProcessId` to select the intended window.
+
 ## Building from Source
 
 ### Prerequisites
