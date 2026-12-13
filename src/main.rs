@@ -42,7 +42,9 @@ use crate::extensions::host::ExtensionHost;
 use crate::extensions::script_commands::ScriptCommandsProvider;
 use crate::indexer::FileIndexManager;
 use crate::platform::icons::IconLoader;
-use crate::platform::message_loop::{LoopCommand, MessageLoopHandle, notify_existing_instance};
+use crate::platform::message_loop::{
+    ExistingInstanceAction, LoopCommand, MessageLoopHandle, signal_existing_instance,
+};
 use crate::platform::startup::is_launch_at_startup_enabled;
 use crate::platform::window_host::{
     WindowHost, configure_window, set_backdrop_mode, system_uses_dark_mode,
@@ -214,8 +216,16 @@ fn main() -> anyhow::Result<()> {
         return crate::indexer::service::uninstall_service();
     }
 
+    let cli_toggle = args.iter().any(|a| a == "--toggle");
+    let _cli_show = args.iter().any(|a| a == "--show");
+
     let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
-        let _ = notify_existing_instance();
+        let action = if cli_toggle {
+            ExistingInstanceAction::Toggle
+        } else {
+            ExistingInstanceAction::Show
+        };
+        let _ = signal_existing_instance(action);
         return Ok(());
     };
 
@@ -579,6 +589,9 @@ fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<U
         }
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
             host.set_current_dpi((*scale_factor * 96.0).round() as u32);
+        }
+        if matches!(event, WindowEvent::Focused(true)) {
+            host.mark_focused();
         }
         if matches!(event, WindowEvent::Focused(false)) && host.should_hide_on_blur() {
             let settings_open = weak.upgrade().is_some_and(|w| w.get_settings_open());

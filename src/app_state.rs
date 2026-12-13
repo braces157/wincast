@@ -71,6 +71,7 @@ pub struct UiState {
     pub settings_status_timer: Timer,
     pub clipboard_resume_timer: Timer,
     pub last_clear_confirm: Option<Instant>,
+    pub pending_hotkey_error_toast: Option<String>,
 }
 
 impl Default for UiState {
@@ -87,6 +88,7 @@ impl Default for UiState {
             settings_status_timer: Timer::default(),
             clipboard_resume_timer: Timer::default(),
             last_clear_confirm: None,
+            pending_hotkey_error_toast: None,
         }
     }
 }
@@ -173,6 +175,11 @@ pub fn wake_launcher(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &A
         if !is_simple_collapsed(rt, win) {
             submit_query(rt, ui, win, win.get_query().to_string());
         }
+    }
+    let deferred_err = ui.borrow_mut().pending_hotkey_error_toast.take();
+    if let Some(msg) = deferred_err {
+        let weak = win.as_weak();
+        show_toast(ui, &weak, win, &msg, true);
     }
 }
 
@@ -1259,7 +1266,9 @@ pub fn handle_platform_event(
         PlatformEvent::ToggleLauncher => {
             if rt.host.is_logical_open() {
                 hide_and_release_ui(rt, ui, &win);
-            } else {
+            } else if !rt.host.should_ignore_tray_open() {
+                // Skip immediate reopen when an external WM/hotkey trigger stole focus and
+                // caused blur-hide right before delivering Wincast_Toggle.
                 wake_launcher(rt, ui, &win);
             }
         }
@@ -1292,7 +1301,12 @@ pub fn handle_platform_event(
             let mut st = win.get_settings_state();
             st.hotkey_error = SharedString::from(msg.as_str());
             win.set_settings_state(st);
-            show_toast(ui, win_weak, &win, &msg, true);
+            if rt.host.is_logical_open() {
+                ui.borrow_mut().pending_hotkey_error_toast = None;
+                show_toast(ui, win_weak, &win, &msg, true);
+            } else {
+                ui.borrow_mut().pending_hotkey_error_toast = Some(msg);
+            }
         }
         PlatformEvent::ClipboardText { text, source_app, .. } => {
             let (allowed, limit) = {
