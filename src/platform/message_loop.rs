@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -22,17 +22,21 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F24, VK_SPACE,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_F24, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW,
+    ASFW_ANY, AllowSetForegroundWindow, CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE,
     KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterWindowMessageW, SetTimer, SetWindowsHookExW, SetWindowLongPtrW, TranslateMessage,
+    UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY,
+    WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -42,6 +46,7 @@ use crate::platform::window_host::system_uses_dark_mode;
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
 pub const WIN_TAP_HOTKEY_ID: i32 = 2;
 const WM_APP_CMD: u32 = WM_APP + 1;
+const WM_APP_HOTKEY_FALLBACK: u32 = WM_APP + 2;
 const CLIPBOARD_TIMER_ID: usize = 1;
 const CLIPBOARD_DEBOUNCE_MS: u32 = 80;
 const EXTERNAL_TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(50);
@@ -51,6 +56,103 @@ const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIPBOARD_FILES_BYTES: usize = 2 * 1024 * 1024;
 
 static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+const HOTKEY_MODIFIER_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
+const HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(120);
+
+struct LowLevelHotkeyState {
+    hwnd: HWND,
+    bindings: HashMap<i32, (u32, u32)>,
+    held_vks: HashSet<u32>,
+    last_delivery: HashMap<i32, Instant>,
+}
+
+thread_local! {
+    static LOW_LEVEL_HOTKEY_STATE: std::cell::RefCell<Option<LowLevelHotkeyState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct LowLevelHotkeyHook(windows::Win32::UI::WindowsAndMessaging::HHOOK);
+
+impl Drop for LowLevelHotkeyHook {
+    fn drop(&mut self) {
+        // SAFETY: The handle was returned by SetWindowsHookExW on this thread.
+        unsafe { let _ = UnhookWindowsHookEx(self.0); }
+        LOW_LEVEL_HOTKEY_STATE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn fallback_modifiers_match(required: u32, flags: u32) -> bool {
+    let required = required & HOTKEY_MODIFIER_MASK;
+    let alt = (flags & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+    let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+    let win = unsafe {
+        GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+    };
+    (required & MOD_ALT.0 != 0) == alt
+        && (required & MOD_CONTROL.0 != 0) == ctrl
+        && (required & MOD_SHIFT.0 != 0) == shift
+        && (required & MOD_WIN.0 != 0) == win
+}
+
+unsafe extern "system" fn low_level_hotkey_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        // SAFETY: WH_KEYBOARD_LL supplies KBDLLHOOKSTRUCT for HC_ACTION callbacks.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let msg = wparam.0 as u32;
+        LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else { return };
+            let Some(state) = guard.as_mut() else { return };
+            if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+                state.held_vks.remove(&kb.vkCode);
+                return;
+            }
+            if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || !state.held_vks.insert(kb.vkCode) {
+                return;
+            }
+            let now = Instant::now();
+            let ids: Vec<i32> = state.bindings.iter().filter_map(|(&id, &(mods, vk))| {
+                (vk == kb.vkCode && fallback_modifiers_match(mods, kb.flags.0)).then_some(id)
+            }).collect();
+            for id in ids {
+                if state.last_delivery.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW) {
+                    continue;
+                }
+                state.last_delivery.insert(id, now);
+                // SAFETY: The message window lives while this hook is installed.
+                let _ = unsafe { PostMessageW(Some(state.hwnd), WM_APP_HOTKEY_FALLBACK, WPARAM(id as usize), LPARAM(0)) };
+            }
+        });
+    }
+    // SAFETY: Preserve the system-wide low-level keyboard hook chain.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn sync_low_level_hotkey_bindings(bindings: &HashSet<i32>, current: (u32, u32)) {
+    LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.bindings.clear();
+            for &id in bindings {
+                let binding = if id == DEFAULT_TOGGLE_HOTKEY_ID { current } else if id == WIN_TAP_HOTKEY_ID { (MOD_NOREPEAT.0, u32::from(VK_F24.0)) } else { continue };
+                state.bindings.insert(id, binding);
+            }
+        }
+    });
+}
+
+fn accept_native_hotkey(id: i32) -> bool {
+    LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else { return true };
+        let now = Instant::now();
+        if state.last_delivery.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW) {
+            return false;
+        }
+        state.last_delivery.insert(id, now);
+        true
+    })
+}
 
 pub fn clipboard_owner_hwnd() -> Option<HWND> {
     let raw = MESSAGE_WINDOW_HWND.load(Ordering::SeqCst);
@@ -352,6 +454,38 @@ fn run_loop(
         }
     }
 
+    LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+        let mut bindings = HashMap::new();
+        let has_toggle = unsafe { (*state_ptr).registered_hotkeys.contains(&DEFAULT_TOGGLE_HOTKEY_ID) };
+        if has_toggle {
+            // SAFETY: state_ptr points to the boxed LoopState created above and remains alive
+            // until the message loop exits.
+            let current = unsafe {
+                let (mods, vk, _) = &(*state_ptr).current_toggle_hotkey;
+                (*mods, *vk)
+            };
+            bindings.insert(DEFAULT_TOGGLE_HOTKEY_ID, current);
+        }
+        let has_win_tap = unsafe { (*state_ptr).registered_hotkeys.contains(&WIN_TAP_HOTKEY_ID) };
+        if has_win_tap {
+            bindings.insert(WIN_TAP_HOTKEY_ID, (MOD_NOREPEAT.0, u32::from(VK_F24.0)));
+        }
+        *slot.borrow_mut() = Some(LowLevelHotkeyState {
+            hwnd,
+            bindings,
+            held_vks: HashSet::new(),
+            last_delivery: HashMap::new(),
+        });
+    });
+    // SAFETY: Installs a low-level hook on this thread, which pumps messages below.
+    let _low_level_hotkey_hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_hotkey_proc), None, 0) } {
+        Ok(handle) => Some(LowLevelHotkeyHook(handle)),
+        Err(err) => {
+            eprintln!("Low-level hotkey fallback unavailable: {err}");
+            None
+        }
+    };
+
     let _tray: Option<TrayIcon> = init_tray(Arc::clone(&on_event));
     MESSAGE_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -463,6 +597,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
     match msg {
         WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            if accept_native_hotkey(id) {
+                let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+                let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
+                    PlatformEvent::ToggleLauncher
+                } else {
+                    PlatformEvent::HotkeyTriggered { id }
+                };
+                (state.on_event)(ev);
+            }
+            LRESULT(0)
+        }
+        WM_APP_HOTKEY_FALLBACK => {
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
             let id = wparam.0 as i32;
             let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
@@ -594,6 +741,10 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) {
             }
         }
     }
+    sync_low_level_hotkey_bindings(
+        &state.registered_hotkeys,
+        (state.current_toggle_hotkey.0, state.current_toggle_hotkey.1),
+    );
 }
 
 enum ClipboardReadError {
