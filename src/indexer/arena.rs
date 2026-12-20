@@ -1680,13 +1680,12 @@ impl FileArena {
                 break;
             };
             let name = self.node_name(node);
-            let name_has_lit;
-            let name_starts_file;
-            if node.is_ascii() {
+            let (name_has_lit, name_starts_file) = if node.is_ascii() {
                 let nb = name.as_bytes();
-                name_has_lit = contains_ascii_ci(nb, lit.as_bytes());
-                name_starts_file = dir_part.is_some()
-                    && starts_with_ascii_ci(nb, file_part.as_bytes());
+                (
+                    contains_ascii_ci(nb, lit.as_bytes()),
+                    dir_part.is_some() && starts_with_ascii_ci(nb, file_part.as_bytes()),
+                )
             } else {
                 lower_scratch.clear();
                 for ch in name.chars() {
@@ -1694,9 +1693,11 @@ impl FileArena {
                         lower_scratch.push(lc);
                     }
                 }
-                name_has_lit = lower_scratch.contains(lit);
-                name_starts_file = dir_part.is_some() && lower_scratch.starts_with(file_part);
-            }
+                (
+                    lower_scratch.contains(lit),
+                    dir_part.is_some() && lower_scratch.starts_with(file_part),
+                )
+            };
             if name_has_lit {
                 return 1;
             }
