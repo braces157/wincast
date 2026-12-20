@@ -23,8 +23,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+    HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
+    VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
@@ -76,12 +77,21 @@ static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 const HOTKEY_MODIFIER_MASK: u32 =
     MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
 const HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(120);
+const WIN_TAP_MAX_DURATION: Duration = Duration::from_millis(500);
 
 struct LowLevelHotkeyState {
     hwnd: HWND,
     bindings: HashMap<i32, (u32, u32)>,
     held_vks: HashSet<u32>,
     last_delivery: HashMap<i32, Instant>,
+    win_tap: Option<WinTapState>,
+}
+
+struct WinTapState {
+    vk: u32,
+    started_at: Instant,
+    interrupted: bool,
+    replayed_down: bool,
 }
 
 thread_local! {
@@ -107,6 +117,28 @@ fn modifier_is_down(held_vks: &HashSet<u32>, generic: u16, left: u16, right: u16
         || held_vks.contains(&u32::from(right))
 }
 
+fn is_win_vk(vk: u32) -> bool {
+    vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0)
+}
+
+fn inject_win_key(vk: u32, keyup: bool) {
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk as u16),
+                dwFlags: if keyup { KEYEVENTF_KEYUP } else { Default::default() },
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: `input` is a fully initialized keyboard input record and the slice remains
+    // alive for the duration of the synchronous SendInput call.
+    unsafe {
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
 fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) -> bool {
     let required = required & HOTKEY_MODIFIER_MASK;
     // Keep modifier state from the same low-level stream as the trigger key. Reading
@@ -128,6 +160,7 @@ unsafe extern "system" fn low_level_hotkey_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let mut suppress_current = false;
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
@@ -137,13 +170,65 @@ unsafe extern "system" fn low_level_hotkey_proc(
                 if let Ok(mut guard) = slot.try_borrow_mut()
                     && let Some(state) = guard.as_mut()
                 {
-                    state.held_vks.remove(&kb.vkCode);
+                    if is_win_vk(kb.vkCode) && state.win_tap.as_ref().is_some_and(|tap| tap.vk == kb.vkCode) {
+                        let tap = state.win_tap.take().expect("win tap state was checked");
+                        state.held_vks.remove(&kb.vkCode);
+                        if tap.interrupted {
+                            if tap.replayed_down {
+                                inject_win_key(kb.vkCode, true);
+                            }
+                        } else if tap.started_at.elapsed() <= WIN_TAP_MAX_DURATION
+                            && state.bindings.contains_key(&WIN_TAP_HOTKEY_ID)
+                        {
+                            let now = Instant::now();
+                            let recent = state
+                                .last_delivery
+                                .get(&WIN_TAP_HOTKEY_ID)
+                                .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
+                            if !recent {
+                                state.last_delivery.insert(WIN_TAP_HOTKEY_ID, now);
+                                let _ = unsafe {
+                                    PostMessageW(
+                                        Some(state.hwnd),
+                                        WM_APP_HOTKEY_FALLBACK,
+                                        WPARAM(WIN_TAP_HOTKEY_ID as usize),
+                                        LPARAM(0),
+                                    )
+                                };
+                            }
+                        }
+                        suppress_current = true;
+                    } else {
+                        state.held_vks.remove(&kb.vkCode);
+                    }
                 }
             });
         } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
             LOW_LEVEL_HOTKEY_STATE.with(|slot| {
                 let Ok(mut guard) = slot.try_borrow_mut() else { return };
                 let Some(state) = guard.as_mut() else { return };
+                if is_win_vk(kb.vkCode)
+                    && state.bindings.contains_key(&WIN_TAP_HOTKEY_ID)
+                    && state.held_vks.insert(kb.vkCode)
+                {
+                    state.win_tap = Some(WinTapState {
+                        vk: kb.vkCode,
+                        started_at: Instant::now(),
+                        interrupted: false,
+                        replayed_down: false,
+                    });
+                    suppress_current = true;
+                    return;
+                }
+                if let Some(tap) = state.win_tap.as_mut()
+                    && kb.vkCode != tap.vk
+                {
+                    tap.interrupted = true;
+                    if !tap.replayed_down {
+                        inject_win_key(tap.vk, false);
+                        tap.replayed_down = true;
+                    }
+                }
                 if !state.held_vks.insert(kb.vkCode) {
                     return;
                 }
@@ -173,6 +258,9 @@ unsafe extern "system" fn low_level_hotkey_proc(
                 }
             });
         }
+    }
+    if suppress_current {
+        return LRESULT(1);
     }
     // SAFETY: Preserve the system-wide keyboard hook chain.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -739,6 +827,7 @@ fn run_loop(
                 bindings: state.registered_hotkeys.clone(),
                 held_vks: HashSet::new(),
                 last_delivery: HashMap::new(),
+                win_tap: None,
             });
         });
         // SAFETY: Installs a process-wide low-level keyboard hook on this thread, which pumps
