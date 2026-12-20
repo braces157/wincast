@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use lru::LruCache;
@@ -21,8 +21,13 @@ pub const ITEM_FIX_GRAMMAR: &str = "sp:grammar";
 pub const ITEM_SUMMARIZE: &str = "sp:summarize";
 
 const TRANSLATE_CACHE_CAP: usize = 128;
+const TRANSLATE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const GTX_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 const MAX_TRANSLATE_CHARS: usize = 8_000;
+pub const MAX_SMART_PASTE_SOURCE_BYTES: usize = 256 * 1024;
+const PREVIEW_TEXT_CHARS: usize = 2048;
+const AI_TRANSFORM_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_AI_RESPONSE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationResult {
@@ -64,37 +69,96 @@ impl DetectedScript {
     }
 }
 
-fn translation_cache() -> &'static Mutex<LruCache<(String, String), TranslationResult>> {
-    static CACHE: OnceLock<Mutex<LruCache<(String, String), TranslationResult>>> = OnceLock::new();
+type TranslationCacheKey = ([u8; 32], String);
+
+struct TranslationCache {
+    entries: LruCache<TranslationCacheKey, TranslationResult>,
+    total_bytes: usize,
+}
+
+fn translation_cache() -> &'static Mutex<TranslationCache> {
+    static CACHE: OnceLock<Mutex<TranslationCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Mutex::new(LruCache::new(
-            NonZeroUsize::new(TRANSLATE_CACHE_CAP).expect("non-zero cache capacity"),
-        ))
+        Mutex::new(TranslationCache {
+            entries: LruCache::new(
+                NonZeroUsize::new(TRANSLATE_CACHE_CAP).expect("non-zero cache capacity"),
+            ),
+            total_bytes: 0,
+        })
     })
 }
 
-pub fn lookup_cached_translation(text: &str, target_lang: &str) -> Option<TranslationResult> {
-    let key = (text.trim().to_string(), target_lang.to_ascii_lowercase());
-    if key.0.is_empty() {
+fn translation_cache_key(text: &str, target_lang: &str) -> Option<TranslationCacheKey> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 4];
+    for ch in trimmed.chars().take(MAX_TRANSLATE_CHARS) {
+        hasher.update(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    let hash = hasher.finalize();
+    Some((*hash.as_bytes(), target_lang.to_ascii_lowercase()))
+}
+
+pub fn lookup_cached_translation(text: &str, target_lang: &str) -> Option<TranslationResult> {
+    let key = translation_cache_key(text, target_lang)?;
     let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(&key).cloned()
+    guard.entries.get(&key).cloned()
 }
 
 fn store_cached_translation(text: &str, target_lang: &str, result: &TranslationResult) {
-    let key = (text.trim().to_string(), target_lang.to_ascii_lowercase());
-    if key.0.is_empty() {
+    let Some(key) = translation_cache_key(text, target_lang) else {
+        return;
+    };
+    let entry_bytes = result.translated.len();
+    if entry_bytes > TRANSLATE_CACHE_MAX_BYTES {
         return;
     }
     let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.put(key, result.clone());
+    if let Some(old) = guard.entries.pop(&key) {
+        guard.total_bytes = guard.total_bytes.saturating_sub(old.translated.len());
+    }
+    while guard.entries.len() >= TRANSLATE_CACHE_CAP {
+        let Some((_, evicted)) = guard.entries.pop_lru() else {
+            break;
+        };
+        guard.total_bytes = guard
+            .total_bytes
+            .saturating_sub(evicted.translated.len());
+    }
+    while guard.total_bytes.saturating_add(entry_bytes) > TRANSLATE_CACHE_MAX_BYTES {
+        let Some((_, evicted)) = guard.entries.pop_lru() else {
+            break;
+        };
+        guard.total_bytes = guard
+            .total_bytes
+            .saturating_sub(evicted.translated.len());
+    }
+    guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+    guard.entries.put(key, result.clone());
+}
+
+pub fn clear_translation_cache() {
+    let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.entries.clear();
+    guard.total_bytes = 0;
+}
+
+fn exceeds_translate_limit(text: &str) -> bool {
+    text.chars().nth(MAX_TRANSLATE_CHARS).is_some()
 }
 
 pub fn translate_to_english_cached(text: &str) -> Result<TranslationResult> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("Nothing to translate"));
+    }
+    if exceeds_translate_limit(trimmed) {
+        return Err(anyhow!(
+            "Text exceeds the {MAX_TRANSLATE_CHARS}-character fast translation limit; shorten it or use AI translate"
+        ));
     }
     if let Some(hit) = lookup_cached_translation(trimmed, "en") {
         return Ok(hit);
@@ -105,7 +169,11 @@ pub fn translate_to_english_cached(text: &str) -> Result<TranslationResult> {
 }
 
 fn translate_via_gtx(text: &str, target_lang: &str) -> Result<TranslationResult> {
-    let clipped: String = text.chars().take(MAX_TRANSLATE_CHARS).collect();
+    if exceeds_translate_limit(text) {
+        return Err(anyhow!(
+            "Text exceeds the {MAX_TRANSLATE_CHARS}-character fast translation limit; shorten it or use AI translate"
+        ));
+    }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
@@ -121,7 +189,7 @@ fn translate_via_gtx(text: &str, target_lang: &str) -> Result<TranslationResult>
             ("sl", "auto"),
             ("tl", target_lang),
             ("dt", "t"),
-            ("q", clipped.as_str()),
+            ("q", text),
         ])
         .context("Google Translate request failed")?;
 
@@ -131,7 +199,7 @@ fn translate_via_gtx(text: &str, target_lang: &str) -> Result<TranslationResult>
         .context("Failed to parse Google Translate JSON")?;
 
     let mut parsed = parse_gtx_response(&json)?;
-    let script = detect_script(&clipped);
+    let script = detect_script(text);
     if script.is_likely_non_english()
         && matches!(
             parsed.detected_lang_code.to_ascii_lowercase().as_str(),
@@ -294,10 +362,16 @@ pub fn clean_plain_text(text: &str) -> String {
 }
 
 pub fn join_single_line(text: &str) -> String {
-    clean_plain_text(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    join_cleaned_single_line(&clean_plain_text(text))
+}
+
+fn join_cleaned_single_line(cleaned: &str) -> String {
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 const TRACKING_PARAMS: &[&str] = &[
@@ -323,11 +397,12 @@ const TRACKING_PARAMS: &[&str] = &[
 
 pub fn strip_tracking_params(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.contains(char::is_whitespace) {
+    if !(starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "https://"))
+    {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    if trimmed.contains(char::is_whitespace) {
         return None;
     }
     let (before_frag, frag) = match trimmed.split_once('#') {
@@ -394,7 +469,7 @@ fn run_ai_transform_blocking(config: &AiConfig, system_prompt: &str, user_prompt
     cfg.system_prompt = Some(system_prompt.to_string());
 
     let (tx, rx) = mpsc::channel::<AiStreamEvent>();
-    let _handle = start_stream(
+    let handle = start_stream(
         cfg,
         user_prompt.to_string(),
         Box::new(move |ev| {
@@ -402,13 +477,33 @@ fn run_ai_transform_blocking(config: &AiConfig, system_prompt: &str, user_prompt
         }),
     );
 
+    let deadline = Instant::now() + AI_TRANSFORM_TIMEOUT;
     let mut buf = String::new();
-    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(45)) {
-        match ev {
-            AiStreamEvent::Delta(d) => buf.push_str(&d),
-            AiStreamEvent::Done => break,
-            AiStreamEvent::Error(e) => return Err(anyhow!(e)),
-            AiStreamEvent::Cancelled => return Err(anyhow!("AI request cancelled")),
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            handle.cancel();
+            return Err(anyhow!("AI request timed out after 45 seconds"));
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(AiStreamEvent::Delta(d)) => {
+                if buf.len().saturating_add(d.len()) > MAX_AI_RESPONSE_BYTES {
+                    handle.cancel();
+                    return Err(anyhow!("AI response exceeded the 512 KiB limit"));
+                }
+                buf.push_str(&d);
+            }
+            Ok(AiStreamEvent::Done) => break,
+            Ok(AiStreamEvent::Error(e)) => return Err(anyhow!(e)),
+            Ok(AiStreamEvent::Cancelled) => return Err(anyhow!("AI request cancelled")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                handle.cancel();
+                return Err(anyhow!("AI request timed out after 45 seconds"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.cancel();
+                return Err(anyhow!("AI stream ended before completion"));
+            }
         }
     }
     let cleaned = sanitize_ai_paste_output(&buf);
@@ -416,6 +511,26 @@ fn run_ai_transform_blocking(config: &AiConfig, system_prompt: &str, user_prompt
         return Err(anyhow!("AI returned empty text"));
     }
     Ok(cleaned)
+}
+
+fn clip_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn preview_text(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(PREVIEW_TEXT_CHARS).collect();
+    if chars.next().is_some() && out.pop().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 pub struct SmartPasteProvider {
@@ -438,30 +553,43 @@ impl SmartPasteProvider {
             .clone()
     }
 
-    fn resolve_source_for_query(&self, query: &str) -> (String, bool) {
+    fn resolve_source_for_query(
+        &self,
+        query: &str,
+        clipboard_enabled: bool,
+    ) -> (String, bool, bool) {
         let trimmed = query.trim();
         if !trimmed.is_empty() {
-            return (trimmed.to_string(), false);
+            let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
+            return (clipped.to_string(), false, truncated);
         }
-        let clip = crate::platform::paste::read_clipboard_text()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        (clip, true)
+        if !clipboard_enabled {
+            return (String::new(), true, false);
+        }
+        let raw = crate::platform::paste::read_clipboard_text().unwrap_or_default();
+        let trimmed = raw.trim();
+        let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
+        (clipped.to_string(), true, truncated)
     }
 
-    fn resolve_source_for_exec(&self, env: &ExecEnv) -> String {
-        if let Ok(guard) = self.last_source.read()
-            && !guard.trim().is_empty()
-        {
-            return guard.clone();
+    fn resolve_source_for_exec(&self, env: &ExecEnv) -> (String, bool) {
+        if let Ok(guard) = self.last_source.read() {
+            let trimmed = guard.trim();
+            if !trimmed.is_empty() {
+                let (clipped, truncated) =
+                    clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
+                return (clipped.to_string(), truncated);
+            }
         }
-        env.clipboard_text
-            .clone()
-            .or_else(crate::platform::paste::read_clipboard_text)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+        if let Some(text) = env.clipboard_text.as_deref() {
+            let trimmed = text.trim();
+            let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
+            return (clipped.to_string(), truncated);
+        }
+        let text = crate::platform::paste::read_clipboard_text().unwrap_or_default();
+        let trimmed = text.trim();
+        let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
+        (clipped.to_string(), truncated)
     }
 }
 
@@ -486,25 +614,48 @@ impl Provider for SmartPasteProvider {
             return Vec::new();
         }
 
-        let (source, from_clipboard) = self.resolve_source_for_query(&ctx.query);
+        let (source, from_clipboard, source_truncated) =
+            self.resolve_source_for_query(&ctx.query, ctx.prefs.clipboard_enabled);
         if let Ok(mut guard) = self.last_source.write() {
-            *guard = source.clone();
+            if source_truncated {
+                guard.clear();
+            } else {
+                *guard = source.clone();
+            }
         }
 
         let script = detect_script(&source);
         let cleaned_url = strip_tracking_params(&source);
-        let is_multiline = source.lines().count() > 1;
-        let has_messy_ws = source != clean_plain_text(&source);
+        let source_line_count = source.lines().count();
+        let is_multiline = source_line_count > 1;
+        let cleaned_text = clean_plain_text(&source);
+        let has_messy_ws = source != cleaned_text;
         let is_foreign = script.is_likely_non_english();
+        let source_chars = source.chars().count();
         let source_tag = if source.is_empty() {
             "Clipboard is empty — paste or type text above".to_string()
+        } else if source_truncated {
+            if from_clipboard {
+                "From clipboard · input exceeds 256 KiB — analyzing first 256 KiB".to_string()
+            } else {
+                format!(
+                    "{} · input exceeds 256 KiB — analyzing first 256 KiB",
+                    script.display_name()
+                )
+            }
         } else if from_clipboard {
-            format!("From clipboard · {} chars", source.chars().count())
+            format!("From clipboard · {source_chars} chars")
         } else {
-            format!("{} · {} chars", script.display_name(), source.chars().count())
+            format!("{} · {source_chars} chars", script.display_name())
+        };
+        let source_preview = if source.is_empty() {
+            source_tag.clone()
+        } else {
+            preview_text(&source)
         };
 
-        let cached_tr = (!source.is_empty())
+        let translate_too_long = source_chars > MAX_TRANSLATE_CHARS;
+        let cached_tr = (!source.is_empty() && !translate_too_long)
             .then(|| lookup_cached_translation(&source, "en"))
             .flatten();
 
@@ -519,6 +670,8 @@ impl Provider for SmartPasteProvider {
         let mut items = Vec::new();
 
         if let Some(clean_u) = cleaned_url {
+            let clean_u_chars = clean_u.chars().count();
+            let clean_u_preview = preview_text(&clean_u);
             items.push(make_sp_item(
                 ITEM_CLEAN_URL,
                 "Clean Tracking URL",
@@ -528,7 +681,7 @@ impl Provider for SmartPasteProvider {
                 10_500,
                 PreviewContent::Rich {
                     title: "Clean Tracking URL".into(),
-                    text: clean_u.clone(),
+                    text: clean_u_preview,
                     is_code: false,
                     image_path: None,
                     meta: vec![
@@ -536,7 +689,7 @@ impl Provider for SmartPasteProvider {
                         PreviewMetaRow::new("Engine", "Local (0ms)"),
                         PreviewMetaRow::new(
                             "Length",
-                            format!("{} → {} chars", source.chars().count(), clean_u.chars().count()),
+                            format!("{source_chars} → {clean_u_chars} chars"),
                         ),
                     ],
                 },
@@ -553,34 +706,44 @@ impl Provider for SmartPasteProvider {
                 meta: vec![PreviewMetaRow::new("Engine", "Google Translate (Fast)")],
             }
         } else if let Some(hit) = cached_tr {
+            let translated_chars = hit.translated.chars().count();
+            let translated_preview = preview_text(&hit.translated);
+            let detected_lang_name = hit.detected_lang_name;
             PreviewContent::Rich {
                 title: "Translate → English".into(),
-                text: hit.translated.clone(),
+                text: translated_preview,
                 is_code: false,
                 image_path: None,
                 meta: vec![
-                    PreviewMetaRow::new("Detected", hit.detected_lang_name),
+                    PreviewMetaRow::new("Detected", detected_lang_name),
                     PreviewMetaRow::new("Engine", "Google Translate (Cached)"),
                     PreviewMetaRow::new(
                         "Length",
-                        format!(
-                            "{} → {} chars",
-                            source.chars().count(),
-                            hit.translated.chars().count()
-                        ),
+                        format!("{source_chars} → {translated_chars} chars"),
                     ),
                 ],
             }
         } else {
             PreviewContent::Rich {
                 title: "Translate → English".into(),
-                text: source.clone(),
+                text: source_preview.clone(),
                 is_code: false,
                 image_path: None,
                 meta: vec![
                     PreviewMetaRow::new("Detected", script.display_name()),
                     PreviewMetaRow::new("Engine", "Google Translate (Fast)"),
-                    PreviewMetaRow::new("Status", "Translating…"),
+                    PreviewMetaRow::new(
+                        "Status",
+                        if translate_too_long {
+                            format!(
+                                "Too long for fast translate (max {MAX_TRANSLATE_CHARS} chars)"
+                            )
+                        } else if from_clipboard {
+                            "Press Enter to translate".to_string()
+                        } else {
+                            "Translating…".to_string()
+                        },
+                    ),
                 ],
             }
         };
@@ -611,11 +774,7 @@ impl Provider for SmartPasteProvider {
             s_tr_ai,
             PreviewContent::Rich {
                 title: "Translate (AI Natural)".into(),
-                text: if source.is_empty() {
-                    source_tag.clone()
-                } else {
-                    source.clone()
-                },
+                text: source_preview.clone(),
                 is_code: false,
                 image_path: None,
                 meta: vec![
@@ -627,7 +786,12 @@ impl Provider for SmartPasteProvider {
         ));
 
         // 3. Clean Plain Text (Offline)
-        let cleaned_text = clean_plain_text(&source);
+        let cleaned_chars = cleaned_text.chars().count();
+        let cleaned_preview = if source.is_empty() {
+            source_tag.clone()
+        } else {
+            preview_text(&cleaned_text)
+        };
         items.push(make_sp_item(
             ITEM_CLEAN_TEXT,
             "Clean Plain Text",
@@ -637,11 +801,7 @@ impl Provider for SmartPasteProvider {
             s_clean,
             PreviewContent::Rich {
                 title: "Clean Plain Text".into(),
-                text: if source.is_empty() {
-                    source_tag.clone()
-                } else {
-                    cleaned_text.clone()
-                },
+                text: cleaned_preview,
                 is_code: false,
                 image_path: None,
                 meta: vec![
@@ -649,11 +809,7 @@ impl Provider for SmartPasteProvider {
                     PreviewMetaRow::new("Engine", "Local (0ms)"),
                     PreviewMetaRow::new(
                         "Length",
-                        format!(
-                            "{} → {} chars",
-                            source.chars().count(),
-                            cleaned_text.chars().count()
-                        ),
+                        format!("{source_chars} → {cleaned_chars} chars"),
                     ),
                 ],
             },
@@ -669,11 +825,7 @@ impl Provider for SmartPasteProvider {
             s_grammar,
             PreviewContent::Rich {
                 title: "Fix Grammar & Polish".into(),
-                text: if source.is_empty() {
-                    source_tag.clone()
-                } else {
-                    source.clone()
-                },
+                text: source_preview.clone(),
                 is_code: false,
                 image_path: None,
                 meta: vec![
@@ -685,7 +837,13 @@ impl Provider for SmartPasteProvider {
         ));
 
         // 5. Join into Single Line (Offline)
-        let single_line = join_single_line(&source);
+        let single_line = join_cleaned_single_line(&cleaned_text);
+        let single_line_chars = single_line.chars().count();
+        let single_line_preview = if source.is_empty() {
+            source_tag.clone()
+        } else {
+            preview_text(&single_line)
+        };
         items.push(make_sp_item(
             ITEM_SINGLE_LINE,
             "Join into Single Line",
@@ -695,23 +853,18 @@ impl Provider for SmartPasteProvider {
             s_single,
             PreviewContent::Rich {
                 title: "Join into Single Line".into(),
-                text: if source.is_empty() {
-                    source_tag.clone()
-                } else {
-                    single_line.clone()
-                },
+                text: single_line_preview,
                 is_code: false,
                 image_path: None,
                 meta: vec![
-                    PreviewMetaRow::new("Lines", format!("{} → 1", source.lines().count().max(1))),
+                    PreviewMetaRow::new(
+                        "Lines",
+                        format!("{} → 1", source_line_count.max(1)),
+                    ),
                     PreviewMetaRow::new("Engine", "Local (0ms)"),
                     PreviewMetaRow::new(
                         "Length",
-                        format!(
-                            "{} → {} chars",
-                            source.chars().count(),
-                            single_line.chars().count()
-                        ),
+                        format!("{source_chars} → {single_line_chars} chars"),
                     ),
                 ],
             },
@@ -727,11 +880,7 @@ impl Provider for SmartPasteProvider {
             s_sum,
             PreviewContent::Rich {
                 title: "Summarize".into(),
-                text: if source.is_empty() {
-                    source_tag
-                } else {
-                    source
-                },
+                text: source_preview,
                 is_code: false,
                 image_path: None,
                 meta: vec![
@@ -746,7 +895,12 @@ impl Provider for SmartPasteProvider {
     }
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
-        let source = self.resolve_source_for_exec(env);
+        let (source, source_truncated) = self.resolve_source_for_exec(env);
+        if source_truncated {
+            return Err(anyhow!(
+                "Text exceeds the 256 KiB Smart Paste limit; shorten it or use Clean Plain Text from Clipboard History"
+            ));
+        }
         if source.is_empty() {
             return Ok(ExecOutcome::Toast(
                 "Nothing to transform — paste text or copy something first".into(),

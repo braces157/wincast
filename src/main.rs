@@ -14,7 +14,9 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::event::WindowEvent;
@@ -31,7 +33,8 @@ use crate::app_state::{
     filter_actions, handle_back, handle_copy_preview, handle_cycle_file_filter,
     handle_dispatch_key_chord, handle_escape, handle_platform_event, handle_pop_folder_scope,
     handle_query_changed, handle_tab, handle_trigger_action_shortcut, hide_and_release_ui,
-    hide_immediately, is_simple_collapsed, sync_selection_ui, wake_launcher,
+    hide_immediately, is_simple_collapsed, spawn_clipboard_persist_worker, sync_selection_ui,
+    wake_launcher,
 };
 use crate::core::engine::{QueryWorker, SearchEngine};
 use crate::core::settings::AppSettings;
@@ -93,7 +96,7 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
     };
     let ntfs_status_cb: Arc<dyn Fn() -> bool + Send + Sync> = {
         let idx = Arc::clone(&file_index);
-        Arc::new(move || idx.is_ntfs_service_active())
+        Arc::new(move || idx.is_ntfs_active_cached())
     };
 
     let ai_config = Arc::new(RwLock::new(ai_config_from_settings(&settings)));
@@ -123,6 +126,7 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
         root_max_files: settings.root_max_files,
         disabled_providers: disabled_set,
         enable_live_currency_rates: settings.enable_live_currency_rates,
+        clipboard_enabled: settings.clipboard_enabled,
         favorites: settings.favorites.clone(),
         aliases: settings.aliases.clone(),
         ..SearchPrefs::default()
@@ -132,6 +136,8 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
     let (w, h, anchor_h) = settings.target_geometry(true, true, false, false);
     host.set_launcher_geometry(w, h, anchor_h);
     host.set_monitor_target(settings.monitor_preference.to_monitor_target());
+
+    let clip_tx = spawn_clipboard_persist_worker(Arc::clone(&storage), data_dir.clone());
 
     Arc::new(SharedRuntime {
         storage,
@@ -145,6 +151,8 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
         ext_host: Arc::new(ExtensionHost::default()),
         ai_config,
         ai_stream: Mutex::new(None),
+        ai_stream_gen: AtomicU64::new(0),
+        clip_tx,
         msg_loop: Mutex::new(None),
         worker: Mutex::new(None),
     })
@@ -161,15 +169,15 @@ thread_local! {
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
-    fn acquire() -> Option<Self> {
+    fn acquire() -> anyhow::Result<Option<Self>> {
         let name = single_instance_mutex_name();
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }?;
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             let _ = unsafe { CloseHandle(handle) };
-            return None;
+            return Ok(None);
         }
-        Some(Self(handle))
+        Ok(Some(Self(handle)))
     }
 }
 
@@ -202,24 +210,25 @@ pub(crate) fn with_ui_ctx(
 }
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--ntfs-service") {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let has_flag = |flag: &str| args.iter().any(|a| a == flag);
+    if has_flag("--ntfs-service") {
         return crate::indexer::service::run_windows_service_dispatcher();
     }
-    if args.iter().any(|a| a == "--ntfs-server") {
+    if has_flag("--ntfs-server") {
         return crate::indexer::service::run_foreground_ntfs_server();
     }
-    if args.iter().any(|a| a == "--install-ntfs-service") {
+    if has_flag("--install-ntfs-service") {
         return crate::indexer::service::install_and_start_service();
     }
-    if args.iter().any(|a| a == "--uninstall-ntfs-service") {
+    if has_flag("--uninstall-ntfs-service") {
         return crate::indexer::service::uninstall_service();
     }
 
-    let cli_toggle = args.iter().any(|a| a == "--toggle");
-    let _cli_show = args.iter().any(|a| a == "--show");
+    let cli_toggle = has_flag("--toggle");
+    let _cli_show = has_flag("--show");
 
-    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+    let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
         let action = if cli_toggle {
             ExistingInstanceAction::Toggle
         } else {
@@ -229,7 +238,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let start_hidden = args.iter().any(|a| a == "--background" || a == "--minimized");
+    let start_hidden = has_flag("--background") || has_flag("--minimized");
 
     let _ = BackendSelector::new()
         .backend_name("winit".into())
@@ -256,15 +265,34 @@ fn main() -> anyhow::Result<()> {
         let _ = std::thread::Builder::new()
             .name("wincast-clip-cleanup".to_string())
             .spawn(move || {
+                let mut to_delete = Vec::new();
+                let mut pruned_any = false;
                 if let Ok(storage) = storage_cleanup.lock() {
                     if let Ok(pruned) = storage.prune_expired_clipboard(retention_days) {
-                        crate::core::cleanup_files(&pruned);
+                        pruned_any |= !pruned.is_empty();
+                        to_delete.extend(pruned);
                     }
                     let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
                     if let Ok(pruned) = storage.prune_clipboard_images_to_budget(max_bytes) {
-                        crate::core::cleanup_files(&pruned);
+                        pruned_any |= !pruned.is_empty();
+                        to_delete.extend(pruned);
                     }
-                    let _ = storage.cleanup_orphaned_clipboard_images(&clip_dir);
+                }
+                if !to_delete.is_empty() {
+                    crate::core::cleanup_files(&to_delete);
+                }
+                if let Ok(storage) = storage_cleanup.lock()
+                    && let Ok(orphans) = storage
+                        .cleanup_orphaned_clipboard_images_older_than(&clip_dir, Duration::from_secs(60))
+                    {
+                        pruned_any |= orphans > 0;
+                    }
+                let wal_large = std::fs::metadata(Storage::data_dir().join("wincast.db-wal"))
+                    .map(|m| m.len() > 2 * 1024 * 1024)
+                    .unwrap_or(false);
+                if (pruned_any || wal_large)
+                    && let Ok(storage) = storage_cleanup.lock()
+                {
                     let _ = storage.reclaim_space();
                 }
             });
@@ -305,7 +333,7 @@ fn main() -> anyhow::Result<()> {
     app.show()?;
     bind_native_hwnd(&app, &rt, dark);
     if start_hidden {
-        hide_immediately(&rt, &app);
+        rt.host.hide_launcher();
     }
 
     let _ = slint::invoke_from_event_loop(move || {
@@ -326,18 +354,19 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    let _ = slint::run_event_loop_until_quit();
+    let loop_res = slint::run_event_loop_until_quit();
     rt.file_index.shutdown();
     rt.ext_host.shutdown_all();
     {
-        let guard = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(h) = guard.as_ref() {
-            h.send(LoopCommand::Shutdown);
+        let mut guard = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = guard.take() {
+            h.shutdown();
         }
     }
     UI_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    loop_res?;
     Ok(())
 }
 
@@ -884,6 +913,7 @@ mod visual_snapshots {
         let host = Arc::new(WindowHost::new(0));
         host.set_launcher_size(920, 580);
 
+        let clip_tx = spawn_clipboard_persist_worker(Arc::clone(&storage), temp_base.clone());
         let rt = Arc::new(SharedRuntime {
             storage,
             settings: RwLock::new(settings.clone()),
@@ -896,6 +926,8 @@ mod visual_snapshots {
             ext_host: Arc::new(ExtensionHost::default()),
             ai_config,
             ai_stream: Mutex::new(None),
+            ai_stream_gen: AtomicU64::new(0),
+            clip_tx,
             msg_loop: Mutex::new(None),
             worker: Mutex::new(None),
         });

@@ -4,9 +4,9 @@ pub mod query;
 pub mod service;
 pub mod walker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,16 @@ use crate::indexer::walker::{
     LiveWatcherGroup, discover_default_roots, walk_roots_parallel_with_excludes,
 };
 
-const SERVICE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
-const SNAPSHOT_FLUSH_INTERVAL: Duration = Duration::from_secs(20);
+const SERVICE_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(120);
+const SNAPSHOT_QUIET_PERIOD: Duration = Duration::from_secs(15);
+const IDLE_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct ServiceCache {
+    checked_at: Option<Instant>,
+    status: Option<ServiceStatusInfo>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexStatusSummary {
@@ -77,7 +85,9 @@ pub struct FileIndexManager {
     rebuild_requested: Arc<AtomicBool>,
     indexing: Arc<AtomicBool>,
     progress_count: Arc<AtomicUsize>,
-    service_cache: Mutex<(Instant, Option<ServiceStatusInfo>)>,
+    service_cache: Arc<Mutex<ServiceCache>>,
+    ntfs_active_cached: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -112,6 +122,9 @@ impl FileIndexManager {
         let indexing = Arc::new(AtomicBool::new(false));
         let progress_count = Arc::new(AtomicUsize::new(0));
         let dirty = Arc::new(AtomicBool::new(false));
+        let service_cache = Arc::new(Mutex::new(ServiceCache::default()));
+        let ntfs_active_cached = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         let arena_c = Arc::clone(&arena);
         let config_c = Arc::clone(&config);
@@ -121,6 +134,9 @@ impl FileIndexManager {
         let indexing_c = Arc::clone(&indexing);
         let progress_c = Arc::clone(&progress_count);
         let dirty_c = Arc::clone(&dirty);
+        let service_cache_c = Arc::clone(&service_cache);
+        let ntfs_active_c = Arc::clone(&ntfs_active_cached);
+        let wake_c = Arc::clone(&wake);
 
         let bg = thread::Builder::new()
             .name("wincast-file-indexer".into())
@@ -135,6 +151,9 @@ impl FileIndexManager {
                     indexing_c,
                     progress_c,
                     dirty_c,
+                    service_cache_c,
+                    ntfs_active_c,
+                    wake_c,
                 );
             })
             .ok();
@@ -148,7 +167,9 @@ impl FileIndexManager {
             rebuild_requested,
             indexing,
             progress_count,
-            service_cache: Mutex::new((Instant::now() - SERVICE_PROBE_INTERVAL, None)),
+            service_cache,
+            ntfs_active_cached,
+            wake,
             bg_thread: Mutex::new(bg),
         }
     }
@@ -167,7 +188,10 @@ impl FileIndexManager {
     {
         if let Some(svc) = self.cached_service_status(false)
             && svc.ready
-            && let Some(hits) = query_service_search(query, limit)
+            && let Some(hits) = query_service_search(query, limit).or_else(|| {
+                thread::sleep(Duration::from_millis(20));
+                query_service_search(query, limit)
+            })
         {
             return (
                 hits,
@@ -241,6 +265,10 @@ impl FileIndexManager {
         self.cached_service_status(false).is_some()
     }
 
+    pub fn is_ntfs_active_cached(&self) -> bool {
+        self.ntfs_active_cached.load(Ordering::Acquire)
+    }
+
     pub fn trigger_rebuild(&self) {
         if let Some(svc) = self.cached_service_status(true)
             && svc.ready
@@ -249,6 +277,7 @@ impl FileIndexManager {
             return;
         }
         self.rebuild_requested.store(true, Ordering::SeqCst);
+        self.notify_wake();
     }
 
     pub fn probe_service_now(&self) -> Option<ServiceStatusInfo> {
@@ -261,6 +290,7 @@ impl FileIndexManager {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.notify_wake();
         if let Ok(mut guard) = self.bg_thread.lock()
             && let Some(h) = guard.take()
         {
@@ -272,15 +302,26 @@ impl FileIndexManager {
         if !self.enable_service_probe {
             return None;
         }
-        let Ok(mut guard) = self.service_cache.lock() else {
-            return None;
-        };
-        if !force && guard.0.elapsed() < SERVICE_PROBE_INTERVAL {
-            return guard.1.clone();
-        }
+        if !force
+            && let Ok(guard) = self.service_cache.lock()
+                && let Some(checked_at) = guard.checked_at
+                    && checked_at.elapsed() < SERVICE_PROBE_INTERVAL {
+                        return guard.status.clone();
+                    }
         let fresh = query_service_status();
-        *guard = (Instant::now(), fresh.clone());
+        update_service_cache(
+            self.service_cache.as_ref(),
+            self.ntfs_active_cached.as_ref(),
+            fresh.clone(),
+        );
         fresh
+    }
+
+    fn notify_wake(&self) {
+        let (lock, cvar) = &*self.wake;
+        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        cvar.notify_all();
     }
 }
 
@@ -301,49 +342,89 @@ fn local_indexer_loop(
     indexing: Arc<AtomicBool>,
     progress_count: Arc<AtomicUsize>,
     dirty: Arc<AtomicBool>,
+    service_cache: Arc<Mutex<ServiceCache>>,
+    ntfs_active_cached: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
 ) {
-    if enable_service_probe && query_service_status().is_some() {
-        while !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(2));
-            if query_service_status().is_none() {
-                break;
-            }
-        }
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
+    let mut watcher: Option<LiveWatcherGroup> = None;
+    let mut first_pass = true;
+    let mut last_flush = Instant::now();
+    let mut last_service_probe: Option<Instant> = None;
+    let mut service_active = false;
+    let mut seen_wake_generation = 0u64;
+
+    if enable_service_probe {
+        let fresh = query_service_status();
+        last_service_probe = Some(Instant::now());
+        service_active = fresh.is_some();
+        update_service_cache(
+            service_cache.as_ref(),
+            ntfs_active_cached.as_ref(),
+            fresh,
+        );
     }
 
-    if let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path) {
-        cached.rebuild_path_index();
+    // Only load the local snapshot into RAM if the NTFS service is NOT active.
+    if !service_active
+        && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path)
+    {
+        if cached.total_slots() > cached.alive_count() {
+            cached.compact();
+        }
         if let Ok(mut guard) = arena.write() {
             *guard = cached;
         }
     }
 
-    let mut watcher: Option<LiveWatcherGroup> = None;
-    let mut first_pass = true;
-    let mut last_flush = Instant::now();
-
     while !stop.load(Ordering::Relaxed) {
-        if enable_service_probe && query_service_status().is_some() {
-            if let Some(w) = watcher.take() {
-                w.stop();
+        let overflow_requested = watcher
+            .as_ref()
+            .map(|w| w.take_rescan_requested())
+            .unwrap_or(false);
+        let rebuild_now = rebuild_requested.swap(false, Ordering::SeqCst) || overflow_requested;
+
+        if enable_service_probe {
+            let probe_due = last_service_probe
+                .map(|probed_at| probed_at.elapsed() >= SERVICE_PROBE_INTERVAL)
+                .unwrap_or(true)
+                || rebuild_now;
+            if probe_due {
+                let fresh = query_service_status();
+                last_service_probe = Some(Instant::now());
+                let now_active = fresh.is_some();
+                update_service_cache(
+                    service_cache.as_ref(),
+                    ntfs_active_cached.as_ref(),
+                    fresh,
+                );
+                if now_active != service_active {
+                    service_active = now_active;
+                    if service_active {
+                        if let Some(w) = watcher.take() {
+                            w.stop();
+                        }
+                        // Free local arena RAM while the NTFS service owns indexing.
+                        if let Ok(mut guard) = arena.write() {
+                            *guard = FileArena::new();
+                        }
+                        dirty.store(false, Ordering::Release);
+                    }
+                    first_pass = true;
+                }
             }
-            if let Ok(mut guard) = arena.write() {
-                *guard = FileArena::new();
-            }
-            while !stop.load(Ordering::Relaxed) && query_service_status().is_some() {
-                thread::sleep(Duration::from_secs(2));
-            }
-            first_pass = true;
-            continue;
         }
 
-        if first_pass || rebuild_requested.swap(false, Ordering::SeqCst) {
+        if service_active {
+            if rebuild_now && !stop.load(Ordering::Relaxed) {
+                let _ = trigger_service_rebuild();
+            }
+        } else if first_pass || rebuild_now {
             first_pass = false;
             if let Some(w) = watcher.take() {
                 w.stop();
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
             let (roots, extra_excludes) = config
                 .read()
@@ -358,43 +439,92 @@ fn local_indexer_loop(
             let fresh =
                 walk_roots_parallel_with_excludes(&roots, &extra_excludes, &stop, &progress_count);
             if !stop.load(Ordering::Relaxed) {
-                let _ = fresh.save_snapshot(&snapshot_path);
-                // Hold the arena write lock while arming ReadDirectoryChangesW so no reader can
-                // observe the initial walk before live watching is active (no deadlock because
-                // watch_root_loop signals readiness before waiting or acquiring `arena`).
+                let saved_fresh = fresh.save_snapshot(&snapshot_path).is_ok();
+                watcher = Some(LiveWatcherGroup::start_with_excludes(
+                    &roots,
+                    &extra_excludes,
+                    Arc::clone(&arena),
+                    Arc::clone(&dirty),
+                ));
                 if let Ok(mut guard) = arena.write() {
                     *guard = fresh;
-                    dirty.store(false, Ordering::Relaxed);
-                    last_flush = Instant::now();
-                    watcher = Some(LiveWatcherGroup::start_with_excludes(
-                        &roots,
-                        &extra_excludes,
-                        Arc::clone(&arena),
-                        Arc::clone(&dirty),
-                    ));
                 }
+                dirty.store(!saved_fresh, Ordering::Release);
+                last_flush = Instant::now();
             }
             indexing.store(false, Ordering::SeqCst);
         }
 
-        if dirty.load(Ordering::Relaxed) && last_flush.elapsed() >= SNAPSHOT_FLUSH_INTERVAL {
-            dirty.store(false, Ordering::Relaxed);
-            if let Ok(guard) = arena.read() {
-                let _ = guard.save_snapshot(&snapshot_path);
+        if !service_active && dirty.load(Ordering::Acquire) {
+            let quiet = watcher
+                .as_ref()
+                .map(|w| w.last_activity().elapsed() >= SNAPSHOT_QUIET_PERIOD)
+                .unwrap_or(true);
+            if last_flush.elapsed() >= SNAPSHOT_DEBOUNCE && quiet {
+                let _ = save_snapshot_now(&arena, &snapshot_path, dirty.as_ref());
+                last_flush = Instant::now();
             }
-            last_flush = Instant::now();
         }
 
-        thread::sleep(Duration::from_millis(250));
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        wait_for_wake(wake.as_ref(), &mut seen_wake_generation, IDLE_WAIT_INTERVAL);
     }
 
     if let Some(w) = watcher.take() {
         w.stop();
     }
-    if dirty.load(Ordering::Relaxed)
-        && let Ok(guard) = arena.read()
+    if dirty.load(Ordering::Acquire) {
+        let _ = save_snapshot_now(&arena, &snapshot_path, dirty.as_ref());
+    }
+}
+
+fn update_service_cache(
+    cache: &Mutex<ServiceCache>,
+    ntfs_active_cached: &AtomicBool,
+    status: Option<ServiceStatusInfo>,
+) {
+    ntfs_active_cached.store(status.is_some(), Ordering::Release);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.checked_at = Some(Instant::now());
+    guard.status = status;
+}
+
+fn save_snapshot_now(arena: &Arc<RwLock<FileArena>>, path: &Path, dirty: &AtomicBool) -> bool {
+    let needs_compact = arena
+        .read()
+        .map(|guard| guard.total_slots() > guard.alive_count())
+        .unwrap_or(false);
+    if needs_compact
+        && let Ok(mut guard) = arena.write()
+        && guard.total_slots() > guard.alive_count()
     {
-        let _ = guard.save_snapshot(&snapshot_path);
+        guard.compact();
+    }
+    if let Ok(guard) = arena.read() {
+        let saved = guard.save_snapshot(path).is_ok();
+        if saved {
+            dirty.store(false, Ordering::Release);
+        }
+        saved
+    } else {
+        false
+    }
+}
+
+fn wait_for_wake(
+    wake: &(Mutex<u64>, Condvar),
+    seen_generation: &mut u64,
+    timeout: Duration,
+) {
+    let (lock, cvar) = wake;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == *seen_generation {
+        let (guard, _) = cvar.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+        *seen_generation = *guard;
+    } else {
+        *seen_generation = *guard;
     }
 }
 

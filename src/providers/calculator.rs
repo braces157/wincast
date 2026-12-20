@@ -15,7 +15,14 @@ use crate::providers::Provider;
 
 const EVAL_DEADLINE: Duration = Duration::from_millis(15);
 const CURRENCY_TTL_SECS: i64 = 86_400;
+const CURRENCY_CACHE_TTL: Duration = Duration::from_secs(60);
+const CURRENCY_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 const CURRENCY_API_URL: &str = "https://open.er-api.com/v6/latest/USD";
+const SUPPORTED_CURRENCY_CODES: &[&str] = &[
+    "USD", "EUR", "GBP", "JPY", "VND", "CAD", "AUD", "CHF", "CNY", "KRW", "SGD", "HKD", "INR",
+    "THB", "TWD", "MYR", "IDR", "PHP", "NZD", "SEK", "NOK", "DKK", "PLN", "BRL", "MXN", "ZAR",
+    "AED", "SAR", "TRY", "BTC", "ETH",
+];
 
 struct DeadlineInterrupt {
     deadline: Instant,
@@ -30,6 +37,32 @@ impl fend_core::Interrupt for DeadlineInterrupt {
 pub struct CalculatorProvider {
     storage: Arc<Mutex<Storage>>,
     refreshing_currency: Arc<AtomicBool>,
+    next_retry_at: Arc<Mutex<Option<Instant>>>,
+    rates_cache: Arc<Mutex<Option<CachedRates>>>,
+}
+
+struct CachedRates {
+    loaded_at: Instant,
+    rates: Arc<HashMap<String, f64>>,
+    stale: bool,
+}
+
+struct InFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl InFlightGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag: Arc::clone(flag) })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl CalculatorProvider {
@@ -37,6 +70,8 @@ impl CalculatorProvider {
         Self {
             storage,
             refreshing_currency: Arc::new(AtomicBool::new(false)),
+            next_retry_at: Arc::new(Mutex::new(None)),
+            rates_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -72,32 +107,19 @@ impl CalculatorProvider {
         req: CurrencyQuery,
         live_override: Option<bool>,
     ) -> Option<(String, String)> {
-        let (rates, live_enabled, stale) = {
-            let guard = self.storage.lock().ok()?;
-            let live = live_override.unwrap_or_else(|| {
+        let live_enabled = match live_override {
+            Some(live) => live,
+            None => {
+                let guard = self.storage.lock().ok()?;
                 guard
                     .get_setting("enable_live_currency_rates")
                     .ok()
                     .flatten()
                     .map(|v| v.eq_ignore_ascii_case("true"))
                     .unwrap_or(true)
-            });
-            let rows = guard.get_currency_rates().ok().unwrap_or_default();
-            let now = now_epoch_secs();
-            let stale = rows.is_empty()
-                || rows
-                    .iter()
-                    .map(|r| r.updated_at)
-                    .max()
-                    .map(|ts| now - ts >= CURRENCY_TTL_SECS)
-                    .unwrap_or(true);
-            let mut map = HashMap::with_capacity(rows.len() + 1);
-            map.insert("USD".to_string(), 1.0_f64);
-            for r in rows {
-                map.insert(r.code.to_uppercase(), r.rate_per_usd);
             }
-            (map, live, stale)
         };
+        let (rates, stale) = self.load_cached_rates()?;
 
         if live_enabled && stale {
             self.trigger_currency_refresh();
@@ -105,31 +127,106 @@ impl CalculatorProvider {
 
         let from_rate = *rates.get(&req.from)?;
         let to_rate = *rates.get(&req.to)?;
-        if from_rate <= 0.0 || to_rate <= 0.0 {
+        if !from_rate.is_finite()
+            || !to_rate.is_finite()
+            || from_rate <= 0.0
+            || to_rate <= 0.0
+        {
             return None;
         }
         let converted = req.amount / from_rate * to_rate;
+        if !converted.is_finite() {
+            return None;
+        }
         let formatted = format_currency(converted, &req.to);
         Some((formatted, raw.to_string()))
     }
 
+    fn load_cached_rates(&self) -> Option<(Arc<HashMap<String, f64>>, bool)> {
+        if let Ok(guard) = self.rates_cache.lock()
+            && let Some(cached) = guard.as_ref()
+                && cached.loaded_at.elapsed() < CURRENCY_CACHE_TTL {
+                    return Some((Arc::clone(&cached.rates), cached.stale));
+                }
+
+        let rows = {
+            let guard = self.storage.lock().ok()?;
+            guard.get_currency_rates().ok().unwrap_or_default()
+        };
+        let now = now_epoch_secs();
+        let stale = rows.is_empty()
+            || rows
+                .iter()
+                .map(|r| r.updated_at)
+                .max()
+                .map(|ts| now - ts >= CURRENCY_TTL_SECS)
+                .unwrap_or(true);
+        let mut map = HashMap::with_capacity(rows.len() + 1);
+        map.insert("USD".to_string(), 1.0_f64);
+        for row in rows {
+            let code = row.code.to_ascii_uppercase();
+            if is_currency_code(&code) {
+                map.insert(code, row.rate_per_usd);
+            }
+        }
+        let rates = Arc::new(map);
+        if let Ok(mut guard) = self.rates_cache.lock() {
+            *guard = Some(CachedRates {
+                loaded_at: Instant::now(),
+                rates: Arc::clone(&rates),
+                stale,
+            });
+        }
+        Some((rates, stale))
+    }
+
+    fn retry_backoff_active(&self) -> bool {
+        let guard = self
+            .next_retry_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|until| Instant::now() < *until)
+    }
+
     fn trigger_currency_refresh(&self) {
-        if self
-            .refreshing_currency
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(in_flight) = InFlightGuard::try_acquire(&self.refreshing_currency) else {
+            return;
+        };
+        if self.retry_backoff_active() {
             return;
         }
+
         let storage = Arc::clone(&self.storage);
-        let flag = Arc::clone(&self.refreshing_currency);
-        std::thread::Builder::new()
+        let next_retry_at = Arc::clone(&self.next_retry_at);
+        let retry_for_thread = Arc::clone(&next_retry_at);
+        let rates_cache = Arc::clone(&self.rates_cache);
+        let spawn = std::thread::Builder::new()
             .name("wincast-fx".into())
             .spawn(move || {
-                let _ = fetch_and_store_rates(&storage);
-                flag.store(false, Ordering::Release);
-            })
-            .ok();
+                let _in_flight = in_flight;
+                let outcome = fetch_and_store_rates(&storage);
+                let mut retry = retry_for_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    Ok(()) => {
+                        *retry = None;
+                        drop(retry);
+                        if let Ok(mut cache) = rates_cache.lock() {
+                            *cache = None;
+                        }
+                    }
+                    Err(_) => {
+                        *retry = Some(Instant::now() + CURRENCY_RETRY_BACKOFF);
+                    }
+                }
+            });
+        if spawn.is_err() {
+            let mut retry = next_retry_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *retry = Some(Instant::now() + CURRENCY_RETRY_BACKOFF);
+        }
     }
 }
 
@@ -227,12 +324,7 @@ fn parse_currency_query(input: &str) -> Option<CurrencyQuery> {
 }
 
 fn is_currency_code(code: &str) -> bool {
-    const CODES: &[&str] = &[
-        "USD", "EUR", "GBP", "JPY", "VND", "CAD", "AUD", "CHF", "CNY", "KRW", "SGD", "HKD", "INR",
-        "THB", "TWD", "MYR", "IDR", "PHP", "NZD", "SEK", "NOK", "DKK", "PLN", "BRL", "MXN", "ZAR",
-        "AED", "SAR", "TRY", "BTC", "ETH",
-    ];
-    code.len() == 3 && CODES.contains(&code)
+    code.len() == 3 && SUPPORTED_CURRENCY_CODES.contains(&code)
 }
 
 fn format_currency(amount: f64, code: &str) -> String {
@@ -245,14 +337,18 @@ fn format_currency(amount: f64, code: &str) -> String {
 }
 
 fn looks_like_expression(s: &str) -> bool {
-    let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    let has_superscript = s.chars().any(|c| matches!(c, '²' | '³'));
+    let has_digit = s.bytes().any(|b| b.is_ascii_digit()) || has_superscript;
     if !has_digit {
         return false;
     }
     let has_op = s
         .bytes()
-        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'(' | b')'));
-    if has_op {
+        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'(' | b')' | b'!'));
+    if has_op || has_superscript {
+        return true;
+    }
+    if has_scientific_notation(s) {
         return true;
     }
     let lower = s.to_ascii_lowercase();
@@ -262,6 +358,23 @@ fn looks_like_expression(s: &str) -> bool {
         || lower.contains(" in ")
         || lower.contains(" to ")
         || lower.contains(" as ")
+}
+
+fn has_scientific_notation(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for idx in 0..bytes.len().saturating_sub(1) {
+        if !bytes[idx].is_ascii_digit() || !matches!(bytes[idx + 1], b'e' | b'E') {
+            continue;
+        }
+        let mut exponent_idx = idx + 2;
+        if exponent_idx < bytes.len() && matches!(bytes[exponent_idx], b'+' | b'-') {
+            exponent_idx += 1;
+        }
+        if exponent_idx < bytes.len() && bytes[exponent_idx].is_ascii_digit() {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -277,12 +390,21 @@ fn fetch_and_store_rates(storage: &Arc<Mutex<Storage>>) -> Result<()> {
     let mut resp = agent.get(CURRENCY_API_URL).call()?;
     let parsed: FxResponse = resp.body_mut().read_json()?;
     let now = now_epoch_secs();
+    let batch: Vec<(String, f64)> = parsed
+        .rates
+        .into_iter()
+        .filter_map(|(code, rate)| {
+            let code = code.to_ascii_uppercase();
+            if is_currency_code(&code) && rate.is_finite() && rate > 0.0 {
+                Some((code, rate))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let refs: Vec<(&str, f64)> = batch.iter().map(|(c, r)| (c.as_str(), *r)).collect();
     let guard = storage.lock().map_err(|_| anyhow!("storage poisoned"))?;
-    for (code, rate) in parsed.rates {
-        if rate.is_finite() && rate > 0.0 {
-            let _ = guard.upsert_currency_rate(&code, rate, now);
-        }
-    }
+    guard.upsert_currency_rates_batch(&refs, now)?;
     Ok(())
 }
 

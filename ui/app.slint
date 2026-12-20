@@ -136,8 +136,12 @@ export component AppWindow inherits Window {
         && root.dock_items.length > 0;
     private property <bool> show_inspector_now: !root.ai_panel_active
         && !root.is_simple_collapsed
+        && root.show_preview
         && (root.is_split_mode
             || (root.mode_label == "" && !root.simple_mode && root.show_root_preview && root.results.length > 0));
+    private property <int> settings_sync_token: 0;
+    private property <int> settings_scroll_seq: 0;
+    private property <length> settings_scroll_delta: 0px;
 
     // Core launcher callbacks
     callback query_changed(string);
@@ -209,7 +213,7 @@ export component AppWindow inherits Window {
     }
 
     public function sync_settings_drafts() {
-        settings_view.sync_drafts();
+        root.settings_sync_token += 1;
     }
 
     init => {
@@ -234,7 +238,8 @@ export component AppWindow inherits Window {
 
     changed settings_open => {
         if (root.settings_open) {
-            settings_view.sync_drafts();
+            root.settings_scroll_seq = 0;
+            root.settings_sync_token += 1;
             key_scope.focus();
         } else {
             root.recording_keybind = "";
@@ -369,17 +374,26 @@ export component AppWindow inherits Window {
                 root.escape_pressed();
                 return accept;
             }
+            let is_plain_text_nav = (event.text == Key.Delete || event.text == Key.Home || event.text == Key.End)
+                && !event.modifiers.control
+                && !event.modifiers.alt
+                && !event.modifiers.shift
+                && !event.modifiers.meta;
             let chord = root.format_key_chord(event);
-            if (chord != "" && root.dispatch_key_chord(chord)) {
+            if (chord != ""
+                && !(is_plain_text_nav && !root.action_panel_open)
+                && root.dispatch_key_chord(chord)) {
                 return accept;
             }
             if (root.settings_open) {
                 if (event.text == Key.PageDown) {
-                    settings_view.scroll_by(180px);
+                    root.settings_scroll_delta = 180px;
+                    root.settings_scroll_seq += 1;
                     return accept;
                 }
                 if (event.text == Key.PageUp) {
-                    settings_view.scroll_by(-180px);
+                    root.settings_scroll_delta = -180px;
+                    root.settings_scroll_seq += 1;
                     return accept;
                 }
                 return reject;
@@ -505,6 +519,7 @@ export component AppWindow inherits Window {
 
                 search_bar := SearchBar {
                     query <=> root.query;
+                    active: root.is_open && !root.settings_open;
                     mode_label: root.mode_label;
                     folder_scope_label: root.folder_scope_label;
                     placeholder_text: root.placeholder_text;
@@ -579,6 +594,7 @@ export component AppWindow inherits Window {
 
                         if root.show_inspector_now: PreviewPane {
                             width: parent.width * 0.47;
+                            active: root.is_open && !root.settings_open;
                             preview_title: root.preview_title;
                             preview_subtitle: root.preview_subtitle;
                             preview_eyebrow: root.preview_eyebrow;
@@ -627,8 +643,7 @@ export component AppWindow inherits Window {
             }
 
             // In-app Settings view inside the exact same fixed window (zero jump)
-            settings_view := SettingsView {
-                visible: root.settings_open;
+            if root.settings_open: settings_view := SettingsView {
                 width: 100%;
                 height: 100%;
                 active_tab <=> root.settings_tab;
@@ -647,6 +662,9 @@ export component AppWindow inherits Window {
                 clipboard_excluded_apps: root.settings_clipboard_excluded_apps;
                 clipboard_retention_days <=> root.settings_clipboard_retention_days;
                 clipboard_max_image_mb <=> root.settings_clipboard_max_image_mb;
+                sync_token: root.settings_sync_token;
+                scroll_seq: root.settings_scroll_seq;
+                scroll_delta: root.settings_scroll_delta;
                 back_clicked => { root.toggle_settings(); }
                 state_changed(s) => { root.settings_changed(s); }
                 toggle_clipboard_bump(v) => { root.settings_toggle_clipboard_bump(v); }

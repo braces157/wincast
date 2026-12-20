@@ -11,6 +11,7 @@ export component PreviewPane inherits Rectangle {
     in property <image> preview_image;
     in property <bool> has_preview_image: false;
     in property <bool> preview_loading: false;
+    in property <bool> active: true;
     in property <bool> preview_is_code: false;
     in property <bool> preview_is_hero_text: false;
     in property <bool> preview_copyable: false;
@@ -133,7 +134,7 @@ export component PreviewPane inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    Rectangle {
+                    if root.active: Rectangle {
                         y: parent.height - 2px;
                         height: 2px;
                         width: 24px;

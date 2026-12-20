@@ -1,3 +1,4 @@
+use std::mem::size_of;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -11,6 +12,7 @@ use windows::core::w;
 
 const RUN_SUBKEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: windows::core::PCWSTR = w!("Wincast");
+const MAX_STARTUP_VALUE_BYTES: u32 = 64 * 1024;
 
 struct RegKeyGuard(HKEY);
 
@@ -50,7 +52,77 @@ pub fn is_launch_at_startup_enabled() -> bool {
     if status != ERROR_SUCCESS || byte_len <= 2 {
         return false;
     }
-    value_type == REG_SZ || value_type == REG_EXPAND_SZ
+    if (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        || byte_len > MAX_STARTUP_VALUE_BYTES
+    {
+        return false;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(size_of::<u16>())];
+    let mut data_len = byte_len;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            RUN_VALUE_NAME,
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut data_len),
+        )
+    };
+    if status != ERROR_SUCCESS || (value_type != REG_SZ && value_type != REG_EXPAND_SZ) {
+        return false;
+    }
+
+    let units = (data_len as usize / size_of::<u16>()).min(buf.len());
+    let slice = &buf[..units];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let Ok(command) = String::from_utf16(&slice[..end]) else {
+        return false;
+    };
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    startup_command_matches_exe(&command, &current_exe)
+}
+
+fn startup_command_matches_exe(command: &str, current_exe: &Path) -> bool {
+    let Some(exe_path) = extract_command_executable(command) else {
+        return false;
+    };
+    let Some(current) = current_exe.to_str() else {
+        return false;
+    };
+    normalize_path_for_compare(exe_path) == normalize_path_for_compare(current)
+}
+
+fn extract_command_executable(command: &str) -> Option<&str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let path = rest[..end].trim();
+        return (!path.is_empty()).then_some(path);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find(".exe") {
+        let end = idx + ".exe".len();
+        let path = trimmed[..end].trim();
+        return (!path.is_empty()).then_some(path);
+    }
+    let path = trimmed.split_whitespace().next()?;
+    (!path.is_empty()).then_some(path)
+}
+
+fn normalize_path_for_compare(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_prefix
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
@@ -116,5 +188,28 @@ mod tests {
     fn formats_quoted_background_startup_command() {
         let cmd = startup_command_for_exe(Path::new(r"C:\Program Files\Wincast\wincast.exe"));
         assert_eq!(cmd, "\"C:\\Program Files\\Wincast\\wincast.exe\" --background");
+    }
+
+    #[test]
+    fn startup_command_matches_current_exe_case_insensitively() {
+        let exe = Path::new(r"C:\Program Files\Wincast\Wincast.exe");
+        assert!(startup_command_matches_exe(
+            r#""c:\program files\wincast\wincast.exe" --background"#,
+            exe
+        ));
+        assert!(startup_command_matches_exe(
+            r"C:\Program Files\Wincast\Wincast.exe --background",
+            exe
+        ));
+        assert!(startup_command_matches_exe(r"\\?\C:/Program Files/Wincast/Wincast.exe", exe));
+        assert!(!startup_command_matches_exe(
+            r#""C:\Other\wincast.exe" --background"#,
+            exe
+        ));
+        assert!(!startup_command_matches_exe(
+            r#""C:\Program Files\Wincast\wincast.exe.bak" --background"#,
+            exe
+        ));
+        assert!(!startup_command_matches_exe("", exe));
     }
 }

@@ -270,7 +270,15 @@ impl Provider for SystemCommandsProvider {
             return Vec::new();
         }
         let q = ctx.query.trim().to_lowercase();
-        let ntfs_is_active = self.ntfs_active.as_ref().map(|f| f());
+        let needs_ntfs_status = q.is_empty()
+            || ["ntfs", "index", "service", "file", "search", "rebuild"]
+                .iter()
+                .any(|needle| q.contains(*needle));
+        let ntfs_is_active = if needs_ntfs_status {
+            self.ntfs_active.as_ref().map(|f| f())
+        } else {
+            None
+        };
         let sys_disabled = ctx.prefs.disabled_providers.contains("system_commands");
         let mut results = Vec::new();
 
@@ -359,10 +367,10 @@ impl Provider for SystemCommandsProvider {
                 launch_elevated_service_action(false)?;
                 Ok(ExecOutcome::Toast("Requested UAC to uninstall NTFS Index Service".into()))
             }
-            "sys:media_play_pause" => { send_media_vk(VK_MEDIA_PLAY_PAUSE); Ok(ExecOutcome::Hide) }
-            "sys:media_next" => { send_media_vk(VK_MEDIA_NEXT_TRACK); Ok(ExecOutcome::Hide) }
-            "sys:media_prev" => { send_media_vk(VK_MEDIA_PREV_TRACK); Ok(ExecOutcome::Hide) }
-            "sys:volume_mute" => { send_media_vk(VK_VOLUME_MUTE); Ok(ExecOutcome::Hide) }
+            "sys:media_play_pause" => { send_media_vk(VK_MEDIA_PLAY_PAUSE)?; Ok(ExecOutcome::Hide) }
+            "sys:media_next" => { send_media_vk(VK_MEDIA_NEXT_TRACK)?; Ok(ExecOutcome::Hide) }
+            "sys:media_prev" => { send_media_vk(VK_MEDIA_PREV_TRACK)?; Ok(ExecOutcome::Hide) }
+            "sys:volume_mute" => { send_media_vk(VK_VOLUME_MUTE)?; Ok(ExecOutcome::Hide) }
             "sys:task_manager" => { open_on_monitor("taskmgr.exe", env.target_monitor)?; Ok(ExecOutcome::Hide) }
             "sys:windows_settings" => { open_on_monitor("ms-settings:", env.target_monitor)?; Ok(ExecOutcome::Hide) }
             "sys:scripts_folder" => {
@@ -388,7 +396,7 @@ impl Provider for SystemCommandsProvider {
     }
 }
 
-fn send_media_vk(vk: VIRTUAL_KEY) {
+fn send_media_vk(vk: VIRTUAL_KEY) -> Result<()> {
     let mk = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -396,9 +404,14 @@ fn send_media_vk(vk: VIRTUAL_KEY) {
         },
     };
     let inputs = [mk(Default::default()), mk(KEYEVENTF_KEYUP)];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let expected = inputs.len() as u32;
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != expected {
+        return Err(anyhow!(
+            "SendInput injected {sent} of {expected} keyboard events"
+        ));
     }
+    Ok(())
 }
 
 fn detect_local_ipv4() -> Option<String> {
@@ -491,10 +504,15 @@ fn toggle_dark_light_mode() -> Result<bool> {
 }
 
 fn restart_explorer() -> Result<()> {
-    let _ = Command::new("taskkill.exe")
+    let status = Command::new("taskkill.exe")
         .args(["/F", "/IM", "explorer.exe"])
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        .status()?;
+    if !status.success() {
+        return Err(anyhow!(
+            "Failed to stop explorer.exe (taskkill exited with {status})"
+        ));
+    }
     Command::new("explorer.exe").spawn()?;
     Ok(())
 }

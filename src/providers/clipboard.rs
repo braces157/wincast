@@ -18,6 +18,9 @@ use crate::providers::Provider;
 use crate::providers::utilities::{parse_color, rgb_to_hsl};
 
 const MAX_RESULTS: usize = 50;
+const UNFILTERED_QUERY_LIMIT: usize = 100;
+const FILTERED_QUERY_LIMIT: usize = 250;
+const MAX_PREVIEW_CHARS: usize = 4096;
 
 pub struct ClipboardProvider {
     storage: Arc<Mutex<Storage>>,
@@ -59,32 +62,34 @@ impl Provider for ClipboardProvider {
             _ => return Vec::new(),
         };
 
-        let entries = match self.storage.lock() {
-            Ok(guard) => {
-                let (_, pinned) = guard.clipboard_counts().unwrap_or((0, 0));
-                let query_limit = guard.clipboard_limit().max(500).saturating_add(pinned);
-                guard
-                    .search_clipboard(&search_term, query_limit)
-                    .unwrap_or_default()
-            }
-            Err(_) => return Vec::new(),
-        };
-
         let active_filter = if matches!(ctx.mode, ViewMode::Clipboard) {
             ctx.prefs.clipboard_filter
         } else {
             ClipboardFilter::All
         };
+        let query_limit = if active_filter == ClipboardFilter::All {
+            UNFILTERED_QUERY_LIMIT
+        } else {
+            FILTERED_QUERY_LIMIT
+        };
+        let entries = match self.storage.lock() {
+            Ok(guard) => guard
+                .search_clipboard_summaries(&search_term, query_limit)
+                .unwrap_or_default(),
+            Err(_) => return Vec::new(),
+        };
+
         let now = now_epoch_secs();
         let mut results = Vec::new();
         for (idx, entry) in entries.into_iter().enumerate() {
             if ctx.is_cancelled() {
                 break;
             }
-            if active_filter != ClipboardFilter::All && classify_clipboard_entry(&entry) != active_filter {
+            let kind = classify_clipboard_entry(&entry);
+            if active_filter != ClipboardFilter::All && kind != active_filter {
                 continue;
             }
-            results.push(entry_to_result(entry, idx, now, self.id()));
+            results.push(entry_to_result(entry, idx, now, self.id(), kind));
             if results.len() >= MAX_RESULTS {
                 break;
             }
@@ -158,7 +163,7 @@ impl Provider for ClipboardProvider {
                 if raw.is_empty() {
                     return Err(anyhow!("Clipboard link is empty"));
                 }
-                let url = if raw.len() >= 4 && raw[..4].eq_ignore_ascii_case("www.") {
+                let url = if raw.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("www.")) {
                     format!("https://{raw}")
                 } else {
                     raw.to_string()
@@ -211,9 +216,11 @@ impl Provider for ClipboardProvider {
                         .map_err(|_| anyhow!("storage poisoned"))?;
                     guard.delete_clipboard(clip_id)?
                 };
-                if let Some(path) = removed {
-                    let _ = std::fs::remove_file(path);
-                }
+                if let Some(path) = removed
+                    && let Err(err) = std::fs::remove_file(&path)
+                        && err.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!("Failed to remove clipboard image {path}: {err}");
+                        }
                 Ok(ExecOutcome::RefreshResults)
             }
             "clear_unpinned" => Ok(ExecOutcome::ConfirmClearClipboard),
@@ -279,9 +286,9 @@ fn entry_to_result(
     idx: usize,
     now: i64,
     provider_id: &'static str,
+    kind: ClipboardFilter,
 ) -> ResultItem {
     let age = format_relative_age(now - entry.last_copied_at);
-    let kind = classify_clipboard_entry(&entry);
     let (preview, icon, subtitle, badge) = if entry.kind == "image" {
         let img = entry
             .image_path
@@ -303,15 +310,15 @@ fn entry_to_result(
         let count = paths.len().max(1);
         let full = entry
             .text_content
-            .clone()
-            .unwrap_or_else(|| entry.preview_text.clone());
+            .as_deref()
+            .unwrap_or(entry.preview_text.as_str());
         let summary = if count == 1 {
             "1 file".into()
         } else {
             format!("{count} files")
         };
         (
-            PreviewContent::Text(full),
+            PreviewContent::Text(truncate_preview(full)),
             IconSource::Symbol("files".into()),
             build_subtitle(entry.pinned, entry.source_app.as_deref(), summary, &age),
             if entry.pinned { "Pinned" } else { "Files" },
@@ -319,8 +326,8 @@ fn entry_to_result(
     } else {
         let full = entry
             .text_content
-            .clone()
-            .unwrap_or_else(|| entry.preview_text.clone());
+            .as_deref()
+            .unwrap_or(entry.preview_text.as_str());
         let chars = full.chars().count();
         let (sym, badge_txt) = if entry.pinned {
             ("pin", "Pinned")
@@ -332,7 +339,7 @@ fn entry_to_result(
             }
         };
         (
-            PreviewContent::Text(full),
+            PreviewContent::Text(truncate_preview(full)),
             IconSource::Symbol(sym.into()),
             build_subtitle(
                 entry.pinned,
@@ -389,6 +396,10 @@ fn entry_to_result(
         actions,
         keywords: Vec::new(),
     }
+}
+
+fn truncate_preview(text: &str) -> String {
+    text.chars().take(MAX_PREVIEW_CHARS).collect()
 }
 
 fn format_relative_age(delta_secs: i64) -> String {

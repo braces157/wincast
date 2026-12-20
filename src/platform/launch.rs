@@ -20,12 +20,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-use crate::platform::window_mgr::{monitor_count, move_window_to_monitor};
+use crate::platform::window_mgr::{SnapOutcome, monitor_count, move_window_to_monitor};
 
-const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WATCH_POLL_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(150),
+];
 const WATCH_APPEAR_TIMEOUT: Duration = Duration::from_millis(3_500);
 const WATCH_SETTLE_WINDOW: Duration = Duration::from_millis(600);
 const WATCH_SETTLE_INTERVAL: Duration = Duration::from_millis(40);
+const WATCH_SETTLE_STABLE: Duration = Duration::from_millis(300);
 const MIN_APP_WINDOW_W: i32 = 120;
 const MIN_APP_WINDOW_H: i32 = 80;
 
@@ -61,7 +66,7 @@ pub fn open_on_monitor(target: &str, target_monitor: isize) -> Result<()> {
 pub fn shell_execute_on_monitor(opts: LaunchOptions<'_>) -> Result<()> {
     let should_watch = opts.follow_new_window && opts.target_monitor != 0 && monitor_count() > 1;
     let before_hwnds = if should_watch {
-        snapshot_visible_app_hwnds(std::process::id())
+        snapshot_top_level_hwnds(std::process::id())
     } else {
         HashSet::new()
     };
@@ -125,7 +130,7 @@ pub fn snapshot_before_external_launch(target_monitor: isize) -> Option<HashSet<
     if target_monitor == 0 || monitor_count() <= 1 {
         return None;
     }
-    Some(snapshot_visible_app_hwnds(std::process::id()))
+    Some(snapshot_top_level_hwnds(std::process::id()))
 }
 
 pub fn follow_external_launch_onto_monitor(
@@ -152,6 +157,7 @@ fn watch_new_window_onto_monitor(
         .spawn(move || {
             let appear_deadline = Instant::now() + WATCH_APPEAR_TIMEOUT;
             let mut tracked: Option<isize> = None;
+            let mut poll_step = 0usize;
 
             while Instant::now() < appear_deadline {
                 if LAUNCH_WATCH_GEN.load(Ordering::SeqCst) != my_gen {
@@ -166,7 +172,9 @@ fn watch_new_window_onto_monitor(
                     tracked = Some(hwnd);
                     break;
                 }
-                std::thread::sleep(WATCH_POLL_INTERVAL);
+                let delay = WATCH_POLL_BACKOFF[poll_step.min(WATCH_POLL_BACKOFF.len() - 1)];
+                poll_step = poll_step.saturating_add(1);
+                std::thread::sleep(delay);
             }
 
             let Some(hwnd) = tracked else {
@@ -178,6 +186,7 @@ fn watch_new_window_onto_monitor(
             // Re-check briefly after window creation: apps like Electron/VS Code/browsers often
             // restore saved bounds onto another monitor 100–400ms after initially mapping.
             let settle_deadline = Instant::now() + WATCH_SETTLE_WINDOW;
+            let mut stable_since: Option<Instant> = None;
             while Instant::now() < settle_deadline {
                 if LAUNCH_WATCH_GEN.load(Ordering::SeqCst) != my_gen {
                     return;
@@ -187,10 +196,18 @@ fn watch_new_window_onto_monitor(
                 if !unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() } {
                     return;
                 }
-                if ensure_window_on_monitor(hwnd, target_monitor) {
-                    moves += 1;
-                    if moves >= 2 {
+                if window_monitor(hwnd) == target_monitor {
+                    let since = *stable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= WATCH_SETTLE_STABLE {
                         return;
+                    }
+                } else {
+                    stable_since = None;
+                    if ensure_window_on_monitor(hwnd, target_monitor) {
+                        moves += 1;
+                        if moves >= 2 {
+                            return;
+                        }
                     }
                 }
             }
@@ -201,8 +218,11 @@ fn ensure_window_on_monitor(hwnd: isize, target_monitor: isize) -> bool {
     if window_monitor(hwnd) == target_monitor {
         return false;
     }
-    let _ = move_window_to_monitor(hwnd, target_monitor);
-    true
+    let moved = matches!(
+        move_window_to_monitor(hwnd, target_monitor),
+        Ok(SnapOutcome::Snapped)
+    );
+    moved && window_monitor(hwnd) == target_monitor
 }
 
 fn window_monitor(hwnd: isize) -> isize {
@@ -234,8 +254,31 @@ fn pick_new_window_candidate(
     Some(new_windows[0].hwnd)
 }
 
-fn snapshot_visible_app_hwnds(self_pid: u32) -> HashSet<isize> {
-    collect_visible_app_windows(self_pid).into_iter().map(|w| w.hwnd).collect()
+fn snapshot_top_level_hwnds(self_pid: u32) -> HashSet<isize> {
+    struct Ctx {
+        self_pid: u32,
+        out: HashSet<isize>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the live stack `Ctx` for the duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let mut pid: u32 = 0;
+        // SAFETY: `GetWindowThreadProcessId` accepts any HWND and writes only into `pid`.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid != ctx.self_pid {
+            ctx.out.insert(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        self_pid,
+        out: HashSet::new(),
+    };
+    // SAFETY: `enum_proc` only reads/mutates `ctx` while `EnumWindows` executes synchronously.
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut Ctx) as isize)) };
+    ctx.out
 }
 
 fn collect_visible_app_windows(self_pid: u32) -> Vec<WindowCandidate> {

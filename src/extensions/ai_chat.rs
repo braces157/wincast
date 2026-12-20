@@ -14,6 +14,9 @@ use crate::core::types::{
 use crate::platform::credentials::{delete_secret, read_secret, store_secret};
 use crate::providers::Provider;
 
+const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
+const MAX_STREAM_RESPONSE_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AiBackend {
@@ -102,8 +105,14 @@ pub struct AiStreamHandle {
 }
 
 impl AiStreamHandle {
-    pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
-    pub fn is_cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+    pub fn cancel(&self) { self.cancel.store(true, Ordering::SeqCst); }
+    pub fn is_cancelled(&self) -> bool { self.cancel.load(Ordering::SeqCst) }
+}
+
+impl Drop for AiStreamHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 pub fn save_api_key(backend: AiBackend, api_key: &str) -> Result<()> {
@@ -127,7 +136,7 @@ pub fn start_stream(
     let handle = AiStreamHandle { cancel: Arc::clone(&cancel) };
     thread::spawn(move || {
         if let Err(err) = run_stream_blocking(&config, &prompt, &cancel, &on_chunk) {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::SeqCst) {
                 on_chunk(AiStreamEvent::Cancelled);
             } else {
                 on_chunk(AiStreamEvent::Error(err.to_string()));
@@ -139,17 +148,35 @@ pub fn start_stream(
 
 pub fn is_loopback_endpoint(endpoint: &str) -> bool {
     let lower = endpoint.trim().to_ascii_lowercase();
-    let rest = lower
+    let Some(rest) = lower
         .strip_prefix("http://")
         .or_else(|| lower.strip_prefix("https://"))
-        .unwrap_or("");
-    let host = rest.split('/').next().unwrap_or("");
-    host == "localhost"
-        || host.starts_with("localhost:")
-        || host == "127.0.0.1"
-        || host.starts_with("127.0.0.1:")
-        || host == "[::1]"
-        || host.starts_with("[::1]:")
+    else {
+        return false;
+    };
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let after_close = &after_open[close + 1..];
+        if !after_close.is_empty() && !after_close.starts_with(':') {
+            return false;
+        }
+        &authority[..close + 2]
+    } else {
+        if authority.matches(':').count() > 1 {
+            return false;
+        }
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
 }
 
 pub fn resolve_openai_chat_url(endpoint: &str) -> String {
@@ -169,7 +196,7 @@ fn run_stream_blocking(
     cancel: &AtomicBool,
     on_chunk: &dyn Fn(AiStreamEvent),
 ) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::SeqCst) {
         on_chunk(AiStreamEvent::Cancelled);
         return Ok(());
     }
@@ -193,7 +220,10 @@ fn run_stream_blocking(
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_send_body(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
             .build(),
     );
 
@@ -249,21 +279,68 @@ fn run_stream_blocking(
         }
     };
 
-    let reader = BufReader::new(response.into_body().into_reader());
+    let mut reader = BufReader::new(response.into_body().into_reader());
     let mut finished = false;
-    for line_res in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
+    let mut total_bytes = 0usize;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
             on_chunk(AiStreamEvent::Cancelled);
             return Ok(());
         }
-        if let Some(ev) = parse_stream_line(config.backend, &line_res?) {
+        let Some(line) = read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES)? else {
+            break;
+        };
+        total_bytes = total_bytes.saturating_add(line.len() + 1);
+        if total_bytes > MAX_STREAM_RESPONSE_BYTES {
+            return Err(anyhow!(
+                "AI response exceeded {} KiB limit",
+                MAX_STREAM_RESPONSE_BYTES / 1024
+            ));
+        }
+        if let Some(ev) = parse_stream_line(config.backend, &line) {
             let is_done = matches!(ev, AiStreamEvent::Done);
             on_chunk(ev);
             if is_done { finished = true; break; }
         }
     }
-    if !finished && !cancel.load(Ordering::Relaxed) { on_chunk(AiStreamEvent::Done); }
+    if !finished && !cancel.load(Ordering::SeqCst) { on_chunk(AiStreamEvent::Done); }
     Ok(())
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut saw_data = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !saw_data {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_data = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let content_len = newline.unwrap_or(available.len());
+        if buf.len() + content_len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("AI stream line exceeded {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&available[..content_len]);
+        let consumed = newline.map_or(available.len(), |pos| pos + 1);
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 pub fn parse_stream_line(backend: AiBackend, line: &str) -> Option<AiStreamEvent> {
@@ -473,6 +550,9 @@ mod tests {
         );
         assert!(is_loopback_endpoint("http://127.0.0.1:3425/v1"));
         assert!(is_loopback_endpoint("http://localhost:8326/v1"));
+        assert!(is_loopback_endpoint("http://[::1]:11434/v1"));
+        assert!(!is_loopback_endpoint("http://localhost:80@evil.example/v1"));
+        assert!(!is_loopback_endpoint("http://localhost.evil.example/v1"));
         assert!(!is_loopback_endpoint("https://api.deepseek.com/v1"));
         assert_eq!(AiBackend::from_str_lossy("deepseek"), AiBackend::OpenAiCompatible);
     }

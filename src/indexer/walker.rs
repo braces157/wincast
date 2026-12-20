@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use directories::UserDirs;
 use windows::Win32::Foundation::{
@@ -30,13 +31,18 @@ use crate::indexer::arena::FileArena;
 const DRIVE_FIXED: u32 = 3;
 const WORKER_THREADS: usize = 4;
 const MAX_WALK_ENTRIES: usize = 750_000;
+const MAX_PENDING_WALK_BATCHES: usize = 64;
 const WATCH_BUF_SIZE: usize = 64 * 1024;
 
 const SKIP_DIR_NAMES: &[&str] = &[
     "$recycle.bin",
+    "$windows.~bt",
+    "$windows.~ws",
     "system volume information",
     "windows",
+    "windowsapps",
     "programdata",
+    "package cache",
     "recovery",
     "perflogs",
     "msocache",
@@ -46,6 +52,7 @@ const SKIP_DIR_NAMES: &[&str] = &[
     ".svn",
     ".venv",
     "__pycache__",
+    "__macosx",
     "target",
     "dist",
     "build",
@@ -54,9 +61,45 @@ const SKIP_DIR_NAMES: &[&str] = &[
     ".cache",
     ".cargo",
     ".rustup",
+    ".nuget",
+    ".gradle",
+    ".m2",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
     "appdata",
     "winsxs",
     "installer",
+    "gpucache",
+    "code cache",
+    "dxcache",
+    "shadercache",
+    "glcache",
+    "site-packages",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "crashpad",
+    "cachestorage",
+    "service worker",
+    "dawncache",
+    "dawngraphitecache",
+    "grshadercache",
+    "graphitedawncache",
+    "indexeddb",
+    "webstorage",
+    "blob storage",
+    "local storage",
+    "session storage",
+    ".pnpm",
+    ".turbo",
+    ".parcel-cache",
+    ".webpack",
+    ".vite",
+    ".angular",
+    ".svelte-kit",
+    "onedrivetemp",
 ];
 
 pub fn discover_default_roots() -> Vec<PathBuf> {
@@ -145,6 +188,7 @@ struct WalkBatch {
 
 struct WorkQueue {
     dirs: VecDeque<(String, u8)>,
+    batches: Vec<WalkBatch>,
     active_workers: usize,
     done: bool,
 }
@@ -181,10 +225,14 @@ pub fn walk_roots_parallel_with_excludes(
     }
 
     let queue = Arc::new((
-        Mutex::new(WorkQueue { dirs: initial_dirs, active_workers: 0, done: false }),
+        Mutex::new(WorkQueue {
+            dirs: initial_dirs,
+            batches: Vec::new(),
+            active_workers: 0,
+            done: false,
+        }),
         Condvar::new(),
     ));
-    let batches: Arc<Mutex<Vec<WalkBatch>>> = Arc::new(Mutex::new(Vec::new()));
     let total_seen = Arc::new(AtomicUsize::new(0));
     progress_count.store(0, Ordering::Relaxed);
 
@@ -193,13 +241,11 @@ pub fn walk_roots_parallel_with_excludes(
 
     for _ in 0..worker_count {
         let q = Arc::clone(&queue);
-        let b_out = Arc::clone(&batches);
         let stop_flag = Arc::clone(stop);
         let seen = Arc::clone(&total_seen);
         let prog = Arc::clone(progress_count);
         let ex = Arc::clone(&norm_excludes);
         handles.push(thread::spawn(move || {
-            let mut local_batches = Vec::with_capacity(64);
             loop {
                 if stop_flag.load(Ordering::Relaxed) || seen.load(Ordering::Relaxed) >= MAX_WALK_ENTRIES
                 {
@@ -234,58 +280,105 @@ pub fn walk_roots_parallel_with_excludes(
                 enumerate_dir_fast(&dir_path, &ex, &mut entries, &mut child_dirs);
 
                 let added = entries.len();
-                if added > 0 {
-                    let cur = seen.fetch_add(added, Ordering::Relaxed) + added;
-                    prog.store(cur, Ordering::Relaxed);
-                    local_batches.push(WalkBatch { dir_path, volume_id: vol_id, entries });
-                    if local_batches.len() >= 64 {
-                        let mut guard = b_out.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.append(&mut local_batches);
-                    }
-                }
-
                 let (lock, cvar) = &*q;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.load(Ordering::Relaxed) < MAX_WALK_ENTRIES {
+                while added > 0
+                    && st.batches.len() >= MAX_PENDING_WALK_BATCHES
+                    && !st.done
+                    && !stop_flag.load(Ordering::Relaxed)
+                {
+                    st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if added > 0 && !stop_flag.load(Ordering::Relaxed) {
+                    let cur = seen.fetch_add(added, Ordering::Relaxed) + added;
+                    prog.store(cur, Ordering::Relaxed);
+                    st.batches.push(WalkBatch { dir_path, volume_id: vol_id, entries });
+                }
+                if stop_flag.load(Ordering::Relaxed) {
+                    st.done = true;
+                } else if seen.load(Ordering::Relaxed) < MAX_WALK_ENTRIES {
                     for cd in child_dirs {
                         st.dirs.push_back((cd, vol_id));
                     }
                 }
                 st.active_workers = st.active_workers.saturating_sub(1);
-                if st.dirs.is_empty() && st.active_workers == 0 {
+                if (st.dirs.is_empty() || seen.load(Ordering::Relaxed) >= MAX_WALK_ENTRIES)
+                    && st.active_workers == 0
+                {
                     st.done = true;
                 }
                 cvar.notify_all();
             }
 
-            if !local_batches.is_empty() {
-                let mut guard = b_out.lock().unwrap_or_else(|e| e.into_inner());
-                guard.append(&mut local_batches);
+            let (lock, cvar) = &*q;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if stop_flag.load(Ordering::Relaxed)
+                || (seen.load(Ordering::Relaxed) >= MAX_WALK_ENTRIES && st.active_workers == 0)
+                || (st.dirs.is_empty() && st.active_workers == 0)
+            {
+                st.done = true;
             }
+            cvar.notify_all();
         }));
+    }
+
+    loop {
+        let (drained, done) = {
+            let (lock, cvar) = &*queue;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.batches.is_empty() && !st.done && !stop.load(Ordering::Relaxed) {
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            let drained = std::mem::take(&mut st.batches);
+            if !drained.is_empty() {
+                cvar.notify_all();
+            }
+            let done = st.done && st.batches.is_empty();
+            (drained, done)
+        };
+        for batch in drained {
+            apply_walk_batch(&mut arena, batch);
+        }
+        if done || stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+
+    if stop.load(Ordering::Relaxed) {
+        let (lock, cvar) = &*queue;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.done = true;
+        cvar.notify_all();
     }
 
     for h in handles {
         let _ = h.join();
     }
 
-    let mut collected = batches.lock().unwrap_or_else(|e| e.into_inner());
-    collected.sort_by_key(|b| b.dir_path.len());
-    for batch in collected.drain(..) {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let parent_idx = match arena.upsert_by_path(&batch.dir_path, true, batch.volume_id) {
-            Some(p) => p,
-            None => continue,
-        };
-        for (name, is_dir) in batch.entries {
-            arena.add_child(parent_idx, &name, is_dir, batch.volume_id, None, true);
-        }
-    }
-
     progress_count.store(arena.alive_count(), Ordering::Relaxed);
     arena
+}
+
+fn apply_walk_batch(arena: &mut FileArena, batch: WalkBatch) {
+    let Some(parent_idx) = arena.upsert_by_path(&batch.dir_path, true, batch.volume_id) else {
+        return;
+    };
+    for (name, is_dir) in batch.entries {
+        if is_dir {
+            let full = join_child_path(&batch.dir_path, &name);
+            let _ = arena.upsert_by_path(&full, true, batch.volume_id);
+        } else {
+            arena.add_child(parent_idx, &name, false, batch.volume_id, None, true);
+        }
+    }
+}
+
+fn join_child_path(parent: &str, name: &str) -> String {
+    if parent.ends_with('\\') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}\\{name}")
+    }
 }
 
 fn enumerate_dir_fast(
@@ -346,6 +439,8 @@ pub struct LiveWatcherGroup {
     stop_event: isize,
     stop_flag: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    rescan_requested: Arc<AtomicBool>,
+    last_activity: Arc<Mutex<Instant>>,
 }
 
 impl LiveWatcherGroup {
@@ -375,6 +470,8 @@ impl LiveWatcherGroup {
         let stop_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .unwrap_or(HANDLE(std::ptr::null_mut()));
         let stop_event = stop_handle.0 as isize;
+        let rescan_requested = Arc::new(AtomicBool::new(false));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
         let mut threads = Vec::new();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
@@ -386,6 +483,8 @@ impl LiveWatcherGroup {
             let stop_c = Arc::clone(&stop_flag);
             let ex_c = Arc::clone(&norm_excludes);
             let tx_c = ready_tx.clone();
+            let rescan_c = Arc::clone(&rescan_requested);
+            let activity_c = Arc::clone(&last_activity);
             let h = thread::Builder::new()
                 .name(format!("wincast-fs-watch-{vol_idx}"))
                 .spawn(move || {
@@ -398,6 +497,8 @@ impl LiveWatcherGroup {
                         stop_c,
                         stop_event,
                         tx_c,
+                        rescan_c,
+                        activity_c,
                     );
                 });
             if let Ok(handle) = h {
@@ -409,7 +510,24 @@ impl LiveWatcherGroup {
             let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
 
-        Self { stop_event, stop_flag, threads }
+        Self {
+            stop_event,
+            stop_flag,
+            threads,
+            rescan_requested,
+            last_activity,
+        }
+    }
+
+    pub(crate) fn take_rescan_requested(&self) -> bool {
+        self.rescan_requested.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_activity(&self) -> Instant {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn stop(mut self) {
@@ -455,6 +573,8 @@ fn watch_root_loop(
     stop_flag: Arc<AtomicBool>,
     stop_event_raw: isize,
     ready_tx: std::sync::mpsc::Sender<()>,
+    rescan_requested: Arc<AtomicBool>,
+    last_activity: Arc<Mutex<Instant>>,
 ) {
     let mut ready_tx = Some(ready_tx);
     let root_str = root.to_string_lossy().trim_end_matches('\\').to_string();
@@ -527,10 +647,27 @@ fn watch_root_loop(
             let mut bytes_transferred = 0u32;
             if unsafe { GetOverlappedResult(dir_handle, &overlapped, &mut bytes_transferred, false) }
                 .is_ok()
-                && bytes_transferred > 0
             {
-                let events = parse_notify_buffer(&buf[..bytes_transferred as usize]);
-                apply_watch_events(&root_str, volume_id, extra_excludes, &events, &arena, &dirty);
+                if bytes_transferred == 0 {
+                    if let Ok(_guard) = arena.write() {
+                        if let Ok(mut activity) = last_activity.lock() {
+                            *activity = Instant::now();
+                        }
+                        dirty.store(true, Ordering::Release);
+                        rescan_requested.store(true, Ordering::Release);
+                    }
+                } else {
+                    let events = parse_notify_buffer(&buf[..bytes_transferred as usize]);
+                    apply_watch_events(
+                        &root_str,
+                        volume_id,
+                        extra_excludes,
+                        &events,
+                        &arena,
+                        &dirty,
+                        &last_activity,
+                    );
+                }
             }
         } else {
             // SAFETY: Cancel pending overlapped I/O and wait for completion before dropping `buf`.
@@ -552,8 +689,13 @@ fn apply_watch_events(
     events: &[(u32, String)],
     arena: &Arc<RwLock<FileArena>>,
     dirty: &Arc<AtomicBool>,
+    last_activity: &Arc<Mutex<Instant>>,
 ) {
     if events.is_empty() {
+        return;
+    }
+    let prepared = prepare_watch_events(root_str, extra_excludes, events);
+    if prepared.is_empty() {
         return;
     }
     let Ok(mut guard) = arena.write() else {
@@ -562,43 +704,143 @@ fn apply_watch_events(
     let mut pending_old: Option<String> = None;
     let mut changed = false;
 
-    for (action, rel_path) in events {
-        if path_has_skipped_segment(rel_path, extra_excludes) {
-            continue;
-        }
-        let full = if root_str.ends_with('\\') {
-            format!("{root_str}{rel_path}")
-        } else {
-            format!("{root_str}\\{rel_path}")
-        };
-        match *action {
-            a if a == FILE_ACTION_ADDED.0 => {
-                let is_dir = Path::new(&full).is_dir();
+    for event in prepared {
+        match event {
+            PreparedWatchEvent::Added { full, is_dir } => {
                 if guard.upsert_by_path(&full, is_dir, volume_id).is_some() {
                     changed = true;
                 }
             }
-            a if a == FILE_ACTION_REMOVED.0 && guard.remove_by_path(&full) => {
-                changed = true;
+            PreparedWatchEvent::Removed { full } => {
+                if guard.remove_by_path(&full) {
+                    changed = true;
+                }
             }
-            a if a == FILE_ACTION_RENAMED_OLD_NAME.0 => {
+            PreparedWatchEvent::RenamedOld { full } => {
                 pending_old = Some(full);
             }
-            a if a == FILE_ACTION_RENAMED_NEW_NAME.0 => {
-                let is_dir = Path::new(&full).is_dir();
-                if let Some(old) = pending_old.take() {
-                    guard.rename_by_path(&old, &full, is_dir, volume_id);
-                } else {
-                    let _ = guard.upsert_by_path(&full, is_dir, volume_id);
+            PreparedWatchEvent::RenamedNew { full, is_dir } => {
+                match (pending_old.take(), is_dir) {
+                    (Some(old), Some(is_dir)) => {
+                        if guard.rename_by_path_changed(&old, &full, is_dir, volume_id) {
+                            changed = true;
+                        }
+                    }
+                    (Some(old), None) => {
+                        if guard.remove_by_path(&old) {
+                            changed = true;
+                        }
+                    }
+                    (None, Some(is_dir)) => {
+                        if guard.upsert_by_path(&full, is_dir, volume_id).is_some() {
+                            changed = true;
+                        }
+                    }
+                    (None, None) => {}
                 }
-                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(mut activity) = last_activity.lock() {
+            *activity = Instant::now();
+        }
+        dirty.store(true, Ordering::Release);
+    }
+}
+
+enum PreparedWatchEvent {
+    Added { full: String, is_dir: bool },
+    Removed { full: String },
+    RenamedOld { full: String },
+    RenamedNew { full: String, is_dir: Option<bool> },
+}
+
+fn prepare_watch_events(
+    root_str: &str,
+    extra_excludes: &[String],
+    events: &[(u32, String)],
+) -> Vec<PreparedWatchEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    for (action, rel_path) in events {
+        let rel_norm = rel_path.replace('/', "\\");
+        let intermediate_excluded = relative_path_has_skipped_dir(&rel_norm, extra_excludes);
+        if intermediate_excluded && *action != FILE_ACTION_RENAMED_NEW_NAME.0 {
+            continue;
+        }
+        let full = join_child_path(root_str, &rel_norm);
+        match *action {
+            a if a == FILE_ACTION_ADDED.0 => {
+                if intermediate_excluded {
+                    continue;
+                }
+                let (is_dir, attrs) = path_is_dir_and_attrs(Path::new(&full));
+                if entry_is_excluded(&full, is_dir, attrs, extra_excludes) {
+                    continue;
+                }
+                out.push(PreparedWatchEvent::Added { full, is_dir });
+            }
+            a if a == FILE_ACTION_REMOVED.0
+                && !intermediate_excluded => {
+                    out.push(PreparedWatchEvent::Removed { full });
+                }
+            a if a == FILE_ACTION_RENAMED_OLD_NAME.0
+                && !intermediate_excluded => {
+                    out.push(PreparedWatchEvent::RenamedOld { full });
+                }
+            a if a == FILE_ACTION_RENAMED_NEW_NAME.0 => {
+                if intermediate_excluded {
+                    out.push(PreparedWatchEvent::RenamedNew {
+                        full: String::new(),
+                        is_dir: None,
+                    });
+                    continue;
+                }
+                let (is_dir, attrs) = path_is_dir_and_attrs(Path::new(&full));
+                let excluded = entry_is_excluded(&full, is_dir, attrs, extra_excludes);
+                out.push(PreparedWatchEvent::RenamedNew {
+                    full,
+                    is_dir: (!excluded).then_some(is_dir),
+                });
             }
             _ => {}
         }
     }
-    if changed {
-        dirty.store(true, Ordering::Relaxed);
+    out
+}
+
+fn path_is_dir_and_attrs(path: &Path) -> (bool, Option<u32>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            let attrs = metadata.file_attributes();
+            let is_dir = metadata.file_type().is_dir()
+                || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            return (is_dir, Some(attrs));
+        }
     }
+    (path.is_dir(), None)
+}
+
+fn entry_is_excluded(
+    full: &str,
+    is_dir: bool,
+    attrs: Option<u32>,
+    extra_excludes: &[String],
+) -> bool {
+    let name = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(full);
+    let attrs = attrs.unwrap_or_else(|| {
+        if is_dir && name.starts_with('.') {
+            FILE_ATTRIBUTE_HIDDEN.0
+        } else {
+            0
+        }
+    });
+    should_skip_walk_entry_with_excludes(name, attrs, is_dir, extra_excludes)
 }
 
 pub fn parse_notify_buffer(buf: &[u8]) -> Vec<(u32, String)> {
@@ -645,11 +887,25 @@ pub fn parse_notify_buffer(buf: &[u8]) -> Vec<(u32, String)> {
     out
 }
 
-fn path_has_skipped_segment(rel_path: &str, extra_excludes: &[String]) -> bool {
-    rel_path.split('\\').any(|seg| {
-        let lower = seg.to_lowercase();
-        SKIP_DIR_NAMES.contains(&lower.as_str()) || extra_excludes.iter().any(|ex| ex == &lower)
-    })
+fn relative_path_has_skipped_dir(rel_path: &str, extra_excludes: &[String]) -> bool {
+    let trailing_separator = rel_path.ends_with('\\');
+    let mut segments = rel_path.split('\\').filter(|seg| !seg.is_empty()).peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() && !trailing_separator {
+            break;
+        }
+        if SKIP_DIR_NAMES
+            .iter()
+            .any(|skip| seg.eq_ignore_ascii_case(skip))
+            || extra_excludes
+                .iter()
+                .any(|ex| seg.eq_ignore_ascii_case(ex))
+            || seg.starts_with('.')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn wide_cstr_to_string(buf: &[u16]) -> String {

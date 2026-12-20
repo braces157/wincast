@@ -1,6 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
 use anyhow::{Result, bail};
@@ -14,6 +15,28 @@ use crate::core::types::{
 use crate::providers::Provider;
 
 pub const MAX_RESULTS: usize = 50;
+const FRECENCY_CACHE_TTL_SECS: i64 = 5;
+
+thread_local! {
+    static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
+}
+
+struct FrecencyCache {
+    now_epoch: i64,
+    loaded_at: i64,
+    scores: Arc<HashMap<String, f64>>,
+}
+
+#[derive(Debug, Clone)]
+struct RouteDecision {
+    mode: ViewMode,
+    effective_query: String,
+}
+
+struct RankedCandidate {
+    item: ResultItem,
+    title_lower: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct QueryRequest {
@@ -38,6 +61,7 @@ pub struct SearchEngine {
     storage: Arc<Mutex<Storage>>,
     cancel_gen: Arc<AtomicU64>,
     prefs: RwLock<SearchPrefs>,
+    frecency_cache: Mutex<Option<FrecencyCache>>,
 }
 
 impl SearchEngine {
@@ -47,23 +71,51 @@ impl SearchEngine {
             storage,
             cancel_gen: Arc::new(AtomicU64::new(0)),
             prefs: RwLock::new(SearchPrefs::default()),
+            frecency_cache: Mutex::new(None),
         }
     }
 
     pub fn prefs(&self) -> SearchPrefs {
-        self.prefs.read().map(|p| p.clone()).unwrap_or_default()
+        self.prefs.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_prefs(&self, prefs: SearchPrefs) {
-        if let Ok(mut guard) = self.prefs.write() {
-            *guard = prefs;
-        }
+        *self.prefs.write().unwrap_or_else(|e| e.into_inner()) = prefs;
     }
 
     pub fn update_prefs(&self, f: impl FnOnce(&mut SearchPrefs)) {
-        if let Ok(mut guard) = self.prefs.write() {
-            f(&mut guard);
+        let mut guard = self.prefs.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+    }
+
+    pub fn invalidate_frecency_cache(&self) {
+        *self.frecency_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn frecency_scores(&self, now_epoch: i64) -> Arc<HashMap<String, f64>> {
+        let wall_now = now_epoch_secs();
+        {
+            let guard = self.frecency_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = guard.as_ref()
+                && wall_now.saturating_sub(cache.loaded_at) < FRECENCY_CACHE_TTL_SECS
+                && now_epoch.abs_diff(cache.now_epoch) <= FRECENCY_CACHE_TTL_SECS as u64
+            {
+                return Arc::clone(&cache.scores);
+            }
         }
+        let scores = Arc::new(
+            self.storage
+                .lock()
+                .ok()
+                .and_then(|s| s.all_frecency_scores(now_epoch).ok())
+                .unwrap_or_default(),
+        );
+        *self.frecency_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(FrecencyCache {
+            now_epoch,
+            loaded_at: wall_now,
+            scores: Arc::clone(&scores),
+        });
+        scores
     }
 
     pub fn build_preview(&self, provider_id: &str, item_id: &str) -> PreviewContent {
@@ -82,38 +134,37 @@ impl SearchEngine {
     }
 
     pub fn detect_prefix_switch(raw_query: &str) -> Option<(ViewMode, String)> {
-        if let Some(rest) = raw_query.strip_prefix("f ").or_else(|| raw_query.strip_prefix('\'')) {
+        let trimmed = raw_query.trim_start();
+        if let Some(rest) =
+            strip_ascii_prefix_ci(trimmed, "f ").or_else(|| trimmed.strip_prefix('\''))
+        {
             return Some((ViewMode::Files, rest.trim().to_string()));
         }
-        if let Some(rest) = raw_query.strip_prefix("cb ") {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "cb ") {
             return Some((ViewMode::Clipboard, rest.trim().to_string()));
         }
-        if let Some(rest) = raw_query.strip_prefix("ai ") {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "ai ") {
             return Some((ViewMode::AiChat, rest.trim().to_string()));
         }
-        if let Some(rest) = raw_query.strip_prefix("sn ") {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "sn ") {
             return Some((ViewMode::Snippets, rest.trim().to_string()));
         }
-        if let Some(rest) = raw_query.strip_prefix("ql ") {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "ql ") {
             return Some((ViewMode::Quicklinks, rest.trim().to_string()));
         }
-        if let Some(rest) = raw_query.strip_prefix("wm ").or_else(|| raw_query.strip_prefix("w ")) {
+        if let Some(rest) =
+            strip_ascii_prefix_ci(trimmed, "wm ").or_else(|| strip_ascii_prefix_ci(trimmed, "w "))
+        {
             return Some((ViewMode::WindowManager, rest.trim().to_string()));
         }
-        if let Some(prefix) = raw_query.get(..5)
-            && prefix.eq_ignore_ascii_case("kill ")
-        {
-            return Some((ViewMode::KillProcess, raw_query[5..].trim().to_string()));
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "kill ") {
+            return Some((ViewMode::KillProcess, rest.trim().to_string()));
         }
-        if let Some(prefix) = raw_query.get(..3)
-            && prefix.eq_ignore_ascii_case("kp ")
-        {
-            return Some((ViewMode::KillProcess, raw_query[3..].trim().to_string()));
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "kp ") {
+            return Some((ViewMode::KillProcess, rest.trim().to_string()));
         }
-        if let Some(prefix) = raw_query.get(..3)
-            && prefix.eq_ignore_ascii_case("sp ")
-        {
-            return Some((ViewMode::SmartPaste, raw_query[3..].trim().to_string()));
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "sp ") {
+            return Some((ViewMode::SmartPaste, rest.trim().to_string()));
         }
         None
     }
@@ -151,14 +202,31 @@ impl SearchEngine {
         generation: u64,
         now_epoch: i64,
     ) -> Option<(Vec<ResultItem>, usize, usize)> {
+        let decision = self.route_decision(raw_query, &mode);
+        self.query_with_decision(raw_query, mode, generation, now_epoch, &decision)
+    }
+
+    fn route_decision(&self, raw_query: &str, current_mode: &ViewMode) -> RouteDecision {
+        let (mode, effective_query) = self.route_query(raw_query, current_mode);
+        RouteDecision { mode, effective_query }
+    }
+
+    fn query_with_decision(
+        &self,
+        raw_query: &str,
+        mode: ViewMode,
+        generation: u64,
+        now_epoch: i64,
+        decision: &RouteDecision,
+    ) -> Option<(Vec<ResultItem>, usize, usize)> {
         if matches!(mode, ViewMode::Settings) {
             return Some((Vec::new(), 0, 0));
         }
-        let (routed_mode, effective_query) = self.route_query(raw_query, &mode);
+        let routed_mode = decision.mode.clone();
         let prefs = self.prefs();
         let ctx = QueryContext {
             raw_query: raw_query.to_string(),
-            query: effective_query,
+            query: decision.effective_query.clone(),
             mode: routed_mode.clone(),
             generation,
             cancel_gen: Arc::clone(&self.cancel_gen),
@@ -170,11 +238,14 @@ impl SearchEngine {
 
         let mut matched_prefix: Option<(&'static str, String)> = None;
         if routed_mode.is_root() {
+            let trimmed_raw = raw_query.trim_start();
             for p in &self.providers {
                 if is_provider_disabled(p.id(), &prefs.disabled_providers) {
                     continue;
                 }
-                if let Some(rest) = p.prefix().and_then(|pfx| raw_query.strip_prefix(pfx)) {
+                if let Some(rest) =
+                    p.prefix().and_then(|pfx| strip_ascii_prefix_ci(trimmed_raw, pfx))
+                {
                     matched_prefix = Some((p.id(), rest.trim().to_string()));
                     break;
                 }
@@ -206,13 +277,22 @@ impl SearchEngine {
             return None;
         }
 
-        let frecency = self
-            .storage
-            .lock()
-            .ok()
-            .and_then(|s| s.all_frecency_scores(now_epoch).ok())
-            .unwrap_or_default();
-        rank_results(items, &ctx.query, &frecency, &ctx)
+        let frecency = if items.is_empty() || matches!(routed_mode, ViewMode::SmartPaste) {
+            None
+        } else {
+            Some(self.frecency_scores(now_epoch))
+        };
+        let empty_frecency = HashMap::new();
+        let rank_query = matched_prefix
+            .as_ref()
+            .map(|(_, stripped)| stripped.as_str())
+            .unwrap_or(ctx.query.as_str());
+        rank_results(
+            items,
+            rank_query,
+            frecency.as_deref().unwrap_or(&empty_frecency),
+            &ctx,
+        )
     }
 
     pub fn execute(
@@ -232,6 +312,7 @@ impl SearchEngine {
             && let Ok(storage) = env.storage.lock()
         {
             let _ = storage.record_launch(item_id);
+            self.invalidate_frecency_cache();
         }
         Ok(outcome)
     }
@@ -241,8 +322,13 @@ impl SearchEngine {
     }
 }
 
+struct MailboxState {
+    pending: Option<QueryRequest>,
+    closed: bool,
+}
+
 pub struct QueryWorker {
-    tx: mpsc::Sender<QueryRequest>,
+    mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
     engine: Arc<SearchEngine>,
 }
 
@@ -251,25 +337,42 @@ impl QueryWorker {
     where
         F: Fn(QueryResponse) + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<QueryRequest>();
+        let mailbox: Arc<(Mutex<MailboxState>, Condvar)> = Arc::new((
+            Mutex::new(MailboxState { pending: None, closed: false }),
+            Condvar::new(),
+        ));
+        let worker_mailbox = Arc::clone(&mailbox);
         let worker_engine = Arc::clone(&engine);
         thread::Builder::new()
             .name("wincast-query-worker".to_string())
             .spawn(move || {
-                while let Ok(mut req) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        req = newer;
-                    }
-                    let (routed_mode, effective_query) =
-                        worker_engine.route_query(&req.raw_query, &req.mode);
-                    let is_empty_query = effective_query.trim().is_empty();
-                    let routed_query = (routed_mode != req.mode).then_some(effective_query);
+                let (lock, cvar) = &*worker_mailbox;
+                loop {
+                    let req = {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(req) = state.pending.take() {
+                                break Some(req);
+                            }
+                            if state.closed {
+                                break None;
+                            }
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(req) = req else { break };
+                    let decision = worker_engine.route_decision(&req.raw_query, &req.mode);
+                    let is_empty_query = decision.effective_query.trim().is_empty();
+                    let routed_query =
+                        (decision.mode != req.mode).then(|| decision.effective_query.clone());
+                    let routed_mode = decision.mode.clone();
                     if let Some((results, favorite_count, suggestion_count)) = worker_engine
-                        .query_with_meta(
+                        .query_with_decision(
                             &req.raw_query,
                             req.mode,
                             req.generation,
                             now_epoch_secs(),
+                            &decision,
                         )
                     {
                         on_results(QueryResponse {
@@ -285,18 +388,38 @@ impl QueryWorker {
                 }
             })
             .expect("spawn query worker thread");
-        Self { tx, engine }
+        Self { mailbox, engine }
     }
 
     pub fn submit(&self, raw_query: impl Into<String>, mode: ViewMode) -> u64 {
+        let raw_query = raw_query.into();
+        let (lock, cvar) = &*self.mailbox;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.engine.next_generation();
-        let _ = self.tx.send(QueryRequest { raw_query: raw_query.into(), mode, generation });
+        state.pending = Some(QueryRequest { raw_query, mode, generation });
+        drop(state);
+        cvar.notify_one();
         generation
     }
 
     pub fn cancel_pending(&self) -> u64 {
         self.engine.next_generation()
     }
+}
+
+impl Drop for QueryWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.mailbox;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        drop(state);
+        cvar.notify_all();
+    }
+}
+
+fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &input[prefix.len()..])
 }
 
 fn is_provider_disabled(provider_id: &str, disabled: &std::collections::HashSet<String>) -> bool {
@@ -308,28 +431,36 @@ fn is_provider_disabled(provider_id: &str, disabled: &std::collections::HashSet<
 }
 
 fn strip_file_operator_tokens(query: &str) -> String {
-    query
-        .split_whitespace()
-        .filter_map(|tok| {
-            let lower = tok.to_lowercase();
-            if lower.starts_with('!')
-                || lower.starts_with("ext:")
-                || lower.starts_with("type:")
-                || matches!(lower.as_str(), "folder:" | "folders:" | "dir:" | "file:" | "files:")
-            {
-                return None;
+    let mut out = String::with_capacity(query.len());
+    for tok in query.split_whitespace() {
+        if tok.starts_with('!')
+            || strip_ascii_prefix_ci(tok, "ext:").is_some()
+            || strip_ascii_prefix_ci(tok, "type:").is_some()
+            || ["folder:", "folders:", "dir:", "file:", "files:"]
+                .iter()
+                .any(|op| tok.eq_ignore_ascii_case(op))
+        {
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(tok, "folder:")
+            .or_else(|| strip_ascii_prefix_ci(tok, "dir:"))
+            .or_else(|| strip_ascii_prefix_ci(tok, "file:"))
+        {
+            if rest.is_empty() {
+                continue;
             }
-            if let Some(rest) = lower
-                .strip_prefix("folder:")
-                .or_else(|| lower.strip_prefix("dir:"))
-                .or_else(|| lower.strip_prefix("file:"))
-            {
-                return (!rest.is_empty()).then(|| rest.to_string());
+            if !out.is_empty() {
+                out.push(' ');
             }
-            Some(tok.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            out.push_str(&rest.to_lowercase());
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
 }
 
 fn root_empty_section_rank(item: &ResultItem) -> u8 {
@@ -356,30 +487,52 @@ fn rank_results(
         query.trim().to_string()
     };
     let q = stripped.trim();
-    let q_lower = q.to_lowercase();
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let pattern = (!q.is_empty()).then(|| Pattern::parse(q, CaseMatching::Smart, Normalization::Smart));
-    let mut utf32_buf = Vec::new();
-    let mut ranked = Vec::with_capacity(items.len());
-    let mut fav_hits: Vec<(usize, ResultItem)> = Vec::new();
-    let mut frecency_hits: Vec<(ResultItem, i64)> = Vec::new();
-
     let is_smart_paste = matches!(ctx.mode, ViewMode::SmartPaste);
+    let q_lower = if is_smart_paste { String::new() } else { q.to_lowercase() };
+    let pattern = (!q.is_empty() && !is_smart_paste)
+        .then(|| Pattern::parse(q, CaseMatching::Smart, Normalization::Smart));
+    let mut utf32_buf = Vec::new();
+    let mut acronym_scratch = String::new();
+    let mut kw_scratch = String::new();
+    let mut scoped_key_scratch = String::new();
+    let has_scoped_frecency = frecency.keys().any(|key| key.contains(':'));
+    let mut ranked = Vec::with_capacity(items.len());
+    let mut fav_hits: Vec<(usize, RankedCandidate)> = Vec::new();
+    let mut frecency_hits: Vec<(RankedCandidate, i64)> = Vec::new();
+
+    let mut fav_index: HashMap<&str, usize> = HashMap::with_capacity(ctx.prefs.favorites.len());
+    for (idx, id) in ctx.prefs.favorites.iter().enumerate() {
+        fav_index.entry(id.as_str()).or_insert(idx);
+    }
+
     for mut item in items {
         if ctx.is_cancelled() {
             return None;
         }
+        let title_lower = item.title.to_lowercase();
         if is_smart_paste {
-            ranked.push(item);
+            ranked.push(RankedCandidate { item, title_lower });
             continue;
         }
-        let fav_pos = ctx.prefs.favorites.iter().position(|id| id == &item.id);
+        let fav_pos = fav_index.get(item.id.as_str()).copied();
         let alias_opt = ctx.prefs.aliases.get(&item.id).map(String::as_str);
 
-        let mut match_bonus = pattern
-            .as_ref()
-            .map(|p| score_item_match(&item, &q_lower, p, &mut matcher, &mut utf32_buf))
-            .unwrap_or(0);
+        let mut match_bonus = 0i64;
+        if let Some(p) = pattern.as_ref() {
+            match_bonus = MATCHER.with(|cell| {
+                let mut matcher = cell.borrow_mut();
+                score_item_match(
+                    &item,
+                    &title_lower,
+                    &q_lower,
+                    p,
+                    &mut matcher,
+                    &mut utf32_buf,
+                    &mut acronym_scratch,
+                    &mut kw_scratch,
+                )
+            });
+        }
         if !q_lower.is_empty()
             && let Some(alias) = alias_opt
         {
@@ -392,8 +545,24 @@ fn rank_results(
         if !q.is_empty() && item.score <= 0 && match_bonus == 0 {
             continue;
         }
-        let f_direct = frecency.get(&item.id).copied().unwrap_or(0.0);
-        let f_scoped = frecency.get(&format!("{}:{}", item.provider_id, item.id)).copied().unwrap_or(0.0);
+        let (f_direct, f_scoped) = if frecency.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let f_direct = frecency.get(item.id.as_str()).copied().unwrap_or(0.0);
+            let f_scoped = if has_scoped_frecency {
+                scoped_key_scratch.clear();
+                scoped_key_scratch.push_str(item.provider_id);
+                scoped_key_scratch.push(':');
+                scoped_key_scratch.push_str(&item.id);
+                frecency
+                    .get(scoped_key_scratch.as_str())
+                    .copied()
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            (f_direct, f_scoped)
+        };
         let frecency_bonus = (f_direct.max(f_scoped) * 1_500.0) as i64;
         let fav_tie_bonus = if fav_pos.is_some() { 800 } else { 0 };
         let effective_bonus = if ctx.mode.is_root() && item.provider_id == "files" {
@@ -407,16 +576,17 @@ fn rank_results(
             .saturating_add(frecency_bonus)
             .saturating_add(fav_tie_bonus);
 
+        let candidate = RankedCandidate { item, title_lower };
         if ctx.mode.is_root() && q.is_empty() {
             if let Some(pos) = fav_pos {
-                fav_hits.push((pos, item));
+                fav_hits.push((pos, candidate));
             } else if frecency_bonus > 0 {
-                frecency_hits.push((item, frecency_bonus));
+                frecency_hits.push((candidate, frecency_bonus));
             } else {
-                ranked.push(item);
+                ranked.push(candidate);
             }
         } else {
-            ranked.push(item);
+            ranked.push(candidate);
         }
     }
 
@@ -425,74 +595,97 @@ fn rank_results(
         fav_hits.sort_by_key(|(pos, _)| *pos);
         frecency_hits.sort_by(|a, b| {
             b.1.cmp(&a.1)
-                .then_with(|| b.0.score.cmp(&a.0.score))
-                .then_with(|| a.0.title.to_lowercase().cmp(&b.0.title.to_lowercase()))
+                .then_with(|| b.0.item.score.cmp(&a.0.item.score))
+                .then_with(|| a.0.title_lower.cmp(&b.0.title_lower))
         });
         let suggestion_cap = 6;
-        let overflow: Vec<ResultItem> = if frecency_hits.len() > suggestion_cap {
+        let overflow: Vec<RankedCandidate> = if frecency_hits.len() > suggestion_cap {
             frecency_hits.drain(suggestion_cap..).map(|(item, _)| item).collect()
         } else {
             Vec::new()
         };
         ranked.extend(overflow);
-        ranked.sort_by(|a, b| {
-            root_empty_section_rank(a)
-                .cmp(&root_empty_section_rank(b))
-                .then_with(|| b.score.cmp(&a.score))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        let keep = MAX_RESULTS.saturating_sub(fav_hits.len() + frecency_hits.len());
+        keep_top_and_sort(&mut ranked, keep, |a, b| {
+            root_empty_section_rank(&a.item)
+                .cmp(&root_empty_section_rank(&b.item))
+                .then_with(|| b.item.score.cmp(&a.item.score))
+                .then_with(|| a.title_lower.cmp(&b.title_lower))
         });
         let favorite_count = fav_hits.len().min(MAX_RESULTS);
         let suggestion_count = frecency_hits.len().min(MAX_RESULTS.saturating_sub(favorite_count));
-        let mut out: Vec<ResultItem> = fav_hits.into_iter().map(|(_, item)| item).collect();
-        out.extend(frecency_hits.into_iter().map(|(item, _)| item));
-        out.extend(ranked);
+        let mut out: Vec<ResultItem> = fav_hits.into_iter().map(|(_, c)| c.item).collect();
+        out.extend(frecency_hits.into_iter().map(|(c, _)| c.item));
+        out.extend(ranked.into_iter().map(|c| c.item));
         out.truncate(MAX_RESULTS);
         return Some((out, favorite_count, suggestion_count));
     }
 
     // Raycast-style typed Root: Calculator -> relevance-ordered Results -> inline Files.
     if ctx.mode.is_root() {
-        ranked.sort_by(|a, b| {
+        keep_top_and_sort(&mut ranked, MAX_RESULTS, |a, b| {
             let bucket = |it: &ResultItem| match it.provider_id {
                 "calculator" => 0u8,
                 "files" => 2u8,
                 _ => 1u8,
             };
-            bucket(a)
-                .cmp(&bucket(b))
-                .then_with(|| b.score.cmp(&a.score))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            bucket(&a.item)
+                .cmp(&bucket(&b.item))
+                .then_with(|| b.item.score.cmp(&a.item.score))
+                .then_with(|| a.title_lower.cmp(&b.title_lower))
         });
     } else {
-        ranked.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        keep_top_and_sort(&mut ranked, MAX_RESULTS, |a, b| {
+            b.item
+                .score
+                .cmp(&a.item.score)
+                .then_with(|| a.title_lower.cmp(&b.title_lower))
         });
     }
-    ranked.truncate(MAX_RESULTS);
-    Some((ranked, 0, 0))
+    Some((ranked.into_iter().map(|c| c.item).collect(), 0, 0))
 }
 
+fn keep_top_and_sort(
+    ranked: &mut Vec<RankedCandidate>,
+    limit: usize,
+    mut cmp: impl FnMut(&RankedCandidate, &RankedCandidate) -> std::cmp::Ordering,
+) {
+    if ranked.len() > limit {
+        if limit == 0 {
+            ranked.clear();
+            return;
+        }
+        ranked.select_nth_unstable_by(limit, &mut cmp);
+        ranked.truncate(limit);
+    }
+    ranked.sort_by(cmp);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn score_item_match(
     item: &ResultItem,
+    title_lower: &str,
     q_lower: &str,
     pattern: &Pattern,
     matcher: &mut Matcher,
     buf: &mut Vec<char>,
+    acronym_scratch: &mut String,
+    kw_scratch: &mut String,
 ) -> i64 {
-    let title_lower = item.title.to_lowercase();
     let mut bonus: i64 = 0;
     if title_lower == q_lower {
         bonus += 50_000;
     } else if title_lower.starts_with(q_lower) {
         bonus += 20_000;
-    } else if q_lower.len() >= 2 {
-        let acronym = extract_acronym(&item.title);
-        if acronym == q_lower {
+    } else if q_lower.len() >= 2
+        && q_lower.len() <= 16
+        && !title_lower.starts_with(q_lower)
+    {
+        fill_acronym(&item.title, acronym_scratch);
+        if acronym_scratch.as_str() == q_lower {
             bonus += 22_000;
-        } else if acronym.starts_with(q_lower) {
-            bonus += 18_000 + (2_000 / (acronym.len().max(1) as i64));
+        } else if acronym_scratch.starts_with(q_lower) {
+            bonus += 18_000 + (2_000 / (acronym_scratch.len().max(1) as i64));
         }
     }
     if title_lower.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q_lower) && !w.is_empty()) {
@@ -501,7 +694,16 @@ fn score_item_match(
     if let Some(s) = pattern.score(Utf32Str::new(&item.title, buf), matcher) {
         bonus += i64::from(s) * 20;
     }
-    let best_kw = item.keywords.iter().filter_map(|k| pattern.score(Utf32Str::new(k, buf), matcher)).max().unwrap_or(0);
+    let best_kw = item
+        .keywords
+        .iter()
+        .filter_map(|k| {
+            kw_scratch.clear();
+            kw_scratch.push_str(k);
+            pattern.score(Utf32Str::new(kw_scratch.as_str(), buf), matcher)
+        })
+        .max()
+        .unwrap_or(0);
     bonus += i64::from(best_kw) * 14;
     if let Some(s) = pattern.score(Utf32Str::new(&item.subtitle, buf), matcher) {
         bonus += i64::from(s) * 6;
@@ -509,8 +711,8 @@ fn score_item_match(
     bonus
 }
 
-fn extract_acronym(title: &str) -> String {
-    let mut out = String::new();
+fn fill_acronym(title: &str, out: &mut String) {
+    out.clear();
     let (mut prev_sep, mut prev_lower) = (true, false);
     for ch in title.chars() {
         if !ch.is_alphanumeric() {
@@ -524,7 +726,6 @@ fn extract_acronym(title: &str) -> String {
         prev_sep = false;
         prev_lower = ch.is_lowercase();
     }
-    out
 }
 
 pub fn ensure_known_action<'a>(action_id: &'a str, allowed: &[&str]) -> Result<&'a str> {
@@ -534,6 +735,7 @@ pub fn ensure_known_action<'a>(action_id: &'a str, allowed: &[&str]) -> Result<&
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use crate::core::types::{IconSource, PreviewContent};
 
     struct StaticProvider {

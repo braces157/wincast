@@ -204,9 +204,6 @@ fn score_window_command(q: &str, cmd: &WindowCmdDef) -> Option<i64> {
     if title_lower.starts_with(q) {
         return Some(780);
     }
-    if title_lower.contains(q) || cmd.keywords.iter().any(|k| k.contains(q)) {
-        return Some(550);
-    }
     let words: Vec<&str> = q.split_whitespace().collect();
     if words.len() > 1
         && words
@@ -214,6 +211,9 @@ fn score_window_command(q: &str, cmd: &WindowCmdDef) -> Option<i64> {
             .all(|w| title_lower.contains(w) || cmd.keywords.iter().any(|k| k.contains(w)))
     {
         return Some(620);
+    }
+    if title_lower.contains(q) || cmd.keywords.iter().any(|k| k.contains(q)) {
+        return Some(550);
     }
     None
 }
@@ -331,5 +331,14 @@ mod tests {
         assert!(all.iter().any(|r| r.id == "wm:left_half"));
         assert!(all.iter().any(|r| r.id == "wm:next_desktop"));
         assert!(all.iter().any(|r| r.id == "wm:move_prev_desktop"));
+    }
+
+    #[test]
+    fn multi_word_all_words_score_precedes_generic_contains() {
+        let cmd = WINDOW_COMMANDS
+            .iter()
+            .find(|cmd| cmd.id == "wm:move_next_desktop")
+            .unwrap();
+        assert_eq!(score_window_command("to next", cmd), Some(620));
     }
 }

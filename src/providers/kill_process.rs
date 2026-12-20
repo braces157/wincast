@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME,
+    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -14,7 +15,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
@@ -41,11 +42,15 @@ const CRITICAL_PROCESSES: &[&str] = &[
     "csrss.exe",
     "wininit.exe",
     "services.exe",
+    "svchost.exe",
     "lsass.exe",
     "winlogon.exe",
     "fontdrvhost.exe",
     "dwm.exe",
 ];
+
+const PROCESS_CACHE_TTL: Duration = Duration::from_millis(2000);
+const MAX_PROCESS_IMAGE_PATH_CHARS: usize = 32_768;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -103,11 +108,45 @@ enum TerminateOutcome {
     AccessDenied,
 }
 
-pub struct KillProcessProvider;
+pub struct KillProcessProvider {
+    cache: Mutex<Option<(Instant, Vec<ProcessInfo>)>>,
+}
 
 impl KillProcessProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            cache: Mutex::new(None),
+        }
+    }
+
+    fn invalidate_cache(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = None;
+        }
+    }
+
+    fn cached_processes<F>(&self, is_cancelled: F) -> Vec<ProcessInfo>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
+            return Vec::new();
+        }
+        if let Ok(guard) = self.cache.lock()
+            && let Some((cached_at, processes)) = guard.as_ref()
+            && cached_at.elapsed() < PROCESS_CACHE_TTL
+        {
+            return processes.clone();
+        }
+
+        let processes = match try_enumerate_running_processes_with_cancel(&is_cancelled) {
+            Ok(processes) if !is_cancelled() => processes,
+            _ => return Vec::new(),
+        };
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some((Instant::now(), processes.clone()));
+        }
+        processes
     }
 }
 
@@ -130,11 +169,17 @@ impl Provider for KillProcessProvider {
         if !self.supports_mode(&ctx.mode) || ctx.is_cancelled() {
             return Vec::new();
         }
-        let processes = enumerate_running_processes();
+        let processes = self.cached_processes(|| ctx.is_cancelled());
         build_process_results(self.id(), &processes, &ctx.query, || ctx.is_cancelled())
     }
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
+        if matches!(
+            action_id,
+            "" | "kill" | "kill_all" | "kill_tree" | "kill_single" | "refresh"
+        ) {
+            self.invalidate_cache();
+        }
         let target = parse_process_item_id(item_id)?;
         let (pid, creation_time, exe_hash, name, is_app_group) = match &target {
             ProcessTarget::App { primary_pid, primary_creation_time, exe_hash, name } => {
@@ -147,20 +192,77 @@ impl Provider for KillProcessProvider {
 
         match action_id {
             "" | "kill" => {
-                if is_app_group {
-                    kill_app_group_and_trees(name, exe_hash)
+                let outcome = if is_app_group {
+                    kill_app_group_and_trees(
+                        name,
+                        exe_hash,
+                        Some((pid, creation_time)),
+                    )
                 } else {
                     kill_single_pid_or_tree(pid, creation_time, name, true)
-                }
+                };
+                self.invalidate_cache();
+                outcome
             }
             "kill_all" => {
-                let resolved_hash = exe_hash.map(str::to_string).or_else(|| {
-                    query_process_image(pid).map(|p| hash_exe_path(&p))
-                });
-                kill_app_group_and_trees(name, resolved_hash.as_deref())
+                if is_app_group {
+                    let outcome = kill_app_group_and_trees(
+                        name,
+                        exe_hash,
+                        Some((pid, creation_time)),
+                    );
+                    self.invalidate_cache();
+                    outcome
+                } else {
+                    if is_protected_pid_or_name(pid, name) {
+                        return Ok(ExecOutcome::Toast(format!(
+                            "Refused to kill protected process {name} (PID {pid})"
+                        )));
+                    }
+                    let Some(expected_ct) = creation_time else {
+                        return Ok(ExecOutcome::Toast(format!(
+                            "Cannot verify {name} (PID {pid}) identity; refresh process list"
+                        )));
+                    };
+                    let snapshot = try_enumerate_running_processes()
+                        .context("Failed to enumerate running processes")?;
+                    let Some(live) = snapshot.iter().find(|p| p.pid == pid) else {
+                        return Ok(ExecOutcome::RefreshAndToast(format!(
+                            "{name} (PID {pid}) already exited"
+                        )));
+                    };
+                    if !live.name.eq_ignore_ascii_case(name)
+                        || live.creation_time != Some(expected_ct)
+                    {
+                        return Ok(ExecOutcome::RefreshAndToast(format!(
+                            "PID {pid} was reassigned to a new process ({}); list refreshed",
+                            live.name
+                        )));
+                    }
+                    let resolved_hash = live
+                        .exe_path
+                        .as_deref()
+                        .map(hash_exe_path)
+                        .or_else(|| {
+                            query_process_image_verified(pid, expected_ct)
+                                .map(|p| hash_exe_path(&p))
+                        });
+                    let outcome =
+                        kill_app_group_and_trees(name, resolved_hash.as_deref(), None);
+                    self.invalidate_cache();
+                    outcome
+                }
             }
-            "kill_tree" => kill_single_pid_or_tree(pid, creation_time, name, true),
-            "kill_single" => kill_single_pid_or_tree(pid, creation_time, name, false),
+            "kill_tree" => {
+                let outcome = kill_single_pid_or_tree(pid, creation_time, name, true);
+                self.invalidate_cache();
+                outcome
+            }
+            "kill_single" => {
+                let outcome = kill_single_pid_or_tree(pid, creation_time, name, false);
+                self.invalidate_cache();
+                outcome
+            }
             "copy_pid" => Ok(ExecOutcome::CopyAndToast {
                 text: pid.to_string(),
                 toast: format!("Copied PID {pid}"),
@@ -189,7 +291,11 @@ impl Provider for KillProcessProvider {
 /// descendant trees. Kills root/supervisor processes first so multi-process apps (Chromium,
 /// Electron, Spotify) cannot respawn crashed children, then runs a mop-up sweep that also
 /// catches late-spawned descendants whose parent already exited.
-fn kill_app_group_and_trees(name: &str, exe_hash: Option<&str>) -> Result<ExecOutcome> {
+fn kill_app_group_and_trees(
+    name: &str,
+    exe_hash: Option<&str>,
+    expected_identity: Option<(u32, Option<u64>)>,
+) -> Result<ExecOutcome> {
     if is_critical_process(name) {
         return Ok(ExecOutcome::Toast(format!(
             "Refused to kill protected process {name}"
@@ -198,16 +304,38 @@ fn kill_app_group_and_trees(name: &str, exe_hash: Option<&str>) -> Result<ExecOu
     let self_pid = current_pid();
     let snapshot = try_enumerate_running_processes()
         .context("Failed to enumerate running processes")?;
+    if let Some((primary_pid, Some(expected_ct))) = expected_identity {
+        let identity_matches = snapshot.iter().any(|p| {
+            p.creation_time == Some(expected_ct)
+                && (p.pid == primary_pid || matches_app_group(p, name, exe_hash))
+        });
+        if !identity_matches {
+            return Ok(ExecOutcome::RefreshAndToast(format!(
+                "{name} changed before termination; list refreshed"
+            )));
+        }
+    }
     let seed_pids: Vec<u32> = snapshot
         .iter()
         .filter(|p| {
             p.pid != self_pid
                 && matches_app_group(p, name, exe_hash)
                 && !is_critical_process(&p.name)
+                && p.creation_time.is_some()
         })
         .map(|p| p.pid)
         .collect();
     if seed_pids.is_empty() {
+        let any_unverified_match = snapshot.iter().any(|p| {
+            p.pid != self_pid
+                && matches_app_group(p, name, exe_hash)
+                && !is_critical_process(&p.name)
+        });
+        if any_unverified_match {
+            return Ok(ExecOutcome::RefreshAndToast(format!(
+                "Cannot verify process identity for {name}; list refreshed"
+            )));
+        }
         return Ok(ExecOutcome::RefreshAndToast(format!(
             "No running instances of {name} found"
         )));
@@ -248,14 +376,26 @@ fn kill_app_group_and_trees(name: &str, exe_hash: Option<&str>) -> Result<ExecOu
     // descendant whose original parent already exited during pass 1.
     std::thread::sleep(Duration::from_millis(80));
     if let Ok(follow_up) = try_enumerate_running_processes() {
-        let straggler_seeds = collect_followup_seeds(
+        let explorer_pids: HashSet<u32> = snapshot
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case("explorer.exe"))
+            .map(|p| p.pid)
+            .collect();
+        let straggler_seeds: Vec<u32> = collect_followup_seeds(
             &follow_up,
             name,
             exe_hash,
             &targeted_identities,
             &denied_pids,
             self_pid,
-        );
+        )
+        .into_iter()
+        .filter(|pid| {
+            !follow_up
+                .iter()
+                .any(|p| p.pid == *pid && explorer_pids.contains(&p.parent_pid))
+        })
+        .collect();
         if !straggler_seeds.is_empty() {
             let extra = collect_multi_root_tree_pids(&follow_up, &straggler_seeds, self_pid);
             let follow_ct: HashMap<u32, Option<u64>> =
@@ -264,9 +404,11 @@ fn kill_app_group_and_trees(name: &str, exe_hash: Option<&str>) -> Result<ExecOu
                 if denied_pids.contains(&pid) {
                     continue;
                 }
-                let ct = follow_ct.get(&pid).copied().flatten();
-                targeted_identities.entry(pid).or_insert(ct);
-                match terminate_pid(pid, ct, 100) {
+                let Some(ct) = follow_ct.get(&pid).copied().flatten() else {
+                    continue;
+                };
+                targeted_identities.insert(pid, Some(ct));
+                match terminate_pid(pid, Some(ct), 100) {
                     TerminateOutcome::Terminated | TerminateOutcome::AlreadyExited => {
                         confirmed_exited += 1;
                     }
@@ -333,6 +475,11 @@ fn kill_single_pid_or_tree(
             "Refused to kill protected process {expected_name} (PID {pid})"
         )));
     }
+    let Some(expected_ct) = expected_creation_time else {
+        return Ok(ExecOutcome::Toast(format!(
+            "Cannot verify {expected_name} (PID {pid}) identity; refresh process list"
+        )));
+    };
     let snapshot = try_enumerate_running_processes()
         .context("Failed to enumerate running processes")?;
     let Some(live) = snapshot.iter().find(|p| p.pid == pid) else {
@@ -341,7 +488,7 @@ fn kill_single_pid_or_tree(
         )));
     };
     if !live.name.eq_ignore_ascii_case(expected_name)
-        || (expected_creation_time.is_some() && live.creation_time != expected_creation_time)
+        || live.creation_time != Some(expected_ct)
     {
         return Ok(ExecOutcome::RefreshAndToast(format!(
             "PID {pid} was reassigned to a new process ({}); list refreshed",
@@ -429,11 +576,13 @@ fn collect_followup_seeds(
         if p.pid == self_pid || denied_pids.contains(&p.pid) || is_critical_process(&p.name) {
             continue;
         }
-        if matches_app_group(p, name, exe_hash) {
+        if matches_app_group(p, name, exe_hash) && p.creation_time.is_some() {
             seeds.push(p.pid);
             continue;
         }
-        if let Some(Some(parent_ct)) = prior_targets.get(&p.parent_pid) {
+        if !name.eq_ignore_ascii_case("explorer.exe")
+            && let Some(Some(parent_ct)) = prior_targets.get(&p.parent_pid)
+        {
             // Reject reused parent PIDs: if `parent_pid` is live now with a different creation
             // time, this child belongs to an unrelated newer process, not our exited parent.
             let parent_reused = live_by_pid
@@ -939,6 +1088,7 @@ pub fn collect_process_tree_pids(
 /// Collects `seed_pids` and all non-critical, non-self descendant PIDs whose parent-child edge
 /// is verified by creation timestamp (`child.creation_time >= parent.creation_time`), preventing
 /// stale `th32ParentProcessID` values after PID reuse from pulling in unrelated processes.
+/// Descendants of `explorer.exe` are never traversed because shell-launched apps are unrelated.
 pub fn collect_multi_root_tree_pids(
     snapshot: &[ProcessInfo],
     seed_pids: &[u32],
@@ -962,7 +1112,13 @@ pub fn collect_multi_root_tree_pids(
 
     while let Some(pid) = queue.pop_front() {
         ordered.push(pid);
-        let parent_ct = by_pid.get(&pid).and_then(|p| p.creation_time);
+        let Some(parent) = by_pid.get(&pid) else {
+            continue;
+        };
+        if parent.name.eq_ignore_ascii_case("explorer.exe") {
+            continue;
+        }
+        let parent_ct = parent.creation_time;
         let Some(parent_ct) = parent_ct else {
             continue;
         };
@@ -1023,12 +1179,29 @@ fn current_pid() -> u32 {
 }
 
 pub fn enumerate_running_processes() -> Vec<ProcessInfo> {
-    try_enumerate_running_processes().unwrap_or_default()
+    let never_cancel = || false;
+    try_enumerate_running_processes_with_cancel(&never_cancel).unwrap_or_default()
 }
 
 pub fn try_enumerate_running_processes() -> Result<Vec<ProcessInfo>> {
+    let never_cancel = || false;
+    try_enumerate_running_processes_with_cancel(&never_cancel)
+}
+
+fn try_enumerate_running_processes_with_cancel<F>(
+    is_cancelled: &F,
+) -> Result<Vec<ProcessInfo>>
+where
+    F: Fn() -> bool,
+{
+    if is_cancelled() {
+        return Ok(Vec::new());
+    }
     let self_pid = current_pid();
     let window_titles = collect_visible_window_titles();
+    if is_cancelled() {
+        return Ok(Vec::new());
+    }
 
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .context("CreateToolhelp32Snapshot failed")?;
@@ -1053,6 +1226,9 @@ pub fn try_enumerate_running_processes() -> Result<Vec<ProcessInfo>> {
                 return Err(anyhow!("Process32FirstW failed: {err}"));
             }
             loop {
+                if is_cancelled() {
+                    break;
+                }
                 let pid = entry.th32ProcessID;
                 let name = decode_wide_z(&entry.szExeFile);
                 if pid != 0
@@ -1062,6 +1238,9 @@ pub fn try_enumerate_running_processes() -> Result<Vec<ProcessInfo>> {
                     && !is_critical_process(&name)
                 {
                     let (exe_path, memory_bytes, creation_time) = query_process_details(pid);
+                    if is_cancelled() {
+                        break;
+                    }
                     raw.push(ProcessInfo {
                         pid,
                         parent_pid: entry.th32ParentProcessID,
@@ -1071,7 +1250,9 @@ pub fn try_enumerate_running_processes() -> Result<Vec<ProcessInfo>> {
                         memory_bytes,
                         threads: entry.cntThreads,
                         instance_count: 1,
-                        window_title: window_titles.get(&pid).cloned(),
+                        window_title: window_titles
+                            .get(&pid)
+                            .map(|titles| titles.join(" · ")),
                     });
                 }
                 entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -1091,6 +1272,9 @@ pub fn try_enumerate_running_processes() -> Result<Vec<ProcessInfo>> {
         let _ = CloseHandle(snapshot);
     }
     iter_result?;
+    if is_cancelled() {
+        return Ok(Vec::new());
+    }
 
     let mut counts: HashMap<(String, Option<String>), usize> = HashMap::new();
     for p in &raw {
@@ -1134,18 +1318,59 @@ fn query_process_image(pid: u32) -> Option<String> {
     path
 }
 
+fn query_process_image_verified(pid: u32, expected_creation_time: u64) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    if query_creation_time_from_handle(handle) != Some(expected_creation_time) {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    let path = query_image_from_handle(handle);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    path
+}
+
 fn query_image_from_handle(handle: HANDLE) -> Option<String> {
-    let mut buf = vec![0u16; 512];
-    let mut len = buf.len() as u32;
-    // SAFETY: `handle` is an open process handle with PROCESS_QUERY_LIMITED_INFORMATION;
-    // `buf` is valid for `len` UTF-16 code units and `len` receives the written length.
-    let ok = unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-    };
-    if ok.is_ok() && len > 0 {
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    } else {
-        None
+    let mut capacity = 512usize;
+    loop {
+        let mut buf = vec![0u16; capacity];
+        let mut len = capacity as u32;
+        // SAFETY: `handle` is an open process handle with PROCESS_QUERY_LIMITED_INFORMATION;
+        // `buf` is valid for `len` UTF-16 code units and `len` receives the written length.
+        let res = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        match res {
+            Ok(()) if len > 0 => {
+                return Some(String::from_utf16_lossy(
+                    &buf[..(len as usize).min(capacity)],
+                ));
+            }
+            Ok(()) => return None,
+            Err(err)
+                if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && capacity < MAX_PROCESS_IMAGE_PATH_CHARS =>
+            {
+                let requested = len as usize;
+                let next = capacity
+                    .saturating_mul(2)
+                    .max(requested)
+                    .min(MAX_PROCESS_IMAGE_PATH_CHARS);
+                if next <= capacity {
+                    return None;
+                }
+                capacity = next;
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -1186,6 +1411,9 @@ fn terminate_pid(
     expected_creation_time: Option<u64>,
     wait_ms: u32,
 ) -> TerminateOutcome {
+    let Some(expected_ct) = expected_creation_time else {
+        return TerminateOutcome::IdentityMismatch;
+    };
     let mut can_sync = true;
     let handle = match unsafe {
         OpenProcess(
@@ -1193,39 +1421,45 @@ fn terminate_pid(
             false,
             pid,
         )
-    }
-    .or_else(|_| {
-        can_sync = false;
-        unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-    })
-    .or_else(|_| {
-        can_sync = false;
-        if expected_creation_time.is_some() {
-            // Cannot validate identity without query rights; refuse rather than risking PID reuse.
-            Err(windows::core::Error::from_hresult(
-                windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult(),
-            ))
-        } else {
-            unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
-        }
-    }) {
+    } {
         Ok(h) => h,
-        Err(err) => {
-            if err.code() == ERROR_INVALID_PARAMETER.to_hresult() {
-                return TerminateOutcome::AlreadyExited;
+        Err(_) => {
+            can_sync = false;
+            match unsafe {
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
+            } {
+                Ok(h) => h,
+                Err(err) => {
+                    if err.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                        return TerminateOutcome::AlreadyExited;
+                    }
+                    return TerminateOutcome::AccessDenied;
+                }
             }
-            return TerminateOutcome::AccessDenied;
         }
     };
 
     // Validate the exact process instance on the SAME handle we are about to terminate.
-    if let Some(expected_ct) = expected_creation_time
-        && query_creation_time_from_handle(handle) != Some(expected_ct)
-    {
+    if query_creation_time_from_handle(handle) != Some(expected_ct) {
         unsafe {
             let _ = CloseHandle(handle);
         }
         return TerminateOutcome::IdentityMismatch;
+    }
+
+    let mut is_critical = BOOL(0);
+    let critical_check = unsafe {
+        IsProcessCritical(handle, &mut is_critical as *mut BOOL)
+    };
+    if critical_check.is_err() || is_critical.as_bool() {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return TerminateOutcome::AccessDenied;
     }
 
     let term_res = unsafe { TerminateProcess(handle, 1) };
@@ -1259,12 +1493,12 @@ fn terminate_pid(
     outcome
 }
 
-fn collect_visible_window_titles() -> HashMap<u32, String> {
+fn collect_visible_window_titles() -> HashMap<u32, Vec<String>> {
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `EnumWindows` invokes `enum_cb` synchronously on the calling thread with
-        // `lparam` pointing to the live stack-allocated `HashMap<u32, String>` below.
+        // `lparam` pointing to the live stack-allocated `HashMap<u32, Vec<String>>` below.
         unsafe {
-            let map = &mut *(lparam.0 as *mut HashMap<u32, String>);
+            let map = &mut *(lparam.0 as *mut HashMap<u32, Vec<String>>);
             if !IsWindowVisible(hwnd).as_bool() {
                 return BOOL(1);
             }
@@ -1294,13 +1528,13 @@ fn collect_visible_window_titles() -> HashMap<u32, String> {
             let mut pid = 0u32;
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != 0 {
-                map.entry(pid).or_insert(title);
+                map.entry(pid).or_default().push(title);
             }
             BOOL(1)
         }
     }
 
-    let mut map: HashMap<u32, String> = HashMap::new();
+    let mut map: HashMap<u32, Vec<String>> = HashMap::new();
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut map as *mut _ as isize));
     }
@@ -1437,10 +1671,19 @@ mod tests {
         assert!(is_critical_process("csrss.exe"));
         assert!(is_critical_process("LSASS.EXE"));
         assert!(is_critical_process("wininit.exe"));
+        assert!(is_critical_process("svchost.exe"));
         assert!(is_critical_process("System"));
         assert!(!is_critical_process("chrome.exe"));
         assert!(!is_critical_process("Spotify.exe"));
         assert!(!is_critical_process("node.exe"));
+    }
+
+    #[test]
+    fn termination_refuses_missing_creation_time() {
+        assert_eq!(
+            terminate_pid(u32::MAX, None, 0),
+            TerminateOutcome::IdentityMismatch
+        );
     }
 
     #[test]
@@ -1498,6 +1741,16 @@ mod tests {
         ];
         let tree = collect_process_tree_pids(&snap, 10, 40);
         assert_eq!(tree, vec![10, 30], "must exclude older unrelated process and self PID");
+    }
+
+    #[test]
+    fn process_tree_does_not_traverse_explorer_children() {
+        let snap = vec![
+            mk_proc(100, 1, "explorer.exe", None, Some(10), 0, None),
+            mk_proc(200, 100, "unrelated_app.exe", None, Some(20), 0, None),
+            mk_proc(300, 200, "unrelated_child.exe", None, Some(30), 0, None),
+        ];
+        assert_eq!(collect_process_tree_pids(&snap, 100, 9999), vec![100]);
     }
 
     #[test]

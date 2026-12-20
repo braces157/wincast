@@ -239,6 +239,7 @@ pub fn apply_settings_to_runtime(
         p.root_include_files = settings.root_include_files;
         p.root_max_files = settings.root_max_files;
         p.enable_live_currency_rates = settings.enable_live_currency_rates;
+        p.clipboard_enabled = settings.clipboard_enabled;
         p.disabled_providers = disabled_set;
         p.favorites = settings.favorites.clone();
         p.aliases = settings.aliases.clone();
@@ -511,12 +512,13 @@ pub fn flash_settings_status(
 }
 
 fn persist_settings(rt: &Arc<SharedRuntime>, settings: &AppSettings) -> anyhow::Result<()> {
-    {
-        let mut guard = rt.settings.write().unwrap_or_else(|e| e.into_inner());
-        *guard = settings.clone();
-    }
-    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-    settings.save(&storage)
+    let normalized = {
+        let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+        settings.save_normalized(&storage)?
+    };
+    let mut guard = rt.settings.write().unwrap_or_else(|e| e.into_inner());
+    *guard = normalized;
+    Ok(())
 }
 
 fn parse_roots_input(raw: &str) -> Vec<String> {
@@ -574,12 +576,16 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 next.apply_hotkey_preset(hk_label);
             }
 
-            if incoming.launch_at_startup != prev.launch_at_startup {
+            let current_startup = is_launch_at_startup_enabled();
+            if incoming.launch_at_startup != current_startup {
                 if let Err(err) = set_launch_at_startup(incoming.launch_at_startup) {
                     show_toast(&ui, &w, &win, &format!("Startup error: {err}"), true);
+                    next.launch_at_startup = current_startup;
                 } else {
                     next.launch_at_startup = incoming.launch_at_startup;
                 }
+            } else {
+                next.launch_at_startup = current_startup;
             }
 
             next.monitor_preference = match incoming.preferred_monitor {
@@ -628,7 +634,9 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             next.disabled_providers = disabled;
 
             let new_provider = provider_str_from_index(incoming.ai_provider);
-            if new_provider != prev.ai_backend {
+            let prev_provider = provider_str_from_index(provider_index_from_str(&prev.ai_backend));
+            let provider_changed = new_provider != prev_provider;
+            if provider_changed {
                 let (default_model, default_endpoint) =
                     default_model_and_endpoint_for_provider(new_provider);
                 next.ai_backend = new_provider.into();
@@ -641,16 +649,17 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 return;
             }
 
-            apply_settings_to_runtime(&rt, &win, &next, system_uses_dark_mode());
-            if next.simple_mode != prev.simple_mode {
+            let saved_settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            apply_settings_to_runtime(&rt, &win, &saved_settings, system_uses_dark_mode());
+            if saved_settings.simple_mode != prev.simple_mode {
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
                 crate::app_state::sync_selection_ui(&rt, &ui, &win);
-            } else if next.show_root_preview != prev.show_root_preview {
+            } else if saved_settings.show_root_preview != prev.show_root_preview {
                 crate::app_state::sync_selection_ui(&rt, &ui, &win);
             }
             let refreshed = build_ui_settings_state(&rt, "");
             win.set_settings_state(refreshed);
-            if new_provider != prev.ai_backend {
+            if provider_changed {
                 win.invoke_sync_settings_drafts();
             }
             flash_settings_status(&ui, &w, &win, "Saved");

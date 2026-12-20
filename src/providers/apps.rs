@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -25,7 +26,8 @@ use crate::core::types::{
 use crate::platform::launch::{LaunchOptions, shell_execute_on_monitor};
 use crate::providers::Provider;
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1800);
+const MAX_START_MENU_DEPTH: usize = 16;
 
 #[derive(Debug, Clone)]
 pub enum AppLaunchTarget { FilePath(PathBuf), AppsFolderAumid(String) }
@@ -43,18 +45,21 @@ pub type HotkeyAssignCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct AppsProvider {
     entries: Arc<RwLock<Vec<AppEntry>>>,
+    refreshing: Arc<AtomicBool>,
     on_assign_hotkey: Option<HotkeyAssignCallback>,
 }
 
 impl AppsProvider {
     pub fn new() -> Self {
         let entries = Arc::new(RwLock::new(Vec::new()));
-        let bg = Arc::clone(&entries);
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let bg_entries = Arc::clone(&entries);
+        let bg_refreshing = Arc::clone(&refreshing);
         let _ = std::thread::Builder::new().name("wincast-apps-scan".into()).spawn(move || loop {
-            if let Ok(mut guard) = bg.write() { *guard = scan_all_apps(); }
+            let _ = refresh_entries(&bg_entries, &bg_refreshing);
             std::thread::sleep(REFRESH_INTERVAL);
         });
-        Self { entries, on_assign_hotkey: None }
+        Self { entries, refreshing, on_assign_hotkey: None }
     }
 
     pub fn with_hotkey_callback(mut self, cb: HotkeyAssignCallback) -> Self {
@@ -63,16 +68,16 @@ impl AppsProvider {
     }
 
     pub fn refresh_now(&self) -> usize {
-        let scanned = scan_all_apps();
-        let len = scanned.len();
-        if let Ok(mut guard) = self.entries.write() { *guard = scanned; }
-        len
+        refresh_entries(&self.entries, &self.refreshing).unwrap_or_else(|| {
+            self.entries.read().map(|guard| guard.len()).unwrap_or(0)
+        })
     }
 
     pub fn refresh_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
         let entries = Arc::clone(&self.entries);
+        let refreshing = Arc::clone(&self.refreshing);
         Arc::new(move || {
-            if let Ok(mut guard) = entries.write() { *guard = scan_all_apps(); }
+            let _ = refresh_entries(&entries, &refreshing);
         })
     }
 
@@ -109,6 +114,39 @@ impl AppsProvider {
     }
 }
 
+struct RefreshGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl RefreshGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag: Arc::clone(flag) })
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+fn refresh_entries(
+    entries: &Arc<RwLock<Vec<AppEntry>>>,
+    refreshing: &Arc<AtomicBool>,
+) -> Option<usize> {
+    let _guard = RefreshGuard::try_acquire(refreshing)?;
+    let scanned = scan_all_apps();
+    let len = scanned.len();
+    let old = match entries.write() {
+        Ok(mut guard) => std::mem::replace(&mut *guard, scanned),
+        Err(_) => return Some(len),
+    };
+    drop(old);
+    Some(len)
+}
+
 impl Default for AppsProvider { fn default() -> Self { Self::new() } }
 
 impl Provider for AppsProvider {
@@ -125,23 +163,33 @@ impl Provider for AppsProvider {
             return Vec::new();
         }
         let q = ctx.query.trim().to_lowercase();
-        let mut results = Vec::new();
-
-        let Ok(guard) = self.entries.read() else { return results };
         let limit = if q.is_empty() { 15 } else { 40 };
         let has_hotkey_cb = self.on_assign_hotkey.is_some();
+        let Ok(guard) = self.entries.read() else { return Vec::new() };
+        let mut matches: Vec<(i64, &AppEntry)> = Vec::new();
         for entry in guard.iter() {
             if ctx.is_cancelled() { break; }
             let Some(score) = (if q.is_empty() { Some(100) } else { match_score(&q, &entry.name, &entry.keywords) }) else {
                 continue;
             };
+            matches.push((score, entry));
+        }
+        matches.sort_by_key(|b| std::cmp::Reverse(b.0));
+        let selected: Vec<(i64, AppEntry)> = matches
+            .into_iter()
+            .take(limit)
+            .map(|(score, entry)| (score, entry.clone()))
+            .collect();
+        drop(guard);
+
+        let mut results = Vec::with_capacity(selected.len());
+        for (score, entry) in selected {
             let (icon, actions) = entry_icon_and_actions(&entry.target, has_hotkey_cb);
             results.push(ResultItem {
-                id: entry.id.clone(), provider_id: self.id(), title: entry.name.clone(),
-                subtitle: entry.subtitle.clone(), badge: "Application".into(), icon, score,
-                preview: PreviewContent::None, actions, keywords: entry.keywords.clone(),
+                id: entry.id, provider_id: self.id(), title: entry.name,
+                subtitle: entry.subtitle, badge: "Application".into(), icon, score,
+                preview: PreviewContent::None, actions, keywords: entry.keywords,
             });
-            if results.len() >= limit { break; }
         }
         results
     }
@@ -228,11 +276,36 @@ fn scan_all_apps() -> Vec<AppEntry> {
 }
 
 fn walk_start_menu(dir: &Path, out: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+    walk_start_menu_inner(dir, out, seen, 0);
+}
+
+fn walk_start_menu_inner(
+    dir: &Path,
+    out: &mut Vec<AppEntry>,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth >= MAX_START_MENU_DEPTH {
+        return;
+    }
     let Ok(read_dir) = std::fs::read_dir(dir) else { return };
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            walk_start_menu(&path, out, seen);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+        }
+        if file_type.is_dir() {
+            walk_start_menu_inner(&path, out, seen, depth + 1);
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };

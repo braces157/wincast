@@ -9,7 +9,7 @@ import { SettingsLibraryTab } from "settings_library_tab.slint";
 import { SettingsAppearanceTab } from "settings_appearance_tab.slint";
 
 component SettingsToggle inherits Rectangle {
-    in-out property <bool> checked: false;
+    in property <bool> checked: false;
     callback toggled(bool);
 
     width: 36px;
@@ -31,8 +31,7 @@ component SettingsToggle inherits Rectangle {
     TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.toggled(!root.checked);
         }
     }
 }
@@ -312,6 +311,9 @@ export component SettingsView inherits Rectangle {
     in property <string> clipboard_excluded_apps: "";
     in-out property <int> clipboard_retention_days: 30;
     in-out property <int> clipboard_max_image_mb: 250;
+    in property <int> sync_token: 0;
+    in property <int> scroll_seq: 0;
+    in property <length> scroll_delta: 0px;
 
     // Local draft inputs so typing doesn't commit partial text on every keystroke
     private property <string> draft_indexed_folders: "";
@@ -352,6 +354,20 @@ export component SettingsView inherits Rectangle {
     changed active_tab => {
         pane_scroll.content-y = 0px;
         root.recording_keybind = "";
+    }
+
+    init => {
+        root.sync_drafts();
+    }
+
+    changed sync_token => {
+        root.sync_drafts();
+    }
+
+    changed scroll_seq => {
+        if (root.scroll_seq > 0) {
+            root.scroll_by(root.scroll_delta);
+        }
     }
 
     public function scroll_by(delta: length) {

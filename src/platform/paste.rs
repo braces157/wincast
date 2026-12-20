@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,6 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HRESULT, w};
 
 const ADMIN_PASTE_FALLBACK_MSG: &str = "Copied — press Ctrl+V (target window is Admin)";
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
+const MAX_CLIPBOARD_IMAGE_RGBA_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteResult {
@@ -134,7 +138,8 @@ pub fn read_clipboard_text() -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    let u16_len = unsafe { GlobalSize(hglobal) } / size_of::<u16>();
+    let byte_len = unsafe { GlobalSize(hglobal) }.min(MAX_CLIPBOARD_TEXT_BYTES);
+    let u16_len = byte_len / size_of::<u16>();
     let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), u16_len) };
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     let text = String::from_utf16_lossy(&slice[..end]);
@@ -209,22 +214,41 @@ fn paste_clipboard_into_target(target_hwnd: isize) -> Result<PasteResult> {
     while Instant::now() < focus_deadline && unsafe { GetForegroundWindow() } != hwnd {
         std::thread::sleep(Duration::from_millis(5));
     }
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Ok(PasteResult::CopiedAdminFallback(
+            "Copied — target window did not take focus; press Ctrl+V".to_string(),
+        ));
+    }
     let mod_deadline = Instant::now() + Duration::from_millis(80);
     while Instant::now() < mod_deadline && any_modifier_down() {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(Duration::from_millis(10));
-    send_ctrl_v();
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Ok(PasteResult::CopiedAdminFallback(
+            "Copied — target window lost focus; press Ctrl+V".to_string(),
+        ));
+    }
+    if any_modifier_down() {
+        return Ok(PasteResult::CopiedAdminFallback(
+            "Copied — modifier key is still held; press Ctrl+V".to_string(),
+        ));
+    }
+    if !send_ctrl_v() {
+        return Ok(PasteResult::CopiedAdminFallback(
+            "Copied — could not inject Ctrl+V; press Ctrl+V".to_string(),
+        ));
+    }
     Ok(PasteResult::Pasted)
 }
 
 fn any_modifier_down() -> bool {
-    [VK_MENU, VK_SHIFT, VK_CONTROL]
+    [VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN]
         .iter()
         .any(|vk| (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0)
 }
 
-fn send_ctrl_v() {
+fn send_ctrl_v() -> bool {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -241,7 +265,8 @@ fn send_ctrl_v() {
         key(VK_V, true),
         key(VK_CONTROL, true),
     ];
-    let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    sent == inputs.len() as u32
 }
 
 fn token_is_elevated(token: HANDLE) -> bool {
@@ -289,7 +314,7 @@ fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
 fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
     let mut wide: Vec<u16> = Vec::new();
     for path in paths {
-        wide.extend(path.as_os_str().to_string_lossy().encode_utf16());
+        wide.extend(path.as_os_str().encode_wide());
         wide.push(0u16);
     }
     wide.push(0u16);
@@ -312,27 +337,96 @@ fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
 
 fn png_bytes_to_dibv5(png_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = png::Decoder::new(png_bytes);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    decoder.set_transformations(
+        png::Transformations::EXPAND
+            | png::Transformations::ALPHA
+            | png::Transformations::STRIP_16,
+    );
     let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    if width == 0
+        || height == 0
+        || width > MAX_CLIPBOARD_IMAGE_DIM
+        || height > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return Err(anyhow!(
+            "PNG dimensions {width}x{height} exceed clipboard limits"
+        ));
+    }
+    let max_rgba_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| anyhow!("PNG dimensions overflow"))?;
+    if max_rgba_len > MAX_CLIPBOARD_IMAGE_RGBA_BYTES {
+        return Err(anyhow!("PNG pixel buffer exceeds clipboard limit"));
+    }
+    let output_size = reader.output_buffer_size();
+    if output_size == 0 || output_size > max_rgba_len {
+        return Err(anyhow!("PNG output buffer size is invalid"));
+    }
+    let mut buf = vec![0u8; output_size];
     let info = reader.next_frame(&mut buf)?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(anyhow!("unsupported PNG bit depth: {:?}", info.bit_depth));
+    }
     let raw = &buf[..info.buffer_size()];
+    let pixel_count = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or_else(|| anyhow!("PNG dimensions overflow"))?;
     let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgba => {
+            if raw.len() != pixel_count.saturating_mul(4) {
+                return Err(anyhow!("PNG RGBA buffer size mismatch"));
+            }
+            raw.to_vec()
+        }
         png::ColorType::Rgb => {
+            if raw.len() != pixel_count.saturating_mul(3) {
+                return Err(anyhow!("PNG RGB buffer size mismatch"));
+            }
             raw.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
         }
         png::ColorType::GrayscaleAlpha => {
+            if raw.len() != pixel_count.saturating_mul(2) {
+                return Err(anyhow!("PNG grayscale+alpha buffer size mismatch"));
+            }
             raw.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
         }
-        png::ColorType::Grayscale => raw.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Grayscale => {
+            if raw.len() != pixel_count {
+                return Err(anyhow!("PNG grayscale buffer size mismatch"));
+            }
+            raw.iter().flat_map(|&g| [g, g, g, 255]).collect()
+        }
         other => return Err(anyhow!("unsupported PNG color type: {other:?}")),
     };
-    Ok(build_dibv5_from_rgba(info.width, info.height, &rgba))
+    let expected_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("PNG dimensions overflow"))?;
+    if rgba.len() != expected_len {
+        return Err(anyhow!("decoded PNG buffer size mismatch"));
+    }
+    let dib = build_dibv5_from_rgba(info.width, info.height, &rgba);
+    if dib.is_empty() {
+        return Err(anyhow!("failed to build DIBV5 clipboard payload"));
+    }
+    Ok(dib)
 }
 
 fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let pixel_bytes = (width as usize) * (height as usize) * 4;
+    let Some(pixel_bytes) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if pixel_bytes == 0 || rgba.len() != pixel_bytes {
+        return Vec::new();
+    }
+    let pixel_bytes_u32 = u32::try_from(pixel_bytes).unwrap_or(u32::MAX);
     let header = BITMAPV5HEADER {
         bV5Size: size_of::<BITMAPV5HEADER>() as u32,
         bV5Width: width as i32,
@@ -340,7 +434,7 @@ fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         bV5Planes: 1,
         bV5BitCount: 32,
         bV5Compression: BI_BITFIELDS,
-        bV5SizeImage: pixel_bytes as u32,
+        bV5SizeImage: pixel_bytes_u32,
         bV5RedMask: 0x00FF_0000,
         bV5GreenMask: 0x0000_FF00,
         bV5BlueMask: 0x0000_00FF,
@@ -348,7 +442,10 @@ fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         bV5CSType: 0x7352_4742,
         ..Default::default()
     };
-    let mut out = Vec::with_capacity(size_of::<BITMAPV5HEADER>() + pixel_bytes);
+    let Some(capacity) = size_of::<BITMAPV5HEADER>().checked_add(pixel_bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(capacity);
     let hdr = unsafe {
         std::slice::from_raw_parts(
             (&header as *const BITMAPV5HEADER).cast::<u8>(),
@@ -404,5 +501,24 @@ mod tests {
         let dib = build_dibv5_from_rgba(1, 1, &[10, 20, 30, 255]);
         assert_eq!(dib.len(), size_of::<BITMAPV5HEADER>() + 4);
         assert_eq!(&dib[size_of::<BITMAPV5HEADER>()..], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn png_16bit_grayscale_converts_to_dibv5_rgba() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0x12, 0x34, 0x56, 0x78]).unwrap();
+            writer.finish().unwrap();
+        }
+        let dib = png_bytes_to_dibv5(&png_bytes).unwrap();
+        assert_eq!(dib.len(), size_of::<BITMAPV5HEADER>() + 8);
+        assert_eq!(
+            &dib[size_of::<BITMAPV5HEADER>()..],
+            &[0x12, 0x12, 0x12, 255, 0x56, 0x56, 0x56, 255]
+        );
     }
 }

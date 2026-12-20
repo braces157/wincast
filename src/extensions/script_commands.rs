@@ -1,7 +1,10 @@
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::RwLock;
+use std::thread;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow};
 use directories::BaseDirs;
@@ -14,6 +17,7 @@ use crate::core::types::{
 use crate::providers::Provider;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_EXTS: &[&str] = &["ps1", "py", "js", "ts", "cmd", "bat", "exe"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +66,49 @@ pub struct ScriptCommand {
     pub arguments: Vec<ScriptArgument>,
 }
 
+#[derive(Debug, Clone)]
+struct ScriptCache {
+    commands: Vec<ScriptCommand>,
+    dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    file_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+impl ScriptCache {
+    fn capture(dirs: &[PathBuf], commands: &[ScriptCommand]) -> Self {
+        Self {
+            commands: commands.to_vec(),
+            dir_mtimes: dirs.iter().map(|dir| (dir.clone(), path_mtime(dir))).collect(),
+            file_mtimes: commands
+                .iter()
+                .map(|cmd| (cmd.path.clone(), path_mtime(&cmd.path)))
+                .collect(),
+        }
+    }
+
+    fn is_fresh(&self, dirs: &[PathBuf]) -> bool {
+        if self.dir_mtimes.len() != dirs.len() {
+            return false;
+        }
+        if self
+            .dir_mtimes
+            .iter()
+            .any(|(dir, mtime)| path_mtime(dir) != *mtime)
+        {
+            return false;
+        }
+        self.file_mtimes
+            .iter()
+            .all(|(path, mtime)| path_mtime(path) == *mtime)
+    }
+}
+
+fn path_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 pub struct ScriptCommandsProvider {
     dirs: Vec<PathBuf>,
-    cache: RwLock<Option<Vec<ScriptCommand>>>,
+    cache: RwLock<Option<ScriptCache>>,
 }
 
 impl Default for ScriptCommandsProvider {
@@ -90,15 +134,20 @@ impl ScriptCommandsProvider {
 
     pub fn reload(&self) {
         let scanned = scan_script_dirs(&self.dirs);
-        if let Ok(mut guard) = self.cache.write() { *guard = Some(scanned); }
+        let cache = ScriptCache::capture(&self.dirs, &scanned);
+        if let Ok(mut guard) = self.cache.write() { *guard = Some(cache); }
     }
 
     fn load_scripts(&self) -> Vec<ScriptCommand> {
-        if let Ok(guard) = self.cache.read() && let Some(list) = guard.as_ref() {
-            return list.clone();
+        if let Ok(guard) = self.cache.read()
+            && let Some(cache) = guard.as_ref()
+            && cache.is_fresh(&self.dirs)
+        {
+            return cache.commands.clone();
         }
         let scanned = scan_script_dirs(&self.dirs);
-        if let Ok(mut guard) = self.cache.write() { *guard = Some(scanned.clone()); }
+        let cache = ScriptCache::capture(&self.dirs, &scanned);
+        if let Ok(mut guard) = self.cache.write() { *guard = Some(cache); }
         scanned
     }
 }
@@ -259,15 +308,71 @@ pub fn execute_script_command(script: &ScriptCommand, args: &[&str]) -> Result<E
         cmd.spawn().with_context(|| format!("spawn script {}", script.path.display()))?;
         return Ok(ExecOutcome::Hide);
     }
-    let output = cmd.output().with_context(|| format!("run script {}", script.path.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("run script {}", script.path.display()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || read_capped_output(stdout_pipe));
+    let stderr_reader = thread::spawn(move || read_capped_output(stderr_pipe));
+    let status = child
+        .wait()
+        .with_context(|| format!("wait for script {}", script.path.display()))?;
+    let (stdout_bytes, stdout_truncated) = stdout_reader
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr_bytes, stderr_truncated) = stderr_reader
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), false));
+    let stdout = decode_capped_output(stdout_bytes, stdout_truncated);
+    let stderr = decode_capped_output(stderr_bytes, stderr_truncated);
     let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-        (_, true) => stdout.into_owned(),
-        (true, false) => stderr.into_owned(),
+        (_, true) => stdout,
+        (true, false) => stderr,
         (false, false) => format!("{stdout}\n{stderr}"),
     };
-    Ok(map_mode_outcome(script.mode, &combined, output.status.success()))
+    Ok(map_mode_outcome(script.mode, &combined, status.success()))
+}
+
+fn read_capped_output<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
+    let Some(mut reader) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(out.len());
+                if remaining >= n {
+                    out.extend_from_slice(&buf[..n]);
+                } else {
+                    if remaining > 0 {
+                        out.extend_from_slice(&buf[..remaining]);
+                    }
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+fn decode_capped_output(bytes: Vec<u8>, truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("… [output truncated]");
+    }
+    text
 }
 
 pub fn map_mode_outcome(mode: ScriptMode, output: &str, success: bool) -> ExecOutcome {

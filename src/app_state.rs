@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -8,6 +10,9 @@ use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
     TimerMode, VecModel, Weak,
 };
+use windows::Win32::System::Memory::{GetProcessHeap, HEAP_NONE, HeapCompact};
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::core::engine::{QueryResponse, QueryWorker, SearchEngine};
 use crate::core::settings::{AppSettings, Keybinds, normalize_keybind};
@@ -43,6 +48,170 @@ use crate::ui_bridge::{
 };
 use crate::{AppWindow, UiActionItem, UiResultItem};
 
+pub enum ClipboardPersistJob {
+    Text {
+        text: String,
+        source_app: Option<String>,
+        limit: usize,
+    },
+    Image {
+        hash: String,
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        source_app: Option<String>,
+        limit: usize,
+        max_image_mb: u32,
+    },
+    Files {
+        hash: String,
+        paths: Vec<PathBuf>,
+        source_app: Option<String>,
+        limit: usize,
+    },
+    CleanupAndVacuum(Vec<String>),
+}
+
+pub fn spawn_clipboard_persist_worker(
+    storage: Arc<Mutex<Storage>>,
+    data_dir: PathBuf,
+) -> mpsc::SyncSender<ClipboardPersistJob> {
+    let (tx, rx) = mpsc::sync_channel::<ClipboardPersistJob>(32);
+    let _ = std::thread::Builder::new()
+        .name("wincast-clip-persist".to_string())
+        .spawn(move || {
+            let mut tmp_seq: u64 = 0;
+            while let Ok(job) = rx.recv() {
+                match job {
+                    ClipboardPersistJob::Text { text, source_app, limit } => {
+                        let saved = {
+                            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.upsert_clipboard_text_with_source(
+                                &text,
+                                source_app.as_deref(),
+                                limit,
+                            )
+                        };
+                        if let Ok((_, pruned)) = saved {
+                            cleanup_files(&pruned);
+                            let _ = slint::invoke_from_event_loop(|| {
+                                crate::with_ui_ctx(|rt, ui, weak| {
+                                    if let Some(win) = weak.upgrade() {
+                                        maybe_refresh_clipboard_view(rt, ui, &win);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    ClipboardPersistJob::Image {
+                        hash,
+                        png_bytes,
+                        width,
+                        height,
+                        source_app,
+                        limit,
+                        max_image_mb,
+                    } => {
+                        let dir = data_dir.join("clipboard");
+                        if std::fs::create_dir_all(&dir).is_err() {
+                            continue;
+                        }
+                        let path = dir.join(format!("{hash}.png"));
+                        let mut created_new = false;
+                        let write_ok = if path.exists() {
+                            true
+                        } else {
+                            tmp_seq = tmp_seq.wrapping_add(1);
+                            let tmp = dir.join(format!(
+                                "{hash}.{}.{tmp_seq}.tmp",
+                                std::process::id()
+                            ));
+                            if std::fs::write(&tmp, &png_bytes).is_ok() {
+                                if std::fs::rename(&tmp, &path).is_ok() {
+                                    created_new = true;
+                                    true
+                                } else {
+                                    let _ = std::fs::remove_file(&tmp);
+                                    path.exists()
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&tmp);
+                                false
+                            }
+                        };
+                        if !write_ok {
+                            continue;
+                        }
+                        let (saved, budget_pruned) = {
+                            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
+                            let res = guard.upsert_clipboard_image_with_source(
+                                &hash,
+                                &path.to_string_lossy(),
+                                &format!("Image {width}x{height}"),
+                                source_app.as_deref(),
+                                limit,
+                            );
+                            let budget = if res.is_ok() {
+                                let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
+                                guard
+                                    .prune_clipboard_images_to_budget(max_bytes)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            (res, budget)
+                        };
+                        match saved {
+                            Ok((_, pruned)) => {
+                                cleanup_files(&pruned);
+                                cleanup_files(&budget_pruned);
+                                let _ = slint::invoke_from_event_loop(|| {
+                                    crate::with_ui_ctx(|rt, ui, weak| {
+                                        if let Some(win) = weak.upgrade() {
+                                            maybe_refresh_clipboard_view(rt, ui, &win);
+                                        }
+                                    });
+                                });
+                            }
+                            Err(_) if created_new => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    ClipboardPersistJob::Files { hash, paths, source_app, limit } => {
+                        let saved = {
+                            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.upsert_clipboard_files_with_source(
+                                &hash,
+                                &paths,
+                                source_app.as_deref(),
+                                limit,
+                            )
+                        };
+                        if let Ok((_, pruned)) = saved {
+                            cleanup_files(&pruned);
+                            let _ = slint::invoke_from_event_loop(|| {
+                                crate::with_ui_ctx(|rt, ui, weak| {
+                                    if let Some(win) = weak.upgrade() {
+                                        maybe_refresh_clipboard_view(rt, ui, &win);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    ClipboardPersistJob::CleanupAndVacuum(removed) => {
+                        cleanup_files(&removed);
+                        if let Ok(guard) = storage.lock() {
+                            let _ = guard.reclaim_space();
+                        }
+                    }
+                }
+            }
+        });
+    tx
+}
+
 pub struct SharedRuntime {
     pub storage: Arc<Mutex<Storage>>,
     pub settings: RwLock<AppSettings>,
@@ -55,6 +224,8 @@ pub struct SharedRuntime {
     pub ext_host: Arc<ExtensionHost>,
     pub ai_config: Arc<RwLock<AiConfig>>,
     pub ai_stream: Mutex<Option<AiStreamHandle>>,
+    pub ai_stream_gen: AtomicU64,
+    pub clip_tx: mpsc::SyncSender<ClipboardPersistJob>,
     pub msg_loop: Mutex<Option<MessageLoopHandle>>,
     pub worker: Mutex<Option<QueryWorker>>,
 }
@@ -66,6 +237,7 @@ pub struct UiState {
     pub dock_targets: Vec<(String, &'static str)>,
     pub selected_index: usize,
     pub current_gen: u64,
+    pub accept_responses: bool,
     pub all_actions: Vec<ActionItem>,
     pub toast_timer: Timer,
     pub settings_status_timer: Timer,
@@ -83,6 +255,7 @@ impl Default for UiState {
             dock_targets: Vec::new(),
             selected_index: 0,
             current_gen: 0,
+            accept_responses: true,
             all_actions: Vec::new(),
             toast_timer: Timer::default(),
             settings_status_timer: Timer::default(),
@@ -99,18 +272,46 @@ impl UiState {
     }
 }
 
+static LAST_WS_TRIM_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn trim_working_set_throttled() {
+    const WS_TRIM_INTERVAL_SECS: u64 = 30;
+    let now = crate::core::now_epoch_secs().max(0) as u64;
+    let last = LAST_WS_TRIM_SECS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < WS_TRIM_INTERVAL_SECS {
+        return;
+    }
+    if LAST_WS_TRIM_SECS
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: Compacting the process heap and emptying our own working set after the
+    // launcher is hidden releases idle UI pages back to Windows. Failures are harmless.
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_NONE);
+        }
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
 pub fn hide_immediately(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     cancel_ai_stream(rt);
+    rt.icons.next_preview_gen();
     rt.host.set_logical_open(false);
     rt.host.set_pause_blur_hide(false);
     win.set_is_open(false);
     win.set_settings_open(false);
     win.set_action_panel_open(false);
+    win.set_ai_streaming(false);
     win.set_preview_image(Image::default());
     win.set_has_preview_image(false);
     win.set_preview_loading(false);
     rt.host.hide_launcher();
     let _ = rt.ext_host.reap_idle();
+    trim_working_set_throttled();
 }
 
 pub fn hide_and_release_ui(
@@ -146,13 +347,21 @@ pub fn sync_window_geometry_with_settings(
     let ai_panel_active = win.get_ai_panel_active();
     let (w, h, anchor_h) =
         settings.target_geometry(is_root, query_empty, settings_open, ai_panel_active);
-    win.set_window_width(w as f32);
-    win.set_window_height(h as f32);
-    rt.host.set_launcher_geometry(w, h, anchor_h);
+    let target_w = w as f32;
+    let target_h = h as f32;
+    if win.get_window_width() != target_w {
+        win.set_window_width(target_w);
+    }
+    if win.get_window_height() != target_h {
+        win.set_window_height(target_h);
+    }
+    if rt.host.launcher_geometry() != (w, h, anchor_h) {
+        rt.host.set_launcher_geometry(w, h, anchor_h);
+    }
 }
 
 pub fn sync_window_geometry_for_window(rt: &Arc<SharedRuntime>, win: &AppWindow) {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
     sync_window_geometry_with_settings(rt, win, &settings);
 }
 
@@ -242,6 +451,7 @@ pub fn reset_to_root_state(
     win: &AppWindow,
     requery: bool,
 ) {
+    rt.icons.next_preview_gen();
     rt.engine.update_prefs(|p| {
         p.folder_scope = None;
         p.file_filter = FileFilter::All;
@@ -251,8 +461,11 @@ pub fn reset_to_root_state(
     ui.borrow_mut().mode = ViewMode::Root;
     win.set_query(SharedString::new());
     sync_mode_chrome(rt, ui, win);
-    if is_simple_collapsed(rt, win) {
+    if !requery || is_simple_collapsed(rt, win) {
         let mut st = ui.borrow_mut();
+        if !requery {
+            st.accept_responses = false;
+        }
         st.results.clear();
         st.selected_index = 0;
         st.all_actions.clear();
@@ -302,7 +515,9 @@ pub fn submit_query(
     let mode = ui.borrow().mode.clone();
     let guard = rt.worker.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(worker) = guard.as_ref() {
-        ui.borrow_mut().current_gen = worker.submit(raw, mode);
+        let mut st = ui.borrow_mut();
+        st.current_gen = worker.submit(raw, mode);
+        st.accept_responses = true;
         win.set_is_loading(true);
     }
 }
@@ -318,14 +533,14 @@ pub fn apply_query_response(
     let pending: Vec<PendingIconJob>;
     {
         let mut st = ui.borrow_mut();
-        if resp.generation < st.current_gen {
+        if !st.accept_responses || resp.generation < st.current_gen {
             return;
         }
         st.results = resp.results;
         st.selected_index = 0;
 
-        let settings_snap = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if settings_snap.simple_mode
+        let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+        if settings.simple_mode
             && resp.mode.is_root()
             && resp.is_empty_query
             && win.get_query().is_empty()
@@ -346,12 +561,12 @@ pub fn apply_query_response(
             win.set_primary_action_label(SharedString::from("Open"));
             clear_inspector_ui(&win);
             drop(st);
-            sync_window_geometry_with_settings(rt, &win, &settings_snap);
+            sync_window_geometry_with_settings(rt, &win, &settings);
             return;
         }
         let dpr = effective_scale_factor(rt, &win);
-        let row_icon_px = physical_icon_px(if settings_snap.compact_density { 24.0 } else { 28.0 }, dpr);
-        let row_thumb_px = physical_icon_px(if settings_snap.compact_density { 20.0 } else { 24.0 }, dpr);
+        let row_icon_px = physical_icon_px(if settings.compact_density { 24.0 } else { 28.0 }, dpr);
+        let row_thumb_px = physical_icon_px(if settings.compact_density { 20.0 } else { 24.0 }, dpr);
         let mut rows = Vec::with_capacity(st.results.len());
         let mut icon_jobs = Vec::new();
         let mut last_sec = "";
@@ -377,8 +592,8 @@ pub fn apply_query_response(
                 section_for_provider(item.provider_id, &item.badge)
             };
             let section = if sec != last_sec { last_sec = sec; sec } else { "" };
-            let is_favorite = settings_snap.is_favorite(&item.id);
-            let alias = settings_snap.aliases.get(&item.id).map(String::as_str).unwrap_or("");
+            let is_favorite = settings.is_favorite(&item.id);
+            let alias = settings.aliases.get(&item.id).map(String::as_str).unwrap_or("");
             let (swatch_color, has_swatch) = resolve_row_swatch(item);
             let display_title = if item.provider_id == "calculator" {
                 crate::inspector::format_value_with_commas(&item.title)
@@ -394,7 +609,7 @@ pub fn apply_query_response(
                 section_count_before,
                 icon,
                 has_icon,
-                icon_text: icon_text.into(),
+                icon_text,
                 provider_id: item.provider_id.into(),
                 is_calculator: item.provider_id == "calculator",
                 is_favorite,
@@ -458,11 +673,12 @@ pub fn apply_query_response(
                                     .unwrap_or_else(|e| e.into_inner())
                                     .compact_density;
                                 let row_px = physical_icon_px(if compact { 24.0 } else { 28.0 }, dpr);
+                                let row_img = rgba_to_image_sized(&rgba, row_px);
                                 let model = w.get_results();
                                 if let Some(mut row) = model.row_data(row_idx)
                                     && row.id.as_str() == expected_id
                                 {
-                                    row.icon = rgba_to_image_sized(&rgba, row_px);
+                                    row.icon = row_img.clone();
                                     row.has_icon = true;
                                     model.set_row_data(row_idx, row);
                                 }
@@ -472,7 +688,12 @@ pub fn apply_query_response(
                                     w.set_preview_has_icon(true);
                                     if w.get_action_panel_open() {
                                         let target_px = physical_icon_px(28.0, dpr);
-                                        w.set_action_target_icon(rgba_to_image_sized(&rgba, target_px));
+                                        let target_img = if target_px == row_px {
+                                            row_img
+                                        } else {
+                                            rgba_to_image_sized(&rgba, target_px)
+                                        };
+                                        w.set_action_target_icon(target_img);
                                         w.set_action_target_has_icon(true);
                                     }
                                 }
@@ -542,7 +763,7 @@ fn supports_pin_and_hotkey(item: &ResultItem) -> bool {
 }
 
 pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
     let (mode, item_opt, resolved_actions) = {
         let mut st = ui.borrow_mut();
         let item_opt = st.results.get(st.selected_index).cloned();
@@ -589,9 +810,10 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
     set_actions_model(win, &resolved_actions, "");
     sync_action_target_header(rt, win, &item);
 
-    let wants_inspector = mode.is_split_mode()
-        || win.get_is_split_mode()
-        || (mode.is_root() && settings.show_root_preview && !settings.simple_mode);
+    let wants_inspector = !win.get_settings_open()
+        && (mode.is_split_mode()
+            || win.get_is_split_mode()
+            || (mode.is_root() && settings.show_root_preview && !settings.simple_mode));
     if !wants_inspector {
         rt.icons.next_preview_gen();
         clear_inspector_ui(win);
@@ -931,15 +1153,12 @@ pub(crate) fn handle_outcome(
             } else {
                 let res = {
                     let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    let res = storage.clear_unpinned_clipboard();
-                    if res.is_ok() {
-                        let _ = storage.reclaim_space();
-                    }
-                    res
+                    storage.clear_unpinned_clipboard()
                 };
                 match res {
                     Ok(removed) => {
-                        cleanup_files(&removed);
+                        crate::providers::smart_paste::clear_translation_cache();
+                        let _ = rt.clip_tx.try_send(ClipboardPersistJob::CleanupAndVacuum(removed));
                         submit_query(rt, ui, win, win.get_query().to_string());
                         show_toast(
                             ui,
@@ -1001,11 +1220,20 @@ pub(crate) fn paste_or_warn(
 ) {
     let target = rt.host.previous_hwnd();
     if !is_current_process_elevated() && is_window_elevated(target) {
-        match &payload {
-            Ok(t) => { let _ = copy_text_to_clipboard(t, true); }
-            Err(p) => { let _ = copy_image_to_clipboard(p, true); }
+        let copy_res = match &payload {
+            Ok(t) => copy_text_to_clipboard(t, true),
+            Err(p) => copy_image_to_clipboard(p, true),
+        };
+        match copy_res {
+            Ok(()) => show_toast(
+                ui,
+                win_weak,
+                win,
+                "Copied — press Ctrl+V (target window is Admin)",
+                true,
+            ),
+            Err(err) => show_toast(ui, win_weak, win, &format!("Copy failed: {err}"), true),
         }
-        show_toast(ui, win_weak, win, "Copied — press Ctrl+V (target window is Admin)", true);
         return;
     }
     hide_immediately(rt, win);
@@ -1013,8 +1241,14 @@ pub(crate) fn paste_or_warn(
         Ok(t) => paste_text_to_window(&t, target),
         Err(p) => paste_image_to_window(&p, target),
     };
-    if let Ok(PasteResult::CopiedAdminFallback(msg)) = res {
-        show_toast(ui, win_weak, win, &msg, true);
+    match res {
+        Ok(PasteResult::CopiedAdminFallback(msg)) => {
+            show_toast(ui, win_weak, win, &msg, true);
+        }
+        Err(err) => {
+            show_toast(ui, win_weak, win, &format!("Paste failed: {err}"), true);
+        }
+        Ok(PasteResult::Pasted) => {}
     }
 }
 
@@ -1027,13 +1261,27 @@ pub(crate) fn paste_files_or_warn(
 ) {
     let target = rt.host.previous_hwnd();
     if !is_current_process_elevated() && is_window_elevated(target) {
-        let _ = copy_files_to_clipboard(&paths, true);
-        show_toast(ui, win_weak, win, "Copied — press Ctrl+V (target window is Admin)", true);
+        match copy_files_to_clipboard(&paths, true) {
+            Ok(()) => show_toast(
+                ui,
+                win_weak,
+                win,
+                "Copied — press Ctrl+V (target window is Admin)",
+                true,
+            ),
+            Err(err) => show_toast(ui, win_weak, win, &format!("Copy failed: {err}"), true),
+        }
         return;
     }
     hide_immediately(rt, win);
-    if let Ok(PasteResult::CopiedAdminFallback(msg)) = paste_files_to_window(&paths, target) {
-        show_toast(ui, win_weak, win, &msg, true);
+    match paste_files_to_window(&paths, target) {
+        Ok(PasteResult::CopiedAdminFallback(msg)) => {
+            show_toast(ui, win_weak, win, &msg, true);
+        }
+        Err(err) => {
+            show_toast(ui, win_weak, win, &format!("Paste failed: {err}"), true);
+        }
+        Ok(PasteResult::Pasted) => {}
     }
 }
 
@@ -1192,67 +1440,95 @@ pub fn handle_dispatch_key_chord(
     if want.is_empty() {
         return false;
     }
-    let kb = rt.settings.read().unwrap_or_else(|e| e.into_inner()).keybinds.clone();
 
-    if normalize_keybind(&kb.open_settings) == want {
-        if win.get_settings_open() {
-            close_settings_view(rt, &win);
-        } else {
-            open_settings_view(rt, &win);
-        }
-        return true;
+    enum ChordAction {
+        OpenSettings,
+        CloseSettings,
+        ToggleActions,
+        CycleFileFilter,
+        Execute(String),
+        Noop,
     }
 
-    if win.get_settings_open() {
-        return false;
-    }
+    let action = {
+        let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+        let kb = &settings.keybinds;
+        let settings_open = win.get_settings_open();
+        let simple_collapsed = settings.simple_mode
+            && !settings_open
+            && !win.get_ai_panel_active()
+            && win.get_mode_label().is_empty()
+            && win.get_query().is_empty();
 
-    if normalize_keybind(&kb.toggle_actions) == want {
-        if is_simple_collapsed(rt, &win) {
-            return true;
-        }
-        let next = !win.get_action_panel_open();
-        win.set_action_panel_open(next);
-        if next {
-            win.set_action_filter(SharedString::new());
-            win.set_selected_action_index(0);
-            filter_actions(ui, &win, "");
-        }
-        return true;
-    }
-
-    if win.get_action_panel_open() || is_simple_collapsed(rt, &win) {
-        return false;
-    }
-
-    if matches!(ui.borrow().mode, ViewMode::Files)
-        && normalize_keybind(&kb.cycle_file_filter) == want
-    {
-        handle_cycle_file_filter(rt, ui, &win);
-        return true;
-    }
-
-    // Preserve native TextInput editing chords unless the user explicitly bound a configurable action to them.
-    let is_native_edit = matches!(want.as_str(), "ctrl+a" | "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z");
-    let matched_id = {
-        let st = ui.borrow();
-        st.all_actions.iter().find_map(|a| {
-            let is_configurable = kb.shortcut_for_action(&a.id).is_some();
-            if is_native_edit && !is_configurable {
-                return None;
-            }
-            if normalize_keybind(&a.shortcut) == want {
-                Some(a.id.clone())
+        if normalize_keybind(&kb.open_settings) == want {
+            Some(if settings_open {
+                ChordAction::CloseSettings
             } else {
-                None
-            }
-        })
+                ChordAction::OpenSettings
+            })
+        } else if settings_open {
+            None
+        } else if normalize_keybind(&kb.toggle_actions) == want {
+            Some(if simple_collapsed {
+                ChordAction::Noop
+            } else {
+                ChordAction::ToggleActions
+            })
+        } else if win.get_action_panel_open() || simple_collapsed {
+            None
+        } else if matches!(ui.borrow().mode, ViewMode::Files)
+            && normalize_keybind(&kb.cycle_file_filter) == want
+        {
+            Some(ChordAction::CycleFileFilter)
+        } else {
+            // Preserve native TextInput editing chords unless the user explicitly bound a configurable action to them.
+            let is_native_edit =
+                matches!(want.as_str(), "ctrl+a" | "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z");
+            let st = ui.borrow();
+            st.all_actions.iter().find_map(|a| {
+                let is_configurable = kb.shortcut_for_action(&a.id).is_some();
+                if is_native_edit && !is_configurable {
+                    return None;
+                }
+                if normalize_keybind(&a.shortcut) == want {
+                    Some(ChordAction::Execute(a.id.clone()))
+                } else {
+                    None
+                }
+            })
+        }
     };
-    if let Some(act_id) = matched_id {
-        execute_selected_action(rt, ui, win_weak, Some(act_id));
-        return true;
+
+    match action {
+        Some(ChordAction::OpenSettings) => {
+            open_settings_view(rt, &win);
+            true
+        }
+        Some(ChordAction::CloseSettings) => {
+            close_settings_view(rt, &win);
+            true
+        }
+        Some(ChordAction::ToggleActions) => {
+            let next = !win.get_action_panel_open();
+            win.set_action_panel_open(next);
+            if next {
+                win.set_action_filter(SharedString::new());
+                win.set_selected_action_index(0);
+                filter_actions(ui, &win, "");
+            }
+            true
+        }
+        Some(ChordAction::CycleFileFilter) => {
+            handle_cycle_file_filter(rt, ui, &win);
+            true
+        }
+        Some(ChordAction::Execute(act_id)) => {
+            execute_selected_action(rt, ui, win_weak, Some(act_id));
+            true
+        }
+        Some(ChordAction::Noop) => true,
+        None => false,
     }
-    false
 }
 
 pub fn handle_platform_event(
@@ -1317,14 +1593,11 @@ pub fn handle_platform_event(
                 )
             };
             if allowed {
-                let saved = {
-                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    storage.upsert_clipboard_text_with_source(&text, source_app.as_deref(), limit)
-                };
-                if let Ok((_, pruned)) = saved {
-                    cleanup_files(&pruned);
-                    maybe_refresh_clipboard_view(rt, ui, &win);
-                }
+                let _ = rt.clip_tx.try_send(ClipboardPersistJob::Text {
+                    text,
+                    source_app,
+                    limit,
+                });
             }
         }
         PlatformEvent::ClipboardImage { hash, png_bytes, width, height, source_app } => {
@@ -1336,40 +1609,16 @@ pub fn handle_platform_event(
                     s.clipboard_max_image_mb,
                 )
             };
-            if !allowed {
-                return;
-            }
-            let dir = Storage::data_dir().join("clipboard");
-            let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(format!("{hash}.png"));
-            let write_ok = if path.exists() {
-                true
-            } else {
-                std::fs::write(&path, &png_bytes).is_ok()
-            };
-            if write_ok {
-                let (saved, budget_pruned) = {
-                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    let res = storage.upsert_clipboard_image_with_source(
-                        &hash,
-                        &path.to_string_lossy(),
-                        &format!("Image {width}x{height}"),
-                        source_app.as_deref(),
-                        limit,
-                    );
-                    let budget = if res.is_ok() {
-                        let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
-                        storage.prune_clipboard_images_to_budget(max_bytes).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    (res, budget)
-                };
-                if let Ok((_, pruned)) = saved {
-                    cleanup_files(&pruned);
-                    cleanup_files(&budget_pruned);
-                    maybe_refresh_clipboard_view(rt, ui, &win);
-                }
+            if allowed {
+                let _ = rt.clip_tx.try_send(ClipboardPersistJob::Image {
+                    hash,
+                    png_bytes,
+                    width,
+                    height,
+                    source_app,
+                    limit,
+                    max_image_mb,
+                });
             }
         }
         PlatformEvent::ClipboardFiles { hash, paths, source_app } => {
@@ -1381,19 +1630,12 @@ pub fn handle_platform_event(
                 )
             };
             if allowed && !paths.is_empty() {
-                let saved = {
-                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    storage.upsert_clipboard_files_with_source(
-                        &hash,
-                        &paths,
-                        source_app.as_deref(),
-                        limit,
-                    )
-                };
-                if let Ok((_, pruned)) = saved {
-                    cleanup_files(&pruned);
-                    maybe_refresh_clipboard_view(rt, ui, &win);
-                }
+                let _ = rt.clip_tx.try_send(ClipboardPersistJob::Files {
+                    hash,
+                    paths,
+                    source_app,
+                    limit,
+                });
             }
         }
         PlatformEvent::HotkeyTriggered { id } => dispatch_custom_hotkey(rt, ui, win_weak, id),
@@ -1409,10 +1651,6 @@ pub fn maybe_refresh_clipboard_view(
         && (win.get_is_open() || rt.host.is_logical_open())
     {
         submit_query(rt, ui, win, win.get_query().to_string());
-    }
-    if win.get_settings_open() {
-        let prev_err = win.get_settings_state().hotkey_error.to_string();
-        win.set_settings_state(crate::settings_ui::build_ui_settings_state(rt, &prev_err));
     }
 }
 
@@ -1454,6 +1692,31 @@ fn dispatch_custom_hotkey(
                         wake_launcher(rt, ui, &win);
                     }
                 }
+            } else if is_slow_command("system_commands", &b.target_id) {
+                let rt_bg = Arc::clone(rt);
+                let target_id = b.target_id.clone();
+                let prev_hwnd = rt.host.snapshot_previous_window();
+                let monitor = rt.host.current_target_monitor();
+                let _ = std::thread::Builder::new()
+                    .name("wincast-hotkey-cmd".to_string())
+                    .spawn(move || {
+                        let env = ExecEnv::new(
+                            prev_hwnd,
+                            Arc::clone(&rt_bg.storage),
+                            Storage::data_dir(),
+                        )
+                        .with_target_monitor(monitor);
+                        let res = rt_bg.engine.execute("system_commands", &target_id, "run", &env);
+                        if let Ok(outcome) = res {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                crate::with_ui_ctx(|rt, ui, weak| {
+                                    if let Some(win) = weak.upgrade() {
+                                        handle_outcome(rt, ui, weak, &win, outcome);
+                                    }
+                                });
+                            });
+                        }
+                    });
             } else {
                 let env = ExecEnv::new(
                     rt.host.snapshot_previous_window(),
@@ -1549,11 +1812,11 @@ fn resolve_icon(
     row_icon_px: u32,
     row_thumb_px: u32,
     pending: &mut Vec<PendingIconJob>,
-) -> (Image, bool, String) {
+) -> (Image, bool, SharedString) {
     match src {
-        IconSource::None => (Image::default(), false, String::new()),
-        IconSource::Symbol(sym) => (Image::default(), false, sym.clone()),
-        IconSource::ShellPath(p) => rt.icons.get_cached(p).map_or_else(
+        IconSource::None => (Image::default(), false, SharedString::new()),
+        IconSource::Symbol(sym) => (Image::default(), false, SharedString::from(sym.as_str())),
+        IconSource::ShellPath(p) => rt.icons.get_cached_arc(p).map_or_else(
             || {
                 pending.push(PendingIconJob::Shell {
                     row_idx: idx,
@@ -1565,9 +1828,9 @@ fn resolve_icon(
                 } else {
                     "open_window"
                 };
-                (Image::default(), false, fallback.to_string())
+                (Image::default(), false, SharedString::from(fallback))
             },
-            |hit| (rgba_to_image_sized(&hit, row_icon_px), true, String::new()),
+            |hit| (rgba_to_image_sized(&hit, row_icon_px), true, SharedString::new()),
         ),
         IconSource::PngPath(p) => rt.icons.get_cached_png_thumb(p).map_or_else(
             || {
@@ -1576,9 +1839,9 @@ fn resolve_icon(
                     path: p.clone(),
                     expected_id: item_id.to_string(),
                 });
-                (Image::default(), false, "image".into())
+                (Image::default(), false, SharedString::from("image"))
             },
-            |hit| (rgba_to_image_sized(&hit, row_thumb_px), true, String::new()),
+            |hit| (rgba_to_image_sized(&hit, row_thumb_px), true, SharedString::new()),
         ),
     }
 }
@@ -1592,11 +1855,15 @@ pub(crate) fn rgba_to_image(icon: &RgbaIcon) -> Image {
 }
 
 pub(crate) fn rgba_to_image_sized(icon: &RgbaIcon, max_dim: u32) -> Image {
+    if icon.width <= max_dim && icon.height <= max_dim {
+        return rgba_to_image(icon);
+    }
     let scaled = resample_rgba_lanczos3(icon, max_dim, true);
     rgba_to_image(&scaled)
 }
 
 pub(crate) fn cancel_ai_stream(rt: &Arc<SharedRuntime>) -> bool {
+    rt.ai_stream_gen.fetch_add(1, Ordering::SeqCst);
     rt.ai_stream
         .lock()
         .unwrap_or_else(|e| e.into_inner())

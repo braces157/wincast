@@ -66,11 +66,12 @@ impl Provider for UtilitiesProvider {
                 keywords: vec!["url".into(), "open".into(), "web".into()],
             });
         } else if is_direct_windows_path(raw) {
+            let path_exists = !raw.starts_with(r"\\") && Path::new(raw).exists();
             results.push(ResultItem {
                 id: format!("util:path:{raw}"),
                 provider_id: self.id(),
                 title: format!("Open {raw}"),
-                subtitle: if Path::new(raw).exists() {
+                subtitle: if path_exists {
                     "Open existing path in File Explorer".into()
                 } else {
                     "Open path in File Explorer".into()
@@ -366,6 +367,9 @@ pub fn generate_password(len: usize) -> String {
 
 pub fn parse_color(raw: &str) -> Option<(u8, u8, u8)> {
     let s = raw.trim();
+    if s.len() > 64 {
+        return None;
+    }
     if let Some(hex) = s.strip_prefix('#') {
         if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -384,8 +388,8 @@ pub fn parse_color(raw: &str) -> Option<(u8, u8, u8)> {
     if let Some(inner) = lower.strip_prefix("rgb(").and_then(|t| t.strip_suffix(')')) {
         let nums: Vec<u8> = inner
             .split(',')
-            .filter_map(|p| p.trim().parse::<u8>().ok())
-            .collect();
+            .map(|p| p.trim().parse::<u8>().ok())
+            .collect::<Option<Vec<u8>>>()?;
         if nums.len() == 3 {
             return Some((nums[0], nums[1], nums[2]));
         }
