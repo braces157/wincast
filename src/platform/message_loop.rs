@@ -126,7 +126,9 @@ unsafe extern "system" fn low_level_hotkey_proc(
         let msg = wparam.0 as u32;
         if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
             LOW_LEVEL_HOTKEY_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(state) = guard.as_mut()
+                {
                     state.held_vks.remove(&kb.vkCode);
                 }
             });
@@ -720,7 +722,7 @@ fn run_loop(
             .registered_hotkeys
             .insert(WIN_TAP_HOTKEY_ID, (win_tap_mods, win_tap_vk));
     }
-    let _low_level_hotkey_hook = {
+    let low_level_hotkey_hook = {
         LOW_LEVEL_HOTKEY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(LowLevelHotkeyState {
                 hwnd,
@@ -764,6 +766,7 @@ fn run_loop(
             DispatchMessageW(&msg);
         }
     }
+    drop(low_level_hotkey_hook);
     unsafe {
         {
             let state = &mut *state_ptr;
