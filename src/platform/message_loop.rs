@@ -23,9 +23,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_F24, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT, VK_SPACE,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    UnregisterHotKey, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -101,14 +101,22 @@ impl Drop for LowLevelHotkeyHook {
     }
 }
 
-fn fallback_modifiers_match(required: u32, flags: u32) -> bool {
+fn modifier_is_down(held_vks: &HashSet<u32>, generic: u16, left: u16, right: u16) -> bool {
+    held_vks.contains(&u32::from(generic))
+        || held_vks.contains(&u32::from(left))
+        || held_vks.contains(&u32::from(right))
+}
+
+fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) -> bool {
     let required = required & HOTKEY_MODIFIER_MASK;
-    let alt_down = (flags & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
-    let ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
-    let shift_down = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
-    let win_down = unsafe {
-        GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
-    };
+    // Keep modifier state from the same low-level stream as the trigger key. Reading
+    // GetAsyncKeyState here races the foreground thread and can report modifiers as
+    // up while an elevated window such as Task Manager owns focus.
+    let alt_down = (flags & LLKHF_ALTDOWN.0) != 0
+        || modifier_is_down(held_vks, 0x12, VK_LMENU.0, VK_RMENU.0);
+    let ctrl_down = modifier_is_down(held_vks, 0x11, VK_LCONTROL.0, VK_RCONTROL.0);
+    let shift_down = modifier_is_down(held_vks, 0x10, VK_LSHIFT.0, VK_RSHIFT.0);
+    let win_down = modifier_is_down(held_vks, 0x5b, VK_LWIN.0, VK_RWIN.0);
     (required & MOD_ALT.0 != 0) == alt_down
         && (required & MOD_CONTROL.0 != 0) == ctrl_down
         && (required & MOD_SHIFT.0 != 0) == shift_down
@@ -144,7 +152,9 @@ unsafe extern "system" fn low_level_hotkey_proc(
                     .bindings
                     .iter()
                     .filter_map(|(&id, &(mods, vk))| {
-                        (vk == kb.vkCode && fallback_modifiers_match(mods, kb.flags.0)).then_some(id)
+                        (vk == kb.vkCode
+                            && fallback_modifiers_match(mods, kb.flags.0, &state.held_vks))
+                            .then_some(id)
                     })
                     .collect();
                 for id in matches {
@@ -1495,6 +1505,22 @@ mod tests {
         assert!(matches!(messages.event(toggle), Some(PlatformEvent::ToggleLauncher)));
         assert!(messages.event(WM_HOTKEY).is_none());
         assert!(LauncherMessages { show: 0, toggle: 0 }.event(0).is_none());
+    }
+
+    #[test]
+    fn fallback_hotkey_uses_tracked_left_right_modifiers() {
+        let held = HashSet::from([u32::from(VK_LCONTROL.0), u32::from(VK_LMENU.0)]);
+        assert!(fallback_modifiers_match(
+            MOD_ALT.0 | MOD_CONTROL.0,
+            LLKHF_ALTDOWN.0,
+            &held,
+        ));
+        assert!(!fallback_modifiers_match(MOD_ALT.0, LLKHF_ALTDOWN.0, &held));
+        assert!(!fallback_modifiers_match(
+            MOD_ALT.0 | MOD_SHIFT.0,
+            LLKHF_ALTDOWN.0,
+            &held,
+        ));
     }
 
     #[test]
