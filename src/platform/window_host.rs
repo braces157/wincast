@@ -20,13 +20,13 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput,
-    VK_MENU,
+    SetActiveWindow, SetFocus, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, SW_HIDE,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow,
+    IsWindowVisible, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, w};
@@ -700,7 +700,8 @@ fn is_shell_or_cloaked(hwnd: HWND) -> bool {
 }
 
 unsafe fn force_foreground(hwnd: HWND) {
-    if unsafe { SetForegroundWindow(hwnd).as_bool() } {
+    let _ = unsafe { AllowSetForegroundWindow(std::process::id()) };
+    if unsafe { SetForegroundWindow(hwnd).as_bool() } && unsafe { GetForegroundWindow() == hwnd } {
         return;
     }
     let fg = unsafe { GetForegroundWindow() };
@@ -710,9 +711,18 @@ unsafe fn force_foreground(hwnd: HWND) {
         && fg_tid != cur_tid
         && unsafe { AttachThreadInput(cur_tid, fg_tid, true).as_bool() };
     let _ = unsafe { BringWindowToTop(hwnd) };
-    if !unsafe { SetForegroundWindow(hwnd).as_bool() } {
-        send_alt_keyup_nudge();
+    if attached {
+        let _ = unsafe { SetActiveWindow(hwnd) };
+        let _ = unsafe { SetFocus(Some(hwnd)) };
+    }
+    for attempt in 0..3 {
         let _ = unsafe { SetForegroundWindow(hwnd) };
+        if unsafe { GetForegroundWindow() == hwnd } {
+            break;
+        }
+        if attempt == 0 {
+            send_alt_keyup_nudge();
+        }
     }
     if attached {
         let _ = unsafe { AttachThreadInput(cur_tid, fg_tid, false) };
