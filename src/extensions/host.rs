@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -17,6 +17,8 @@ use crate::extensions::protocol::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_STDOUT_LINE_BYTES: usize = 1024 * 1024;
+const STDOUT_CHANNEL_CAPACITY: usize = 64;
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -29,10 +31,16 @@ pub struct ExtensionSpec {
     pub cwd: Option<PathBuf>,
 }
 
+enum WorkerOutput {
+    Line(String),
+    LineTooLong,
+    Eof,
+}
+
 struct WorkerProcess {
     child: Child,
     stdin: ChildStdin,
-    lines_rx: Receiver<Option<String>>,
+    lines_rx: Receiver<WorkerOutput>,
     view_closed_at: Option<Instant>,
 }
 
@@ -58,20 +66,25 @@ impl WorkerProcess {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("missing stdout pipe for {}", spec.id))?;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(STDOUT_CHANNEL_CAPACITY);
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(text) => {
-                        if tx.send(Some(text)).is_err() {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES) {
+                    Ok(BoundedLine::Line(text)) => {
+                        if tx.send(WorkerOutput::Line(text)).is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Ok(BoundedLine::TooLong) => {
+                        if tx.send(WorkerOutput::LineTooLong).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(BoundedLine::Eof) | Err(_) => break,
                 }
             }
-            let _ = tx.send(None);
+            let _ = tx.send(WorkerOutput::Eof);
         });
         Ok(Self {
             child,
@@ -87,9 +100,58 @@ impl WorkerProcess {
     }
 }
 
+enum BoundedLine {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut saw_data = false;
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !saw_data {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        saw_data = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let content_len = newline.unwrap_or(available.len());
+        if !too_long {
+            if buf.len() + content_len > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..content_len]);
+            }
+        }
+        let consumed = newline.map_or(available.len(), |pos| pos + 1);
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(BoundedLine::TooLong);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(BoundedLine::Line(
+        String::from_utf8_lossy(&buf).into_owned(),
+    ))
+}
+
 pub struct ExtensionHost {
     specs: Mutex<HashMap<String, ExtensionSpec>>,
-    workers: Mutex<HashMap<String, WorkerProcess>>,
+    workers: Mutex<HashMap<String, Arc<Mutex<WorkerProcess>>>>,
     next_id: AtomicU64,
     read_timeout: Duration,
     idle_timeout: Duration,
@@ -151,16 +213,10 @@ impl ExtensionHost {
     }
 
     fn exchange(&self, spec: &ExtensionSpec, req_id: u64, payload: &str) -> Result<ExtensionView> {
-        let mut workers = self
-            .workers
+        let worker = self.worker_for(spec)?;
+        let mut worker = worker
             .lock()
-            .map_err(|_| anyhow!("extension host lock poisoned"))?;
-        if !workers.contains_key(&spec.id) {
-            workers.insert(spec.id.clone(), WorkerProcess::spawn(spec)?);
-        }
-        let worker = workers
-            .get_mut(&spec.id)
-            .ok_or_else(|| anyhow!("missing worker {}", spec.id))?;
+            .map_err(|_| anyhow!("extension worker lock poisoned"))?;
         worker.view_closed_at = None;
         if let Ok(Some(status)) = worker.child.try_wait() {
             return Err(anyhow!("Extension exited early ({status})"));
@@ -172,8 +228,14 @@ impl ExtensionHost {
             .context("Failed writing JSON-RPC request to extension")?;
 
         let raw_line = match worker.lines_rx.recv_timeout(self.read_timeout) {
-            Ok(Some(line)) => line,
-            Ok(None) => {
+            Ok(WorkerOutput::Line(line)) => line,
+            Ok(WorkerOutput::LineTooLong) => {
+                return Err(anyhow!(
+                    "Extension response exceeded {} KiB limit",
+                    MAX_STDOUT_LINE_BYTES / 1024
+                ));
+            }
+            Ok(WorkerOutput::Eof) => {
                 let code = worker
                     .child
                     .try_wait()
@@ -209,9 +271,27 @@ impl ExtensionHost {
             .ok_or_else(|| anyhow!("Extension response omitted both result and error"))
     }
 
+    fn worker_for(&self, spec: &ExtensionSpec) -> Result<Arc<Mutex<WorkerProcess>>> {
+        let mut workers = self
+            .workers
+            .lock()
+            .map_err(|_| anyhow!("extension host lock poisoned"))?;
+        if let Some(existing) = workers.get(&spec.id) {
+            return Ok(Arc::clone(existing));
+        }
+        let worker = Arc::new(Mutex::new(WorkerProcess::spawn(spec)?));
+        workers.insert(spec.id.clone(), Arc::clone(&worker));
+        Ok(worker)
+    }
+
     pub fn mark_view_opened(&self, ext_id: &str) {
-        if let Ok(mut workers) = self.workers.lock()
-            && let Some(w) = workers.get_mut(ext_id)
+        let worker = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|workers| workers.get(ext_id).cloned());
+        if let Some(worker) = worker
+            && let Ok(mut w) = worker.lock()
         {
             w.view_closed_at = None;
         }
@@ -222,8 +302,13 @@ impl ExtensionHost {
     }
 
     pub fn mark_view_closed_at(&self, ext_id: &str, closed_at: Instant) {
-        if let Ok(mut workers) = self.workers.lock()
-            && let Some(w) = workers.get_mut(ext_id)
+        let worker = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|workers| workers.get(ext_id).cloned());
+        if let Some(worker) = worker
+            && let Ok(mut w) = worker.lock()
         {
             w.view_closed_at = Some(closed_at);
         }
@@ -234,19 +319,40 @@ impl ExtensionHost {
     }
 
     pub fn reap_idle_at(&self, now: Instant) -> Vec<String> {
-        let Ok(mut workers) = self.workers.lock() else {
-            return Vec::new();
+        let snapshot: Vec<(String, Arc<Mutex<WorkerProcess>>)> = match self.workers.lock() {
+            Ok(workers) => workers
+                .iter()
+                .map(|(id, worker)| (id.clone(), Arc::clone(worker)))
+                .collect(),
+            Err(_) => return Vec::new(),
         };
-        let expired: Vec<String> = workers
-            .iter()
-            .filter_map(|(id, w)| {
-                let closed_at = w.view_closed_at?;
-                (now.saturating_duration_since(closed_at) >= self.idle_timeout).then(|| id.clone())
-            })
-            .collect();
-        for id in &expired {
-            if let Some(mut worker) = workers.remove(id) {
-                worker.terminate();
+        let mut expired = Vec::new();
+        for (id, worker) in snapshot {
+            let is_expired = worker
+                .try_lock()
+                .map(|w| {
+                    w.view_closed_at.is_some_and(|closed_at| {
+                        now.saturating_duration_since(closed_at) >= self.idle_timeout
+                    })
+                })
+                .unwrap_or(false);
+            if !is_expired {
+                continue;
+            }
+            let removed = {
+                let Ok(mut workers) = self.workers.lock() else {
+                    break;
+                };
+                match workers.get(&id) {
+                    Some(current) if Arc::ptr_eq(current, &worker) => workers.remove(&id).is_some(),
+                    _ => false,
+                }
+            };
+            if removed {
+                if let Ok(mut w) = worker.lock() {
+                    w.terminate();
+                }
+                expired.push(id);
             }
         }
         expired
@@ -257,16 +363,26 @@ impl ExtensionHost {
     }
 
     pub fn kill_worker(&self, ext_id: &str) {
-        if let Ok(mut workers) = self.workers.lock()
-            && let Some(mut w) = workers.remove(ext_id)
+        let worker = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|mut workers| workers.remove(ext_id));
+        if let Some(worker) = worker
+            && let Ok(mut w) = worker.lock()
         {
             w.terminate();
         }
     }
 
     pub fn shutdown_all(&self) {
-        if let Ok(mut workers) = self.workers.lock() {
-            for (_, mut w) in workers.drain() {
+        let workers: Vec<Arc<Mutex<WorkerProcess>>> = self
+            .workers
+            .lock()
+            .map(|mut workers| workers.drain().map(|(_, worker)| worker).collect())
+            .unwrap_or_default();
+        for worker in workers {
+            if let Ok(mut w) = worker.lock() {
                 w.terminate();
             }
         }

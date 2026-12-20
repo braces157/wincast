@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
@@ -54,7 +55,7 @@ pub fn sync_action_target_header(rt: &Arc<SharedRuntime>, win: &AppWindow, item:
     let (icon, has_icon, key) = resolve_static_icon(rt, &item.icon, &item.id, target_px);
     win.set_action_target_icon(icon);
     win.set_action_target_has_icon(has_icon);
-    win.set_action_target_icon_key(SharedString::from(key));
+    win.set_action_target_icon_key(key);
 }
 
 pub fn clear_inspector_ui(win: &AppWindow) {
@@ -124,6 +125,9 @@ pub fn apply_inspector_snapshot(
                             return;
                         }
                         let Some(w) = w_weak.upgrade() else { return };
+                        if !w.get_is_open() || w.get_settings_open() {
+                            return;
+                        }
                         w.set_preview_loading(false);
                         if let Some(bmp) = maybe_bmp {
                             w.set_preview_image(rgba_to_image(&bmp.icon));
@@ -144,24 +148,23 @@ pub fn apply_inspector_snapshot(
     win.set_preview_image(img);
     win.set_has_preview_image(has_img);
 
-    let effective_text = if snap.text.is_empty() {
-        img_meta.unwrap_or_default()
+    if snap.text.is_empty() {
+        win.set_preview_text(SharedString::from(img_meta.as_deref().unwrap_or("")));
     } else {
-        snap.text.clone()
-    };
-    win.set_preview_text(SharedString::from(effective_text.as_str()));
+        win.set_preview_text(SharedString::from(snap.text.as_str()));
+    }
 
     let hero_px = physical_icon_px(48.0, dpr);
     let (hero_img, hero_has_icon, fallback_key) =
         resolve_static_icon(rt, &snap.icon_source, &snap.title, hero_px);
     let hero_key = if !snap.icon_key.is_empty() {
-        snap.icon_key.clone()
+        SharedString::from(snap.icon_key.as_str())
     } else {
         fallback_key
     };
     win.set_preview_icon(hero_img);
     win.set_preview_has_icon(hero_has_icon);
-    win.set_preview_icon_key(SharedString::from(hero_key));
+    win.set_preview_icon_key(hero_key);
 
     let stats: Vec<UiStatItem> = snap
         .stats
@@ -213,7 +216,7 @@ pub fn refresh_favorites_dock(
 
     for (idx, c) in candidates.into_iter().enumerate() {
         let (icon, has_icon, icon_key) = match &c.icon_source {
-            IconSource::ShellPath(p) => rt.icons.get_cached(p).map_or_else(
+            IconSource::ShellPath(p) => rt.icons.get_cached_arc(p).map_or_else(
                 || {
                     icon_jobs.push((idx, p.clone(), c.id.clone()));
                     (Image::default(), false, "open_window".to_string())
@@ -390,6 +393,13 @@ pub fn set_ai_response_with_blocks(win: &AppWindow, text: &str) {
     win.set_ai_blocks(ModelRc::new(VecModel::from(blocks)));
 }
 
+struct AiStreamAcc {
+    text: String,
+    done: bool,
+    cancelled: bool,
+    flush_scheduled: bool,
+}
+
 pub fn start_ai_canvas_stream(
     rt: &Arc<SharedRuntime>,
     win_weak: &Weak<AppWindow>,
@@ -397,6 +407,7 @@ pub fn start_ai_canvas_stream(
     prompt: String,
 ) {
     cancel_ai_stream(rt);
+    let stream_gen = rt.ai_stream_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let config = rt.ai_config.read().unwrap_or_else(|e| e.into_inner()).clone();
     let badge = format!("{} · {}", config.backend.as_str(), config.model);
 
@@ -410,30 +421,65 @@ pub fn start_ai_canvas_stream(
     win.set_ai_model_badge(SharedString::from(badge));
 
     let w_weak = win_weak.clone();
-    let acc = Arc::new(Mutex::new(String::new()));
+    let rt_cb = Arc::clone(rt);
+    let acc = Arc::new(Mutex::new(AiStreamAcc {
+        text: String::new(),
+        done: false,
+        cancelled: false,
+        flush_scheduled: false,
+    }));
     let handle = start_stream(
         config,
         prompt,
         Box::new(move |evt| {
-            let mut text = acc.lock().unwrap_or_else(|e| e.into_inner());
-            let done = match evt {
-                AiStreamEvent::Delta(chunk) => {
-                    text.push_str(&chunk);
-                    false
+            let should_schedule = {
+                let mut state = acc.lock().unwrap_or_else(|e| e.into_inner());
+                match evt {
+                    AiStreamEvent::Delta(chunk) => {
+                        state.text.push_str(&chunk);
+                    }
+                    AiStreamEvent::Done => {
+                        state.done = true;
+                    }
+                    AiStreamEvent::Error(e) => {
+                        state.text.push_str(&format!("\n\n[Error: {e}]"));
+                        state.done = true;
+                    }
+                    AiStreamEvent::Cancelled => {
+                        state.cancelled = true;
+                        state.done = true;
+                    }
                 }
-                AiStreamEvent::Done => true,
-                AiStreamEvent::Error(e) => {
-                    text.push_str(&format!("\n\n[Error: {e}]"));
+                if state.flush_scheduled {
+                    false
+                } else {
+                    state.flush_scheduled = true;
                     true
                 }
-                AiStreamEvent::Cancelled => return,
             };
-            let snapshot = text.clone();
-            drop(text);
+            if !should_schedule {
+                return;
+            }
             let w_inner = w_weak.clone();
+            let acc_inner = Arc::clone(&acc);
+            let rt_inner = Arc::clone(&rt_cb);
             let _ = slint::invoke_from_event_loop(move || {
+                let (snapshot, done, cancelled) = {
+                    let mut state = acc_inner.lock().unwrap_or_else(|e| e.into_inner());
+                    state.flush_scheduled = false;
+                    (state.text.clone(), state.done, state.cancelled)
+                };
+                if rt_inner.ai_stream_gen.load(Ordering::SeqCst) != stream_gen {
+                    return;
+                }
+                if done {
+                    let mut slot = rt_inner.ai_stream.lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = None;
+                }
                 if let Some(w) = w_inner.upgrade() {
-                    set_ai_response_with_blocks(&w, &snapshot);
+                    if !cancelled {
+                        set_ai_response_with_blocks(&w, &snapshot);
+                    }
                     w.set_ai_streaming(!done);
                 }
             });
@@ -498,24 +544,24 @@ fn resolve_static_icon(
     src: &IconSource,
     item_id: &str,
     target_px: u32,
-) -> (Image, bool, String) {
+) -> (Image, bool, SharedString) {
     match src {
-        IconSource::None => (Image::default(), false, String::new()),
-        IconSource::Symbol(sym) => (Image::default(), false, sym.clone()),
-        IconSource::ShellPath(p) => rt.icons.get_cached(p).map_or_else(
+        IconSource::None => (Image::default(), false, SharedString::new()),
+        IconSource::Symbol(sym) => (Image::default(), false, SharedString::from(sym.as_str())),
+        IconSource::ShellPath(p) => rt.icons.get_cached_arc(p).map_or_else(
             || {
                 let fallback = if item_id.starts_with("file:") {
                     "files"
                 } else {
                     "open_window"
                 };
-                (Image::default(), false, fallback.to_string())
+                (Image::default(), false, SharedString::from(fallback))
             },
-            |hit| (rgba_to_image_sized(&hit, target_px), true, String::new()),
+            |hit| (rgba_to_image_sized(&hit, target_px), true, SharedString::new()),
         ),
         IconSource::PngPath(p) => rt.icons.get_cached_png_thumb(p).map_or_else(
-            || (Image::default(), false, "image".into()),
-            |hit| (rgba_to_image_sized(&hit, target_px), true, String::new()),
+            || (Image::default(), false, SharedString::from("image")),
+            |hit| (rgba_to_image_sized(&hit, target_px), true, SharedString::new()),
         ),
     }
 }

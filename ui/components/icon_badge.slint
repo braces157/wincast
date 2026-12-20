@@ -148,9 +148,11 @@ export component IconBadge inherits Rectangle {
         : root.is_thumbnail
         ? Theme.badge_bg
         : (!root.has_icon && !root.is_crafted)
-        ? (Theme.dark_mode
-            ? @linear-gradient(155deg, #2D323E 0%, #191C24 100%)
-            : @linear-gradient(155deg, #3B4252 0%, #232834 100%))
+        ? (root.tile_size <= 28px
+            ? (Theme.dark_mode ? #232834 : #2F3644)
+            : (Theme.dark_mode
+                ? @linear-gradient(155deg, #2D323E 0%, #191C24 100%)
+                : @linear-gradient(155deg, #3B4252 0%, #232834 100%)))
         : transparent;
     border-width: root.needs_housing ? 1px : 0px;
     border-color: root.has_swatch

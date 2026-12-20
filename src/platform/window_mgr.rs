@@ -107,6 +107,48 @@ pub fn compensate_frame_insets(target: Rect, insets: FrameInsets) -> Rect {
     )
 }
 
+fn position_visible_rect(
+    hwnd: HWND,
+    desired: Rect,
+    insets: FrameInsets,
+    recheck_insets: bool,
+) -> windows::core::Result<()> {
+    let adjusted = compensate_frame_insets(desired, insets);
+    // SAFETY: `hwnd` is a validated window handle and `adjusted` is a computed rectangle.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            adjusted.left,
+            adjusted.top,
+            adjusted.width(),
+            adjusted.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    if recheck_insets {
+        // Cross-DPI moves can change the non-client frame after WM_DPICHANGED.
+        // Re-query on the destination monitor and compensate again if it changed.
+        let actual_insets = query_frame_insets(hwnd);
+        if actual_insets != insets {
+            let corrected = compensate_frame_insets(desired, actual_insets);
+            // SAFETY: Best-effort second pass on the same validated window.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    corrected.left,
+                    corrected.top,
+                    corrected.width(),
+                    corrected.height(),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+    Ok(())
+}
+
 pub fn monitor_count() -> usize {
     enumerate_monitors().len()
 }
@@ -146,21 +188,8 @@ pub fn move_window_to_monitor(target_hwnd: isize, target_monitor: isize) -> Resu
     } else {
         transfer_rect_to_monitor(query_visible_rect(hwnd).unwrap_or(src_work), src_work, dst_work)
     };
-    let adj = compensate_frame_insets(desired, insets);
 
-    // SAFETY: `SetWindowPos` repositions a validated non-elevated window within `dst_work`.
-    let res = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            adj.left,
-            adj.top,
-            adj.width(),
-            adj.height(),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
-    if let Err(err) = res {
+    if let Err(err) = position_visible_rect(hwnd, desired, insets, !was_maximized) {
         if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
             return Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()));
         }
@@ -190,7 +219,7 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
     }
 
     let current_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let target_work = match action {
+    let (target_mon, target_work) = match action {
         SnapAction::NextMonitor | SnapAction::PrevMonitor => {
             let monitors = enumerate_monitors();
             if monitors.len() <= 1 {
@@ -202,10 +231,11 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
             } else {
                 (idx + monitors.len() - 1) % monitors.len()
             };
-            monitors[next].1
+            (monitors[next].0, monitors[next].1)
         }
-        _ => monitor_work_rect(current_mon),
+        _ => (current_mon, monitor_work_rect(current_mon)),
     };
+    let is_cross_monitor = target_mon.0 != current_mon.0;
 
     let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
     if was_maximized {
@@ -220,20 +250,10 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
         }
         _ => compute_snap_rect(target_work, action),
     };
-    let adj = compensate_frame_insets(desired, insets);
 
-    let res = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            adj.left,
-            adj.top,
-            adj.width(),
-            adj.height(),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
-    if let Err(err) = res {
+    if let Err(err) =
+        position_visible_rect(hwnd, desired, insets, is_cross_monitor && !was_maximized)
+    {
         if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
             return Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()));
         }

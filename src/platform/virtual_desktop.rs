@@ -27,6 +27,7 @@ use crate::platform::paste::{is_current_process_elevated, is_window_elevated};
 const ADMIN_MOVE_MSG: &str = "Cannot move Admin window (target window is elevated)";
 const ADJACENT_LEFT: u32 = 3;
 const ADJACENT_RIGHT: u32 = 4;
+const TYPE_E_OUTOFBOUNDS: HRESULT = HRESULT(0x80028CA1_u32 as i32);
 
 const CLSID_IMMERSIVE_SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
 const CLSID_VIRTUAL_DESKTOP_MANAGER_INTERNAL: GUID =
@@ -57,6 +58,12 @@ pub enum DesktopOutcome {
     AdminBlocked(String),
     NoTarget,
     Unsupported(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdjacentDesktopError {
+    Boundary,
+    Com(HRESULT),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +220,7 @@ impl ComDesktopSession {
         &self,
         from: &RawComPtr,
         direction: u32,
-    ) -> Result<RawComPtr, HRESULT> {
+    ) -> Result<RawComPtr, AdjacentDesktopError> {
         let mut out: *mut c_void = std::ptr::null_mut();
         // SAFETY: Slot 8 is `GetAdjacentDesktop(IVirtualDesktop*, u32, out IVirtualDesktop**)`.
         let hr = unsafe {
@@ -226,9 +233,11 @@ impl ComDesktopSession {
             f(self.vdm.as_ptr(), from.as_ptr(), direction, &mut out)
         };
         if hr.is_ok() {
-            RawComPtr::from_raw(out).ok_or(HRESULT(-1))
+            RawComPtr::from_raw(out).ok_or(AdjacentDesktopError::Com(HRESULT(-1)))
+        } else if hr == TYPE_E_OUTOFBOUNDS {
+            Err(AdjacentDesktopError::Boundary)
         } else {
-            Err(hr)
+            Err(AdjacentDesktopError::Com(hr))
         }
     }
 
@@ -331,29 +340,53 @@ fn apply_via_com(
         DesktopAction::PrevDesktop => switch_adjacent(session, ADJACENT_LEFT, "Already on the first desktop"),
         DesktopAction::NewDesktop => {
             if let Ok(created) = session.create_desktop() {
-                let _ = session.switch_desktop(&created);
-                return Ok(DesktopOutcome::Done);
+                return match session.switch_desktop(&created) {
+                    Ok(()) => Ok(DesktopOutcome::Done),
+                    Err(_) => Ok(DesktopOutcome::Unsupported(
+                        "Could not switch to the new virtual desktop".into(),
+                    )),
+                };
             }
             Ok(apply_via_shortcut_fallback(action))
         }
         DesktopAction::CloseDesktop => {
-            if let Ok(count) = session.get_count()
-                && count <= 1
-            {
-                return Ok(DesktopOutcome::Boundary(
-                    "Cannot close the only virtual desktop".into(),
-                ));
-            }
+            let known_multiple = match session.get_count() {
+                Ok(count) if count <= 1 => {
+                    return Ok(DesktopOutcome::Boundary(
+                        "Cannot close the only virtual desktop".into(),
+                    ));
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
             let Ok(cur) = session.get_current_desktop() else {
                 return Ok(apply_via_shortcut_fallback(action));
             };
-            let fallback = session
-                .get_adjacent_desktop(&cur, ADJACENT_LEFT)
-                .or_else(|_| session.get_adjacent_desktop(&cur, ADJACENT_RIGHT));
-            let Ok(fallback) = fallback else {
-                return Ok(DesktopOutcome::Boundary(
-                    "Cannot close the only virtual desktop".into(),
-                ));
+            let fallback = match session.get_adjacent_desktop(&cur, ADJACENT_LEFT) {
+                Ok(desktop) => Ok(desktop),
+                Err(left_err) => match session.get_adjacent_desktop(&cur, ADJACENT_RIGHT) {
+                    Ok(desktop) => Ok(desktop),
+                    Err(right_err) => {
+                        if left_err == AdjacentDesktopError::Boundary
+                            && right_err == AdjacentDesktopError::Boundary
+                        {
+                            Err(AdjacentDesktopError::Boundary)
+                        } else {
+                            Err(AdjacentDesktopError::Com(HRESULT(-1)))
+                        }
+                    }
+                },
+            };
+            let fallback = match fallback {
+                Ok(desktop) => desktop,
+                Err(AdjacentDesktopError::Boundary) if !known_multiple => {
+                    return Ok(DesktopOutcome::Boundary(
+                        "Cannot close the only virtual desktop".into(),
+                    ));
+                }
+                Err(_) => {
+                    return Ok(apply_via_shortcut_fallback(action));
+                }
             };
             if session.remove_desktop(&cur, &fallback).is_ok() {
                 Ok(DesktopOutcome::Done)
@@ -370,29 +403,36 @@ fn apply_via_com(
     }
 }
 
+fn adjacent_direction_action(direction: u32) -> DesktopAction {
+    if direction == ADJACENT_RIGHT {
+        DesktopAction::NextDesktop
+    } else {
+        DesktopAction::PrevDesktop
+    }
+}
+
 fn switch_adjacent(
     session: &ComDesktopSession,
     direction: u32,
     boundary_msg: &str,
 ) -> Result<DesktopOutcome> {
+    let fallback_action = adjacent_direction_action(direction);
     let Ok(cur) = session.get_current_desktop() else {
-        return Ok(apply_via_shortcut_fallback(if direction == ADJACENT_RIGHT {
-            DesktopAction::NextDesktop
-        } else {
-            DesktopAction::PrevDesktop
-        }));
+        return Ok(apply_via_shortcut_fallback(fallback_action));
     };
-    let Ok(target) = session.get_adjacent_desktop(&cur, direction) else {
-        return Ok(DesktopOutcome::Boundary(boundary_msg.into()));
+    let target = match session.get_adjacent_desktop(&cur, direction) {
+        Ok(target) => target,
+        Err(AdjacentDesktopError::Boundary) => {
+            return Ok(DesktopOutcome::Boundary(boundary_msg.into()));
+        }
+        Err(AdjacentDesktopError::Com(_)) => {
+            return Ok(apply_via_shortcut_fallback(fallback_action));
+        }
     };
     if session.switch_desktop(&target).is_ok() {
         Ok(DesktopOutcome::Done)
     } else {
-        Ok(apply_via_shortcut_fallback(if direction == ADJACENT_RIGHT {
-            DesktopAction::NextDesktop
-        } else {
-            DesktopAction::PrevDesktop
-        }))
+        Ok(apply_via_shortcut_fallback(fallback_action))
     }
 }
 
@@ -414,8 +454,16 @@ fn move_window_adjacent(
             "Virtual Desktop COM service unavailable".into(),
         ));
     };
-    let Ok(target) = session.get_adjacent_desktop(&cur, direction) else {
-        return Ok(DesktopOutcome::Boundary(boundary_msg.into()));
+    let target = match session.get_adjacent_desktop(&cur, direction) {
+        Ok(target) => target,
+        Err(AdjacentDesktopError::Boundary) => {
+            return Ok(DesktopOutcome::Boundary(boundary_msg.into()));
+        }
+        Err(AdjacentDesktopError::Com(_)) => {
+            return Ok(DesktopOutcome::Unsupported(
+                "Virtual Desktop COM service unavailable".into(),
+            ));
+        }
     };
 
     let Ok(view) = session.get_view_for_hwnd(root_hwnd) else {
@@ -429,9 +477,16 @@ fn move_window_adjacent(
 
     match session.move_view_to_desktop(&view, &target) {
         Ok(()) => {
-            let _ = session.switch_desktop(&target);
-            focus_moved_window(root_hwnd);
-            Ok(DesktopOutcome::Done)
+            if session.switch_desktop(&target).is_ok() {
+                focus_moved_window(root_hwnd);
+                Ok(DesktopOutcome::Done)
+            } else {
+                let outcome = apply_via_shortcut_fallback(adjacent_direction_action(direction));
+                if outcome == DesktopOutcome::Done {
+                    focus_moved_window(root_hwnd);
+                }
+                Ok(outcome)
+            }
         }
         Err(hr) if hr == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
             Ok(DesktopOutcome::AdminBlocked(ADMIN_MOVE_MSG.to_string()))
@@ -498,8 +553,15 @@ fn apply_via_shortcut_fallback(action: DesktopAction) -> DesktopOutcome {
     wait_for_modifiers_release(Duration::from_millis(120));
     let inputs = build_ctrl_win_shortcut_inputs(vk, extended);
     // SAFETY: `inputs` is a valid contiguous array of `INPUT` structs.
-    unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        let cleanup = build_shortcut_cleanup_inputs(vk, extended);
+        // SAFETY: `cleanup` is a valid contiguous array of `INPUT` structs.
+        let _ = unsafe { SendInput(&cleanup, size_of::<INPUT>() as i32) };
+        return DesktopOutcome::Unsupported(format!(
+            "Could not send virtual desktop shortcut ({sent}/{} inputs)",
+            inputs.len()
+        ));
     }
     DesktopOutcome::Done
 }
@@ -539,29 +601,38 @@ fn any_modifier_down() -> bool {
     .any(|vk| (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0)
 }
 
+fn make_key_input(key: VIRTUAL_KEY, extended: bool, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() },
+        },
+    }
+}
+
 fn build_ctrl_win_shortcut_inputs(vk: VIRTUAL_KEY, extended: bool) -> [INPUT; 6] {
-    let mk = |key: VIRTUAL_KEY, ext: bool, up: bool| {
-        let mut flags = KEYBD_EVENT_FLAGS(0);
-        if ext {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if up {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() },
-            },
-        }
-    };
     [
-        mk(VK_LCONTROL, false, false),
-        mk(VK_LWIN, true, false),
-        mk(vk, extended, false),
-        mk(vk, extended, true),
-        mk(VK_LWIN, true, true),
-        mk(VK_LCONTROL, false, true),
+        make_key_input(VK_LCONTROL, false, false),
+        make_key_input(VK_LWIN, true, false),
+        make_key_input(vk, extended, false),
+        make_key_input(vk, extended, true),
+        make_key_input(VK_LWIN, true, true),
+        make_key_input(VK_LCONTROL, false, true),
+    ]
+}
+
+fn build_shortcut_cleanup_inputs(vk: VIRTUAL_KEY, extended: bool) -> [INPUT; 3] {
+    [
+        make_key_input(vk, extended, true),
+        make_key_input(VK_LWIN, true, true),
+        make_key_input(VK_LCONTROL, false, true),
     ]
 }
 

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
@@ -13,12 +15,13 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
-    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_CLOSE, USN_REASON_FILE_CREATE,
+    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_FILE_CREATE,
     USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 use windows::core::PCWSTR;
 
 use crate::indexer::arena::{FileArena, VolumeCursor};
+use crate::indexer::walker::should_skip_walk_entry_with_excludes;
 
 const DRIVE_FIXED: u32 = 3;
 const IOCTL_BUF_SIZE: usize = 64 * 1024;
@@ -81,7 +84,8 @@ pub fn scan_all_ntfs_volumes(stop: &Arc<AtomicBool>) -> Result<(FileArena, Vec<c
         return Err(anyhow!("no fixed NTFS volumes found"));
     }
 
-    let mut arena = FileArena::with_capacity(250_000);
+    let mut arena = FileArena::with_capacity(64_000);
+    arena.begin_ntfs_bulk_load();
     let mut indexed_vols = Vec::new();
 
     for (idx, &letter) in volumes.iter().enumerate() {
@@ -101,7 +105,16 @@ pub fn scan_all_ntfs_volumes(stop: &Arc<AtomicBool>) -> Result<(FileArena, Vec<c
         ));
     }
 
+    arena.finalize_ntfs();
     Ok((arena, indexed_vols))
+}
+
+struct DirRecord {
+    frn: u64,
+    parent_frn: u64,
+    name_off: u32,
+    name_len: u16,
+    excluded_self: bool,
 }
 
 fn scan_single_ntfs_volume(
@@ -115,15 +128,24 @@ fn scan_single_ntfs_volume(
 
     let journal = query_usn_journal(vol_handle)?;
     let root_frn = query_root_frn(letter).unwrap_or(DEFAULT_NTFS_ROOT_FRN);
-    arena.add_root(&format!("{letter}:\\"), volume_id, Some(root_frn));
+    let root_idx = arena.add_root(&format!("{letter}:\\"), volume_id, Some(root_frn));
+
+    let mut buf = vec![0u8; IOCTL_BUF_SIZE];
+
+    // Pass 1: enumerate DIRECTORIES ONLY (~5-8% of MFT) to build an exact, order-independent
+    // exclusion tree. Because MFT records arrive in arbitrary FRN order, resolving directories
+    // first guarantees every descendant of Windows/WinSxS/AppData/node_modules/.git/etc. is
+    // rejected before a single excluded file is ever allocated in Pass 2.
+    let mut dirs: Vec<DirRecord> = Vec::new();
+    let mut dir_names: Vec<u8> = Vec::new();
+    let mut dir_pos_by_frn: HashMap<u64, usize> = HashMap::new();
+    let mut name_buf = String::new();
 
     let mut med = MFT_ENUM_DATA_V0 {
         StartFileReferenceNumber: 0,
         LowUsn: 0,
         HighUsn: journal.NextUsn,
     };
-    let mut buf = vec![0u8; IOCTL_BUF_SIZE];
-    let mut pending_parents: Vec<(u8, u64, u64)> = Vec::new();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -147,24 +169,177 @@ fn scan_single_ntfs_volume(
             if unsafe { GetLastError() } == ERROR_HANDLE_EOF {
                 break;
             }
-            return Err(err).with_context(|| format!("FSCTL_ENUM_USN_DATA failed on {letter}:"));
+            return Err(err).with_context(|| format!("FSCTL_ENUM_USN_DATA pass 1 failed on {letter}:"));
         }
         if bytes_returned < 8 {
             break;
         }
         let next_frn = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
-        let records = parse_usn_records_v2(&buf[8..bytes_returned as usize]);
-        for rec in records {
-            if rec.name.is_empty() || rec.name.starts_with('$') {
-                continue;
-            }
-            arena.upsert_by_frn(volume_id, rec.frn, rec.parent_frn, &rec.name, rec.is_dir());
-            pending_parents.push((volume_id, rec.frn, rec.parent_frn));
-        }
+        for_each_usn_record_v2(
+            &buf[8..bytes_returned as usize],
+            |frn, parent_frn, _usn, _reason, attributes, raw_name| {
+                if (attributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 || frn == root_frn {
+                    return;
+                }
+                decode_utf16le_into(raw_name, &mut name_buf);
+                let name = name_buf.as_str();
+                if name.is_empty() || name == "." || name == ".." {
+                    return;
+                }
+                let excluded_self = name.starts_with('$')
+                    || should_skip_walk_entry_with_excludes(name, attributes, true, &[]);
+                let name_off = dir_names.len() as u32;
+                let name_len = name.len().min(u16::MAX as usize) as u16;
+                if !excluded_self {
+                    dir_names.extend_from_slice(&name.as_bytes()[..name_len as usize]);
+                }
+                let pos = dirs.len();
+                dirs.push(DirRecord {
+                    frn,
+                    parent_frn,
+                    name_off,
+                    name_len: if excluded_self { 0 } else { name_len },
+                    excluded_self,
+                });
+                dir_pos_by_frn.insert(frn, pos);
+            },
+        );
         med.StartFileReferenceNumber = next_frn;
     }
 
-    arena.resolve_unlinked_frns(&pending_parents);
+    // Resolve keep/exclude and depth for every directory via iterative memoized walk.
+    // state: 0 = unvisited, 1 = visiting (cycle), 2 = keep, 3 = excluded/orphan
+    let mut state = vec![0u8; dirs.len()];
+    let mut depths = vec![0u8; dirs.len()];
+    let mut chain: Vec<usize> = Vec::with_capacity(64);
+    for start in 0..dirs.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        chain.clear();
+        let mut cur = start;
+        let (resolved_state, base_depth) = loop {
+            if dirs[cur].excluded_self {
+                break (3u8, 0u8);
+            }
+            state[cur] = 1;
+            chain.push(cur);
+            let pfrn = dirs[cur].parent_frn;
+            if pfrn == root_frn {
+                break (2u8, 0u8);
+            }
+            let Some(&ppos) = dir_pos_by_frn.get(&pfrn) else {
+                // Parent does not exist or was never rooted under this volume.
+                break (3u8, 0u8);
+            };
+            match state[ppos] {
+                0 => {
+                    if chain.len() >= 95 {
+                        break (3u8, 0u8);
+                    }
+                    cur = ppos;
+                }
+                2 => break (2u8, depths[ppos]),
+                _ => break (3u8, 0u8),
+            }
+        };
+        if resolved_state == 2 {
+            let mut d = base_depth;
+            for &pos in chain.iter().rev() {
+                d = d.saturating_add(1);
+                state[pos] = 2;
+                depths[pos] = d;
+            }
+        } else {
+            for &pos in &chain {
+                state[pos] = 3;
+            }
+        }
+    }
+
+    // Insert surviving directories in ascending depth order so parents always precede children.
+    let mut kept_dirs: Vec<usize> = (0..dirs.len()).filter(|&i| state[i] == 2).collect();
+    kept_dirs.sort_unstable_by_key(|&i| depths[i]);
+
+    let mut dir_arena_idx: HashMap<u64, u32> = HashMap::with_capacity(kept_dirs.len() + 1);
+    dir_arena_idx.insert(root_frn, root_idx);
+    for pos in kept_dirs {
+        let rec = &dirs[pos];
+        let Some(&parent_idx) = dir_arena_idx.get(&rec.parent_frn) else {
+            continue;
+        };
+        let start = rec.name_off as usize;
+        let end = start + rec.name_len as usize;
+        let name = std::str::from_utf8(&dir_names[start..end]).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let idx = arena.add_ntfs_node(parent_idx, name, true, depths[pos], volume_id, rec.frn);
+        dir_arena_idx.insert(rec.frn, idx);
+    }
+
+    // Drop Pass 1 directory tables immediately before Pass 2 to minimize peak RAM.
+    drop(dirs);
+    drop(dir_names);
+    drop(dir_pos_by_frn);
+    drop(state);
+    drop(depths);
+
+    // Pass 2: stream FILES ONLY directly into the arena. Any file whose parent directory is
+    // absent from `dir_arena_idx` belongs to an excluded or orphaned subtree and is skipped
+    // with zero allocations.
+    med.StartFileReferenceNumber = 0;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut bytes_returned = 0u32;
+        // SAFETY: `med` and `buf` are valid for the exact byte sizes passed to `DeviceIoControl`.
+        let res = unsafe {
+            DeviceIoControl(
+                vol_handle,
+                FSCTL_ENUM_USN_DATA,
+                Some(&med as *const MFT_ENUM_DATA_V0 as *const c_void),
+                std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                buf.len() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+        };
+        if let Err(err) = res {
+            if unsafe { GetLastError() } == ERROR_HANDLE_EOF {
+                break;
+            }
+            return Err(err).with_context(|| format!("FSCTL_ENUM_USN_DATA pass 2 failed on {letter}:"));
+        }
+        if bytes_returned < 8 {
+            break;
+        }
+        let next_frn = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
+        for_each_usn_record_v2(
+            &buf[8..bytes_returned as usize],
+            |frn, parent_frn, _usn, _reason, attributes, raw_name| {
+                if (attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    return;
+                }
+                let Some(&parent_idx) = dir_arena_idx.get(&parent_frn) else {
+                    return;
+                };
+                decode_utf16le_into(raw_name, &mut name_buf);
+                let name = name_buf.as_str();
+                if name.is_empty() || name == "." || name == ".." || name.starts_with('$') {
+                    return;
+                }
+                if should_skip_walk_entry_with_excludes(name, attributes, false, &[]) {
+                    return;
+                }
+                let depth = arena.node_depth(parent_idx).saturating_add(1);
+                arena.add_ntfs_node(parent_idx, name, false, depth, volume_id, frn);
+            },
+        );
+        med.StartFileReferenceNumber = next_frn;
+    }
 
     Ok(VolumeCursor {
         volume_id,
@@ -214,14 +389,14 @@ fn tail_usn_journal(
         ReasonMask: USN_REASON_FILE_CREATE
             | USN_REASON_FILE_DELETE
             | USN_REASON_RENAME_OLD_NAME
-            | USN_REASON_RENAME_NEW_NAME
-            | USN_REASON_CLOSE,
+            | USN_REASON_RENAME_NEW_NAME,
         ReturnOnlyOnClose: 0,
-        Timeout: 5_000_000, // 500ms in 100ns units so stop flag is checked responsively
-        BytesToWaitFor: 1,
+        Timeout: 0,
+        BytesToWaitFor: 0,
         UsnJournalID: cursor.journal_id,
     };
     let mut buf = vec![0u8; IOCTL_BUF_SIZE];
+    let mut pending_renames: HashMap<u64, (u64, String)> = HashMap::new();
 
     while !stop.load(Ordering::Relaxed) {
         let mut bytes_returned = 0u32;
@@ -245,78 +420,262 @@ fn tail_usn_journal(
                 rebuild_requested.store(true, Ordering::SeqCst);
                 return;
             }
-            thread::sleep(std::time::Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(500));
             continue;
         }
         if bytes_returned < 8 {
+            thread::sleep(Duration::from_millis(250));
             continue;
         }
         let next_usn = i64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
         read_data.StartUsn = next_usn;
 
+        let mut had_records = false;
         if bytes_returned > 8 {
-            let records = parse_usn_records_v2(&buf[8..bytes_returned as usize]);
-            if !records.is_empty()
+            let mut ops: Vec<TailUsnOp> = Vec::new();
+            for_each_usn_record_v2(
+                &buf[8..bytes_returned as usize],
+                |frn, parent_frn, usn, reason, attributes, raw_name| {
+                    had_records = true;
+                    if frn == parent_frn {
+                        return;
+                    }
+                    let is_delete = (reason & USN_REASON_FILE_DELETE) != 0;
+                    let is_old_rename = (reason & USN_REASON_RENAME_OLD_NAME) != 0;
+                    let is_new_rename = (reason & USN_REASON_RENAME_NEW_NAME) != 0;
+                    let is_create = (reason & USN_REASON_FILE_CREATE) != 0;
+                    if !is_delete && !is_old_rename && !is_new_rename && !is_create {
+                        return;
+                    }
+                    if is_delete {
+                        pending_renames.remove(&frn);
+                        ops.push(TailUsnOp::Record(UsnRecord {
+                            frn,
+                            parent_frn,
+                            usn,
+                            reason,
+                            attributes,
+                            name: decode_utf16le(raw_name),
+                        }));
+                        return;
+                    }
+                    if is_old_rename && !is_new_rename {
+                        let name = decode_utf16le(raw_name);
+                        if !name.is_empty() && name != "." && name != ".." {
+                            pending_renames.insert(frn, (parent_frn, name));
+                        }
+                        return;
+                    }
+                    if is_new_rename {
+                        let name = decode_utf16le(raw_name);
+                        if let Some((old_parent_frn, old_name)) = pending_renames.remove(&frn) {
+                            ops.push(TailUsnOp::Rename {
+                                frn,
+                                old_parent_frn,
+                                old_name,
+                                new_parent_frn: parent_frn,
+                                new_name: name,
+                                attributes,
+                                is_dir: (attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+                            });
+                            return;
+                        }
+                        ops.push(TailUsnOp::Record(UsnRecord {
+                            frn,
+                            parent_frn,
+                            usn,
+                            reason,
+                            attributes,
+                            name,
+                        }));
+                        return;
+                    }
+                    pending_renames.remove(&frn);
+                    ops.push(TailUsnOp::Record(UsnRecord {
+                        frn,
+                        parent_frn,
+                        usn,
+                        reason,
+                        attributes,
+                        name: decode_utf16le(raw_name),
+                    }));
+                },
+            );
+
+            if !ops.is_empty()
                 && let Ok(mut guard) = arena.write()
             {
-                for rec in records {
-                    apply_usn_record(&mut guard, cursor.volume_id, &rec);
+                for op in ops {
+                    match op {
+                        TailUsnOp::Record(rec) => {
+                            apply_usn_record(&mut guard, cursor.volume_id, &rec);
+                        }
+                        TailUsnOp::Rename {
+                            frn,
+                            old_parent_frn,
+                            old_name,
+                            new_parent_frn,
+                            new_name,
+                            attributes,
+                            is_dir,
+                        } => {
+                            apply_paired_rename(
+                                &mut guard,
+                                cursor.volume_id,
+                                frn,
+                                old_parent_frn,
+                                &old_name,
+                                new_parent_frn,
+                                &new_name,
+                                attributes,
+                                is_dir,
+                            );
+                        }
+                    }
                 }
             }
+        }
+        if !had_records {
+            thread::sleep(Duration::from_millis(250));
         }
     }
 }
 
-pub fn apply_usn_record(arena: &mut FileArena, volume_id: u8, rec: &UsnRecord) {
-    if rec.name.is_empty() || rec.name.starts_with('$') {
+enum TailUsnOp {
+    Record(UsnRecord),
+    Rename {
+        frn: u64,
+        old_parent_frn: u64,
+        old_name: String,
+        new_parent_frn: u64,
+        new_name: String,
+        attributes: u32,
+        is_dir: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_paired_rename(
+    arena: &mut FileArena,
+    volume_id: u8,
+    frn: u64,
+    old_parent_frn: u64,
+    old_name: &str,
+    new_parent_frn: u64,
+    new_name: &str,
+    attributes: u32,
+    is_dir: bool,
+) {
+    let skip_new = new_name.is_empty()
+        || new_name == "."
+        || new_name == ".."
+        || new_name.starts_with('$')
+        || !arena.contains_frn(volume_id, new_parent_frn)
+        || should_skip_walk_entry_with_excludes(new_name, attributes, is_dir, &[]);
+    if skip_new {
+        if !arena.remove_by_frn(volume_id, frn) && !is_dir {
+            arena.remove_by_parent_frn_and_name(volume_id, old_parent_frn, old_name);
+        }
         return;
     }
-    if (rec.reason & USN_REASON_FILE_DELETE) != 0 {
-        arena.remove_by_frn(volume_id, rec.frn);
-    } else if (rec.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) != 0 {
-        arena.upsert_by_frn(volume_id, rec.frn, rec.parent_frn, &rec.name, rec.is_dir());
+    if !arena.rename_file_by_parent_frn(
+        volume_id,
+        old_parent_frn,
+        old_name,
+        new_parent_frn,
+        new_name,
+    ) {
+        arena.upsert_by_frn(volume_id, frn, new_parent_frn, new_name, is_dir);
     }
 }
 
-pub fn parse_usn_records_v2(buf: &[u8]) -> Vec<UsnRecord> {
-    let mut out = Vec::new();
+pub fn apply_usn_record(arena: &mut FileArena, volume_id: u8, rec: &UsnRecord) {
+    if rec.name.is_empty()
+        || rec.name == "."
+        || rec.name == ".."
+        || rec.parent_frn == rec.frn
+    {
+        return;
+    }
+    if (rec.reason & USN_REASON_FILE_DELETE) != 0 {
+        if !arena.remove_by_frn(volume_id, rec.frn) && !rec.is_dir() {
+            arena.remove_by_parent_frn_and_name(volume_id, rec.parent_frn, &rec.name);
+        }
+        return;
+    }
+    if (rec.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) == 0 {
+        return;
+    }
+    let skip_entry = rec.name.starts_with('$')
+        || !arena.contains_frn(volume_id, rec.parent_frn)
+        || should_skip_walk_entry_with_excludes(&rec.name, rec.attributes, rec.is_dir(), &[]);
+    if skip_entry {
+        arena.remove_by_frn(volume_id, rec.frn);
+        return;
+    }
+    arena.upsert_by_frn(volume_id, rec.frn, rec.parent_frn, &rec.name, rec.is_dir());
+}
+
+pub fn for_each_usn_record_v2(buf: &[u8], mut f: impl FnMut(u64, u64, i64, u32, u32, &[u8])) {
     let mut off = 0usize;
     while off + 60 <= buf.len() {
-        let rec_len = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let rec_len =
+            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         if rec_len < 60 || off + rec_len > buf.len() {
             break;
         }
         let major = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
         if major == 2 {
             let frn = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap_or([0; 8]));
-            let parent_frn = u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap_or([0; 8]));
+            let parent_frn =
+                u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap_or([0; 8]));
             let usn = i64::from_le_bytes(buf[off + 24..off + 32].try_into().unwrap_or([0; 8]));
             let reason = u32::from_le_bytes(buf[off + 40..off + 44].try_into().unwrap_or([0; 4]));
-            let attributes = u32::from_le_bytes(buf[off + 52..off + 56].try_into().unwrap_or([0; 4]));
+            let attributes =
+                u32::from_le_bytes(buf[off + 52..off + 56].try_into().unwrap_or([0; 4]));
             let name_len = u16::from_le_bytes([buf[off + 56], buf[off + 57]]) as usize;
             let name_off = u16::from_le_bytes([buf[off + 58], buf[off + 59]]) as usize;
 
             let start = off.saturating_add(name_off);
             let end = start.saturating_add(name_len);
             if end <= off + rec_len {
-                let units: Vec<u16> = buf[start..end]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
-                out.push(UsnRecord {
-                    frn,
-                    parent_frn,
-                    usn,
-                    reason,
-                    attributes,
-                    name: String::from_utf16_lossy(&units),
-                });
+                f(frn, parent_frn, usn, reason, attributes, &buf[start..end]);
             }
         }
         off += rec_len;
     }
+}
+
+fn decode_utf16le_into(raw_bytes: &[u8], out: &mut String) {
+    out.clear();
+    let units = raw_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c));
+    for decoded in char::decode_utf16(units) {
+        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
+
+fn decode_utf16le(raw_bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(raw_bytes.len() / 2);
+    decode_utf16le_into(raw_bytes, &mut out);
+    out
+}
+
+pub fn parse_usn_records_v2(buf: &[u8]) -> Vec<UsnRecord> {
+    let mut out = Vec::new();
+    for_each_usn_record_v2(buf, |frn, parent_frn, usn, reason, attributes, raw_name| {
+        out.push(UsnRecord {
+            frn,
+            parent_frn,
+            usn,
+            reason,
+            attributes,
+            name: decode_utf16le(raw_name),
+        });
+    });
     out
 }
 

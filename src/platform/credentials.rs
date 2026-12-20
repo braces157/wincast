@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -11,32 +11,53 @@ struct CredentialGuard(*mut CREDENTIALW);
 impl Drop for CredentialGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            unsafe { CredFree(self.0.cast()) };
+            unsafe {
+                let cred = &mut *self.0;
+                if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+                    let blob = std::slice::from_raw_parts_mut(
+                        cred.CredentialBlob,
+                        cred.CredentialBlobSize as usize,
+                    );
+                    zeroize_bytes(blob);
+                }
+                CredFree(self.0.cast());
+            }
         }
     }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, exclusively borrowed u8.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::hint::black_box(&*buf);
 }
 
 pub fn store_secret(target_name: &str, secret: &str) -> Result<()> {
     let mut target_wide = encode_wide(target_name);
     let mut blob = secret.as_bytes().to_vec();
-    let blob_size = u32::try_from(blob.len()).context("secret exceeds Win32 credential size")?;
-
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(target_wide.as_mut_ptr()),
-        CredentialBlobSize: blob_size,
-        CredentialBlob: if blob.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            blob.as_mut_ptr()
-        },
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        ..Default::default()
+    let result = match u32::try_from(blob.len()) {
+        Ok(blob_size) => {
+            let cred = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: PWSTR(target_wide.as_mut_ptr()),
+                CredentialBlobSize: blob_size,
+                CredentialBlob: if blob.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    blob.as_mut_ptr()
+                },
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                ..Default::default()
+            };
+            unsafe { CredWriteW(&cred, 0) }
+                .map_err(|e| anyhow!("CredWriteW failed for '{target_name}': {e}"))
+        }
+        Err(_) => Err(anyhow!("secret exceeds Win32 credential size")),
     };
-
-    unsafe { CredWriteW(&cred, 0) }
-        .map_err(|e| anyhow!("CredWriteW failed for '{target_name}': {e}"))?;
-    Ok(())
+    zeroize_bytes(&mut blob);
+    result
 }
 
 pub fn read_secret(target_name: &str) -> Result<Option<String>> {
@@ -64,18 +85,22 @@ pub fn read_secret(target_name: &str) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    let slice = unsafe {
+    let mut bytes = unsafe {
         let cred = &*raw_cred;
         if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
-            &[]
+            Vec::new()
         } else {
             std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+                .to_vec()
         }
     };
 
-    let text = String::from_utf8(slice.to_vec())
-        .with_context(|| format!("credential '{target_name}' is not valid UTF-8"))?;
-    Ok(Some(text))
+    let result = match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok(Some(text.to_owned())),
+        Err(_) => Err(anyhow!("credential '{target_name}' is not valid UTF-8")),
+    };
+    zeroize_bytes(&mut bytes);
+    result
 }
 
 pub fn delete_secret(target_name: &str) -> Result<()> {

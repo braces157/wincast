@@ -1,7 +1,7 @@
 import { Theme, UiSettingsState } from "../theme.slint";
 
 component AppearanceToggle inherits Rectangle {
-    in-out property <bool> checked: false;
+    in property <bool> checked: false;
     in property <bool> disabled: false;
     callback toggled(bool);
 
@@ -25,8 +25,7 @@ component AppearanceToggle inherits Rectangle {
         enabled: !root.disabled;
         mouse-cursor: root.disabled ? default : pointer;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.toggled(!root.checked);
         }
     }
 }

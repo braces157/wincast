@@ -306,13 +306,76 @@ impl Keybinds {
             (&mut self.close_window, d.close_window),
             (&mut self.quit_app, d.quit_app),
         ];
-        for (slot, fallback) in pairs {
-            if let Some(clean) = format_keybind_display(slot) {
-                *slot = clean;
-            } else {
-                *slot = fallback;
+        let mut used: Vec<String> = Vec::with_capacity(pairs.len());
+        for i in 0..pairs.len() {
+            let current = (*pairs[i].0).clone();
+            let fallback = pairs[i].1.clone();
+            let candidate = format_keybind_display(&current).unwrap_or_else(|| fallback.clone());
+            let norm = normalize_keybind(&candidate);
+            if !norm.is_empty() && !used.iter().any(|u| u == &norm) {
+                *pairs[i].0 = candidate;
+                used.push(norm);
+                continue;
             }
+            let fallback_clean = format_keybind_display(&fallback).unwrap_or_default();
+            let fallback_norm = normalize_keybind(&fallback_clean);
+            if !fallback_norm.is_empty() && !used.iter().any(|u| u == &fallback_norm) {
+                *pairs[i].0 = fallback_clean;
+                used.push(fallback_norm);
+                continue;
+            }
+            if !fallback_norm.is_empty()
+                && let Some(owner) = used.iter().position(|u| u == &fallback_norm)
+            {
+                let owner_fallback =
+                    format_keybind_display(&pairs[owner].1).unwrap_or_default();
+                let owner_fallback_norm = normalize_keybind(&owner_fallback);
+                let owner_fallback_free = !owner_fallback_norm.is_empty()
+                    && !used
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, u)| idx != owner && u == &owner_fallback_norm);
+                if owner_fallback_free {
+                    *pairs[owner].0 = owner_fallback;
+                    used[owner] = owner_fallback_norm;
+                    *pairs[i].0 = fallback_clean;
+                    used.push(fallback_norm);
+                    continue;
+                }
+            }
+            *pairs[i].0 = String::new();
         }
+    }
+
+    fn from_json_value(value: &serde_json::Value, base: &Self) -> Self {
+        let mut keybinds = base.clone();
+        let Some(map) = value.as_object() else {
+            return keybinds;
+        };
+        macro_rules! field {
+            ($name:ident) => {
+                if let Some(raw) = map.get(stringify!($name))
+                    && let Ok(parsed) = serde_json::from_value::<String>(raw.clone())
+                {
+                    keybinds.$name = parsed;
+                }
+            };
+        }
+        field!(toggle_actions);
+        field!(open_settings);
+        field!(cycle_file_filter);
+        field!(toggle_favorite);
+        field!(assign_hotkey);
+        field!(run_admin);
+        field!(reveal_in_explorer);
+        field!(copy_path);
+        field!(open_in_terminal);
+        field!(show_in_files);
+        field!(delete_item);
+        field!(pin_item);
+        field!(close_window);
+        field!(quit_app);
+        keybinds
     }
 }
 
@@ -333,13 +396,20 @@ pub fn normalize_keybind(chord: &str) -> String {
             "alt" | "option" => has_alt = true,
             "shift" => has_shift = true,
             "win" | "meta" | "super" => has_meta = true,
-            "enter" | "return" => key = Some("return".into()),
-            "del" | "delete" => key = Some("delete".into()),
-            "space" | "spc" => key = Some("space".into()),
-            "bksp" | "backspace" => key = Some("backspace".into()),
-            "comma" => key = Some(",".into()),
-            "period" => key = Some(".".into()),
-            other => key = Some(other.to_string()),
+            _ => {
+                if key.is_some() {
+                    return String::new();
+                }
+                key = Some(match tok.as_str() {
+                    "enter" | "return" => "return".into(),
+                    "del" | "delete" => "delete".into(),
+                    "space" | "spc" => "space".into(),
+                    "bksp" | "backspace" => "backspace".into(),
+                    "comma" => ",".into(),
+                    "period" => ".".into(),
+                    other => other.to_string(),
+                });
+            }
         }
     }
     let Some(k) = key else { return String::new() };
@@ -526,30 +596,103 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn load(storage: &Storage) -> Self {
-        let mut settings = match storage.get_setting(SETTINGS_KEY).ok().flatten() {
-            Some(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_default(),
-            None => {
-                let mut defaults = Self::default();
-                if let Some(legacy) = storage.get_setting(LEGACY_LIVE_CURRENCY_KEY).ok().flatten() {
-                    defaults.enable_live_currency_rates = legacy.eq_ignore_ascii_case("true");
-                }
-                defaults
-            }
-        };
+        let value = storage
+            .get_setting(SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let mut settings = value
+            .as_ref()
+            .map(Self::from_json_value)
+            .unwrap_or_default();
+        let has_json_currency = value
+            .as_ref()
+            .and_then(|v| v.get("enable_live_currency_rates"))
+            .and_then(|v| v.as_bool())
+            .is_some();
+        if !has_json_currency
+            && let Some(legacy) = storage.get_setting(LEGACY_LIVE_CURRENCY_KEY).ok().flatten()
+        {
+            settings.enable_live_currency_rates = legacy.eq_ignore_ascii_case("true");
+        }
         settings.normalize();
         settings
     }
 
     pub fn save(&self, storage: &Storage) -> Result<()> {
+        self.save_normalized(storage)?;
+        Ok(())
+    }
+
+    pub fn save_normalized(&self, storage: &Storage) -> Result<Self> {
         let mut normalized = self.clone();
         normalized.normalize();
         let json = serde_json::to_string(&normalized)?;
-        storage.set_setting(SETTINGS_KEY, &json)?;
-        storage.set_setting(
-            LEGACY_LIVE_CURRENCY_KEY,
-            if normalized.enable_live_currency_rates { "true" } else { "false" },
-        )?;
-        Ok(())
+        let legacy = if normalized.enable_live_currency_rates { "true" } else { "false" };
+        let existing_json = storage.get_setting(SETTINGS_KEY)?;
+        let existing_legacy = storage.get_setting(LEGACY_LIVE_CURRENCY_KEY)?;
+        if existing_json.as_deref() != Some(json.as_str())
+            || existing_legacy.as_deref() != Some(legacy)
+        {
+            storage.set_settings(&[
+                (SETTINGS_KEY, json.as_str()),
+                (LEGACY_LIVE_CURRENCY_KEY, legacy),
+            ])?;
+        }
+        Ok(normalized)
+    }
+
+    fn from_json_value(value: &serde_json::Value) -> Self {
+        let mut settings = Self::default();
+        let Some(map) = value.as_object() else {
+            return settings;
+        };
+        macro_rules! field {
+            ($name:ident) => {
+                if let Some(raw) = map.get(stringify!($name))
+                    && let Ok(parsed) = serde_json::from_value(raw.clone())
+                {
+                    settings.$name = parsed;
+                }
+            };
+        }
+        field!(hotkey_label);
+        field!(hotkey_modifiers);
+        field!(hotkey_vk);
+        field!(launch_at_startup);
+        field!(monitor_preference);
+        field!(reset_on_hide);
+        field!(clipboard_enabled);
+        field!(clipboard_max_items);
+        field!(clipboard_excluded_apps);
+        field!(clipboard_bump_on_paste);
+        field!(clipboard_retention_days);
+        field!(clipboard_max_image_mb);
+        field!(theme_mode);
+        field!(window_size);
+        field!(surface_opacity);
+        field!(accent_preset);
+        field!(compact_density);
+        field!(simple_mode);
+        field!(show_root_preview);
+        field!(show_favorites_dock);
+        field!(show_quick_ai_hint);
+        field!(root_include_files);
+        field!(root_max_files);
+        field!(enable_live_currency_rates);
+        field!(disabled_providers);
+        field!(indexed_roots);
+        field!(excluded_dirs);
+        field!(ai_backend);
+        field!(ai_model);
+        field!(ai_base_url);
+        field!(ai_system_prompt);
+        if let Some(raw) = map.get("keybinds") {
+            settings.keybinds = Keybinds::from_json_value(raw, &settings.keybinds);
+        }
+        field!(favorites);
+        field!(aliases);
+        settings
     }
 
     /// Returns `(logical_width, logical_height, anchor_logical_height)` for the current UI state.
@@ -707,7 +850,7 @@ impl AppSettings {
 }
 
 fn normalize_process_name(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
+    let lower = raw.trim().to_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 

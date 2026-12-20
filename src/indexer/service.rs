@@ -19,6 +19,7 @@ use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
@@ -32,8 +33,9 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
     SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcess, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -64,6 +66,39 @@ struct ServiceShared {
     volumes: RwLock<Vec<char>>,
     ready: AtomicBool,
     rebuild_requested: Arc<AtomicBool>,
+    rebuild_in_progress: AtomicBool,
+}
+
+struct OwnedScHandle(SC_HANDLE);
+
+impl OwnedScHandle {
+    fn new(handle: SC_HANDLE) -> Self {
+        Self(handle)
+    }
+
+    fn raw(&self) -> SC_HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedScHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: This guard exclusively owns the service handle.
+            let _ = unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+}
+
+struct OwnedLocal(HLOCAL);
+
+impl Drop for OwnedLocal {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: This guard exclusively owns the LocalAlloc-allocated block.
+            let _ = unsafe { LocalFree(Some(self.0)) };
+        }
+    }
 }
 
 static SVC_STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -134,20 +169,26 @@ fn stop_service_and_wait(svc: SC_HANDLE) {
 pub fn install_and_start_service() -> Result<()> {
     let src_exe = std::env::current_exe().context("resolve executable path")?;
     let dest_exe = installed_service_exe_path();
-    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
-        .context("OpenSCManagerW failed (run as Administrator)")?;
+    let scm = OwnedScHandle::new(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+            .context("OpenSCManagerW failed (run as Administrator)")?,
+    );
 
     let legacy_name = to_wide_null(LEGACY_SERVICE_NAME);
-    if let Ok(legacy) = unsafe { OpenServiceW(scm, PCWSTR(legacy_name.as_ptr()), SERVICE_ALL_ACCESS) } {
-        stop_service_and_wait(legacy);
-        let _ = unsafe { DeleteService(legacy) };
-        let _ = unsafe { CloseServiceHandle(legacy) };
+    if let Ok(legacy) =
+        unsafe { OpenServiceW(scm.raw(), PCWSTR(legacy_name.as_ptr()), SERVICE_ALL_ACCESS) }
+    {
+        let legacy = OwnedScHandle::new(legacy);
+        stop_service_and_wait(legacy.raw());
+        let _ = unsafe { DeleteService(legacy.raw()) };
     }
 
     let svc_name = to_wide_null(NTFS_SERVICE_NAME);
-    let existing = unsafe { OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) }.ok();
-    if let Some(svc) = existing {
-        stop_service_and_wait(svc);
+    let existing = unsafe { OpenServiceW(scm.raw(), PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) }
+        .ok()
+        .map(OwnedScHandle::new);
+    if let Some(svc) = &existing {
+        stop_service_and_wait(svc.raw());
     }
 
     if let Some(parent) = dest_exe.parent() {
@@ -164,7 +205,10 @@ pub fn install_and_start_service() -> Result<()> {
         Some(svc) => {
             unsafe {
                 ChangeServiceConfigW(
-                    svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                    svc.raw(),
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
                     PCWSTR(bin_w.as_ptr()), PCWSTR::null(), None, PCWSTR::null(),
                     PCWSTR::null(), PCWSTR::null(), PCWSTR(display.as_ptr()),
                 )
@@ -172,33 +216,36 @@ pub fn install_and_start_service() -> Result<()> {
             .context("ChangeServiceConfigW failed")?;
             svc
         }
-        None => unsafe {
-            CreateServiceW(
-                scm, PCWSTR(svc_name.as_ptr()), PCWSTR(display.as_ptr()), SERVICE_ALL_ACCESS,
-                SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                PCWSTR(bin_w.as_ptr()), PCWSTR::null(), None, PCWSTR::null(),
-                PCWSTR::null(), PCWSTR::null(),
-            )
-        }
-        .context("CreateServiceW failed")?,
+        None => OwnedScHandle::new(
+            unsafe {
+                CreateServiceW(
+                    scm.raw(), PCWSTR(svc_name.as_ptr()), PCWSTR(display.as_ptr()),
+                    SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL, PCWSTR(bin_w.as_ptr()), PCWSTR::null(), None,
+                    PCWSTR::null(), PCWSTR::null(), PCWSTR::null(),
+                )
+            }
+            .context("CreateServiceW failed")?,
+        ),
     };
 
-    let _ = unsafe { StartServiceW(svc, None) };
-    let _ = unsafe { CloseServiceHandle(svc) };
-    let _ = unsafe { CloseServiceHandle(scm) };
+    let _ = unsafe { StartServiceW(svc.raw(), None) };
     Ok(())
 }
 
 pub fn uninstall_service() -> Result<()> {
-    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
-        .context("OpenSCManagerW failed (run as Administrator)")?;
+    let scm = OwnedScHandle::new(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+            .context("OpenSCManagerW failed (run as Administrator)")?,
+    );
     let svc_name = to_wide_null(NTFS_SERVICE_NAME);
-    if let Ok(svc) = unsafe { OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) } {
-        stop_service_and_wait(svc);
-        let _ = unsafe { DeleteService(svc) };
-        let _ = unsafe { CloseServiceHandle(svc) };
+    if let Ok(svc) =
+        unsafe { OpenServiceW(scm.raw(), PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) }
+    {
+        let svc = OwnedScHandle::new(svc);
+        stop_service_and_wait(svc.raw());
+        let _ = unsafe { DeleteService(svc.raw()) };
     }
-    let _ = unsafe { CloseServiceHandle(scm) };
     let dest = installed_service_exe_path();
     let _ = std::fs::remove_file(&dest);
     if let Some(dir) = dest.parent() {
@@ -306,6 +353,7 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
         volumes: RwLock::new(Vec::new()),
         ready: AtomicBool::new(false),
         rebuild_requested: Arc::new(AtomicBool::new(false)),
+        rebuild_in_progress: AtomicBool::new(false),
     });
 
     let indexer_shared = Arc::clone(&shared);
@@ -326,6 +374,7 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
         )
     }
     .is_ok();
+    let _sd_guard = sd_ok.then(|| OwnedLocal(HLOCAL(sd.0)));
 
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -373,6 +422,10 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
                             .is_ok()
                     } else {
                         let _ = unsafe { CancelIoEx(pipe, Some(&overlapped)) };
+                        let mut transferred = 0u32;
+                        let _ = unsafe {
+                            GetOverlappedResult(pipe, &overlapped, &mut transferred, true)
+                        };
                         false
                     }
                 }
@@ -395,24 +448,30 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
         let _ = unsafe { CloseHandle(pipe) };
     }
     let _ = unsafe { CloseHandle(connect_event) };
-    if sd_ok && !sd.0.is_null() {
-        let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-    }
     let _ = indexer_thread.join();
     Ok(())
 }
 
 fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
+        shared.rebuild_in_progress.store(true, Ordering::SeqCst);
         shared.rebuild_requested.store(false, Ordering::SeqCst);
-        let Ok((arena, vols)) = scan_all_ntfs_volumes(&stop) else {
-            for _ in 0..20 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
+        // Release any previous arena before scanning so rebuild never doubles peak RAM.
+        if let Ok(mut guard) = shared.arena.write() {
+            *guard = FileArena::new();
+        }
+        let (arena, vols) = match scan_all_ntfs_volumes(&stop) {
+            Ok(result) => result,
+            Err(_) => {
+                shared.rebuild_in_progress.store(false, Ordering::SeqCst);
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(250));
                 }
-                thread::sleep(Duration::from_millis(250));
+                continue;
             }
-            continue;
         };
         let cursors = arena.cursors.clone();
         if let Ok(mut guard) = shared.arena.write() {
@@ -422,6 +481,14 @@ fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
             *vguard = vols;
         }
         shared.ready.store(true, Ordering::SeqCst);
+        // SAFETY: Compacting our own process heap and trimming the working set releases
+        // temporary scan pages back to Windows.
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                let _ = HeapCompact(heap, HEAP_FLAGS(0));
+            }
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
 
         let watch_stop = Arc::new(AtomicBool::new(false));
         let watchers = spawn_usn_journal_watchers(
@@ -430,6 +497,7 @@ fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
             Arc::clone(&watch_stop),
             Arc::clone(&shared.rebuild_requested),
         );
+        shared.rebuild_in_progress.store(false, Ordering::SeqCst);
 
         while !stop.load(Ordering::Relaxed) && !shared.rebuild_requested.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(200));
@@ -467,7 +535,12 @@ fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, shared: &ServiceShared) {
             encode_search_response(&hits)
         }
         CMD_REBUILD => {
-            shared.rebuild_requested.store(true, Ordering::SeqCst);
+            if !shared.rebuild_in_progress.load(Ordering::SeqCst) {
+                shared.rebuild_requested.store(true, Ordering::SeqCst);
+                if shared.rebuild_in_progress.load(Ordering::SeqCst) {
+                    shared.rebuild_requested.store(false, Ordering::SeqCst);
+                }
+            }
             vec![1u8]
         }
         _ => vec![0u8],
@@ -670,6 +743,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Storage::FileSystem::FlushFileBuffers;
 
     #[test]
     fn roundtrips_ipc_status_and_search_frames() {
@@ -700,6 +774,7 @@ mod tests {
             volumes: RwLock::new(vec!['D']),
             ready: AtomicBool::new(true),
             rebuild_requested: Arc::new(AtomicBool::new(false)),
+            rebuild_in_progress: AtomicBool::new(false),
         });
 
         let srv_pipe_name = pipe_name.clone();

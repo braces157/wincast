@@ -1,9 +1,9 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -19,20 +19,27 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F24, VK_SPACE,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_F24, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE,
-    KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    AllowSetForegroundWindow, CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW,
+    DefWindowProcW,
+    DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    SetWindowsHookExW, SetWindowLongPtrW, TranslateMessage, UnhookWindowsHookEx, WINDOW_EX_STYLE,
+    WINDOW_STYLE,
+    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, WH_KEYBOARD_LL,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -42,6 +49,7 @@ use crate::platform::window_host::system_uses_dark_mode;
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
 pub const WIN_TAP_HOTKEY_ID: i32 = 2;
 const WM_APP_CMD: u32 = WM_APP + 1;
+const WM_APP_HOTKEY_FALLBACK: u32 = WM_APP + 2;
 const CLIPBOARD_TIMER_ID: usize = 1;
 const CLIPBOARD_DEBOUNCE_MS: u32 = 80;
 const EXTERNAL_TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(50);
@@ -49,8 +57,139 @@ const MAX_CLIPBOARD_RETRIES: u8 = 2;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIPBOARD_FILES_BYTES: usize = 2 * 1024 * 1024;
+const CP_ACP: u32 = 0;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
 
 static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+const HOTKEY_MODIFIER_MASK: u32 =
+    MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
+const HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(120);
+
+struct LowLevelHotkeyState {
+    hwnd: HWND,
+    bindings: HashMap<i32, (u32, u32)>,
+    held_vks: HashSet<u32>,
+    last_delivery: HashMap<i32, Instant>,
+}
+
+thread_local! {
+    static LOW_LEVEL_HOTKEY_STATE: std::cell::RefCell<Option<LowLevelHotkeyState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct LowLevelHotkeyHook(windows::Win32::UI::WindowsAndMessaging::HHOOK);
+
+impl Drop for LowLevelHotkeyHook {
+    fn drop(&mut self) {
+        // SAFETY: The hook handle was returned by SetWindowsHookExW on this thread.
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.0);
+        }
+        LOW_LEVEL_HOTKEY_STATE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn fallback_modifiers_match(required: u32, flags: u32) -> bool {
+    let required = required & HOTKEY_MODIFIER_MASK;
+    let alt_down = (flags & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+    let ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+    let shift_down = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+    let win_down = unsafe {
+        GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+    };
+    (required & MOD_ALT.0 != 0) == alt_down
+        && (required & MOD_CONTROL.0 != 0) == ctrl_down
+        && (required & MOD_SHIFT.0 != 0) == shift_down
+        && (required & MOD_WIN.0 != 0) == win_down
+}
+
+unsafe extern "system" fn low_level_hotkey_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let msg = wparam.0 as u32;
+        if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+            LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.held_vks.remove(&kb.vkCode);
+                }
+            });
+        } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else { return };
+                let Some(state) = guard.as_mut() else { return };
+                if !state.held_vks.insert(kb.vkCode) {
+                    return;
+                }
+                let now = Instant::now();
+                let matches: Vec<i32> = state
+                    .bindings
+                    .iter()
+                    .filter_map(|(&id, &(mods, vk))| {
+                        (vk == kb.vkCode && fallback_modifiers_match(mods, kb.flags.0)).then_some(id)
+                    })
+                    .collect();
+                for id in matches {
+                    let recent = state
+                        .last_delivery
+                        .get(&id)
+                        .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
+                    if recent {
+                        continue;
+                    }
+                    state.last_delivery.insert(id, now);
+                    // SAFETY: The message window belongs to this process and is alive while the hook is installed.
+                    let _ = unsafe {
+                        PostMessageW(Some(state.hwnd), WM_APP_HOTKEY_FALLBACK, WPARAM(id as usize), LPARAM(0))
+                    };
+                }
+            });
+        }
+    }
+    // SAFETY: Preserve the system-wide keyboard hook chain.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn sync_low_level_hotkey_bindings(bindings: &HashMap<i32, (u32, u32)>) {
+    LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.bindings = bindings.clone();
+        }
+    });
+}
+
+fn accept_native_hotkey(id: i32) -> bool {
+    LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else { return true };
+        let now = Instant::now();
+        if state
+            .last_delivery
+            .get(&id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW)
+        {
+            return false;
+        }
+        state.last_delivery.insert(id, now);
+        true
+    })
+}
 
 pub fn clipboard_owner_hwnd() -> Option<HWND> {
     let raw = MESSAGE_WINDOW_HWND.load(Ordering::SeqCst);
@@ -84,6 +223,8 @@ pub enum LoopCommand {
 pub struct MessageLoopHandle {
     hwnd: Arc<AtomicIsize>,
     commands: Arc<Mutex<VecDeque<LoopCommand>>>,
+    closed: Arc<AtomicBool>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl MessageLoopHandle {
@@ -91,21 +232,63 @@ impl MessageLoopHandle {
         let on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync> = Arc::new(on_event);
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let image_encoder = ImageEncoder::spawn(Arc::clone(&on_event))?;
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
-        let (th_hwnd, th_cmds) = (Arc::clone(&hwnd_slot), Arc::clone(&commands));
+        let (th_hwnd, th_cmds, th_closed) = (
+            Arc::clone(&hwnd_slot),
+            Arc::clone(&commands),
+            Arc::clone(&closed),
+        );
 
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("wincast-win32-loop".to_string())
-            .spawn(move || run_loop(on_event, th_hwnd, th_cmds, ready_tx))?;
+            .spawn(move || {
+                run_loop(
+                    on_event,
+                    th_hwnd,
+                    th_cmds,
+                    th_closed,
+                    image_encoder,
+                    ready_tx,
+                )
+            })?;
 
-        let hwnd = ready_rx.recv().map_err(|_| anyhow!("Win32 loop exited before ready"))??;
-        hwnd_slot.store(hwnd, Ordering::SeqCst);
-        Ok(Self { hwnd: hwnd_slot, commands })
+        match ready_rx.recv() {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let _ = join.join();
+                return Err(err);
+            }
+            Err(err) => {
+                let _ = join.join();
+                return Err(anyhow!("Win32 loop exited before ready: {err}"));
+            }
+        }
+        Ok(Self {
+            hwnd: hwnd_slot,
+            commands,
+            closed,
+            join: Mutex::new(Some(join)),
+        })
     }
 
     pub fn send(&self, cmd: LoopCommand) {
-        if let Ok(mut queue) = self.commands.lock() {
-            queue.push_back(cmd);
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let is_shutdown = matches!(cmd, LoopCommand::Shutdown);
+        match self.commands.lock() {
+            Ok(mut queue) => {
+                if self.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                queue.push_back(cmd);
+                if is_shutdown {
+                    self.closed.store(true, Ordering::SeqCst);
+                }
+            }
+            Err(_) => return,
         }
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
@@ -113,6 +296,33 @@ impl MessageLoopHandle {
                 PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_CMD, WPARAM(0), LPARAM(0))
             };
         }
+    }
+
+    pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw != 0 {
+            if let Ok(mut queue) = self.commands.lock()
+                && !queue
+                    .iter()
+                    .any(|cmd| matches!(cmd, LoopCommand::Shutdown))
+                {
+                    queue.push_back(LoopCommand::Shutdown);
+                }
+            let _ = unsafe {
+                PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_CMD, WPARAM(0), LPARAM(0))
+            };
+        }
+        if let Ok(mut guard) = self.join.lock()
+            && let Some(join) = guard.take() {
+                let _ = join.join();
+            }
+    }
+}
+
+impl Drop for MessageLoopHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -199,14 +409,168 @@ impl LauncherMessages {
     }
 }
 
+enum ClipboardImageJob {
+    Png { bytes: Vec<u8>, source_app: Option<String> },
+    DibV5 { bytes: Vec<u8>, source_app: Option<String> },
+    Dib { bytes: Vec<u8>, source_app: Option<String> },
+}
+
+struct ImageEncodeQueue {
+    pending: Option<(u32, ClipboardImageJob)>,
+    latest_seq: u32,
+    next_seq: u32,
+    shutdown: bool,
+}
+
+struct ImageEncoder {
+    queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ImageEncoder {
+    fn spawn(on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>) -> Result<Self> {
+        let queue = Arc::new((
+            Mutex::new(ImageEncodeQueue {
+                pending: None,
+                latest_seq: 0,
+                next_seq: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_queue = Arc::clone(&queue);
+        let join = std::thread::Builder::new()
+            .name("wincast-clip-image".into())
+            .spawn(move || run_image_encoder(thread_queue, on_event))?;
+        Ok(Self { queue, join: Some(join) })
+    }
+
+    fn submit(&self, job: ClipboardImageJob) {
+        let (lock, cvar) = &*self.queue;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.shutdown {
+            return;
+        }
+        queue.next_seq = queue.next_seq.wrapping_add(1);
+        if queue.next_seq == 0 {
+            queue.next_seq = 1;
+        }
+        let seq = queue.next_seq;
+        queue.latest_seq = seq;
+        queue.pending = Some((seq, job));
+        drop(queue);
+        cvar.notify_one();
+    }
+
+    fn shutdown(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            queue.shutdown = true;
+            queue.pending = None;
+        }
+        cvar.notify_all();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ImageEncoder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_image_encoder(
+    queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
+    on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+) {
+    let (lock, cvar) = &*queue;
+    loop {
+        let (seq, job) = {
+            let mut queue_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if queue_guard.shutdown {
+                    return;
+                }
+                if let Some(job) = queue_guard.pending.take() {
+                    break job;
+                }
+                queue_guard = cvar.wait(queue_guard).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if !image_job_is_current(&queue, seq) {
+            continue;
+        }
+        let Some(event) = encode_clipboard_image(job) else {
+            continue;
+        };
+        if !image_job_is_current(&queue, seq) {
+            continue;
+        }
+        on_event(event);
+    }
+}
+
+fn image_job_is_current(
+    queue: &Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
+    seq: u32,
+) -> bool {
+    let (lock, _) = &**queue;
+    let queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    !queue.shutdown && queue.latest_seq == seq
+}
+
+fn encode_clipboard_image(job: ClipboardImageJob) -> Option<PlatformEvent> {
+    match job {
+        ClipboardImageJob::Png { bytes, source_app } => {
+            let (width, height) = probe_png_dimensions(&bytes)?;
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            Some(PlatformEvent::ClipboardImage {
+                hash,
+                png_bytes: bytes,
+                width,
+                height,
+                source_app,
+            })
+        }
+        ClipboardImageJob::DibV5 { bytes, source_app } => {
+            let (png_bytes, width, height) = dibv5_to_png(&bytes)?;
+            let hash = blake3::hash(&png_bytes).to_hex().to_string();
+            Some(PlatformEvent::ClipboardImage {
+                hash,
+                png_bytes,
+                width,
+                height,
+                source_app,
+            })
+        }
+        ClipboardImageJob::Dib { bytes, source_app } => {
+            let (png_bytes, width, height) = dib_to_png(&bytes)?;
+            let hash = blake3::hash(&png_bytes).to_hex().to_string();
+            Some(PlatformEvent::ClipboardImage {
+                hash,
+                png_bytes,
+                width,
+                height,
+                source_app,
+            })
+        }
+    }
+}
+
 struct LoopState {
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     commands: Arc<Mutex<VecDeque<LoopCommand>>>,
+    hwnd_slot: Arc<AtomicIsize>,
+    closed: Arc<AtomicBool>,
+    image_encoder: ImageEncoder,
     launcher_messages: LauncherMessages,
     broadcast_hwnd: Option<HWND>,
     last_external_trigger: Option<(u32, Instant)>,
     formats: ClipFormats,
-    registered_hotkeys: HashSet<i32>,
+    registered_hotkeys: HashMap<i32, (u32, u32)>,
     current_toggle_hotkey: (u32, u32, String),
     clipboard_paused: bool,
     last_clipboard_seq: u32,
@@ -271,6 +635,8 @@ fn run_loop(
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     hwnd_slot: Arc<AtomicIsize>,
     commands: Arc<Mutex<VecDeque<LoopCommand>>>,
+    closed: Arc<AtomicBool>,
+    image_encoder: ImageEncoder,
     ready_tx: mpsc::Sender<Result<isize>>,
 ) {
     let hinstance = unsafe { GetModuleHandleW(None) }.map(HINSTANCE::from).ok();
@@ -300,6 +666,8 @@ fn run_loop(
     } {
         Ok(h) => h,
         Err(err) => {
+            hwnd_slot.store(0, Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
             let _ = ready_tx.send(Err(anyhow!("CreateWindowExW failed: {err}")));
             return;
         }
@@ -319,11 +687,14 @@ fn run_loop(
     let mut state = Box::new(LoopState {
         on_event: Arc::clone(&on_event),
         commands,
+        hwnd_slot: Arc::clone(&hwnd_slot),
+        closed: Arc::clone(&closed),
+        image_encoder,
         launcher_messages,
         broadcast_hwnd,
         last_external_trigger: None,
         formats: ClipFormats::register(),
-        registered_hotkeys: HashSet::new(),
+        registered_hotkeys: HashMap::new(),
         current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
         clipboard_paused: false,
         last_clipboard_seq: unsafe { GetClipboardSequenceNumber() },
@@ -334,15 +705,40 @@ fn run_loop(
     }
     .is_ok()
     {
-        state.registered_hotkeys.insert(DEFAULT_TOGGLE_HOTKEY_ID);
+        state
+            .registered_hotkeys
+            .insert(DEFAULT_TOGGLE_HOTKEY_ID, (default_mods, default_vk));
     }
+    let win_tap_mods = MOD_NOREPEAT.0;
+    let win_tap_vk = u32::from(VK_F24.0);
     if unsafe {
-        RegisterHotKey(Some(hwnd), WIN_TAP_HOTKEY_ID, MOD_NOREPEAT, u32::from(VK_F24.0))
+        RegisterHotKey(Some(hwnd), WIN_TAP_HOTKEY_ID, MOD_NOREPEAT, win_tap_vk)
     }
     .is_ok()
     {
-        state.registered_hotkeys.insert(WIN_TAP_HOTKEY_ID);
+        state
+            .registered_hotkeys
+            .insert(WIN_TAP_HOTKEY_ID, (win_tap_mods, win_tap_vk));
     }
+    let _low_level_hotkey_hook = {
+        LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(LowLevelHotkeyState {
+                hwnd,
+                bindings: state.registered_hotkeys.clone(),
+                held_vks: HashSet::new(),
+                last_delivery: HashMap::new(),
+            });
+        });
+        // SAFETY: Installs a process-wide low-level keyboard hook on this thread, which pumps
+        // messages for the lifetime of the WinCast message loop.
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_hotkey_proc), None, 0) } {
+            Ok(handle) => Some(LowLevelHotkeyHook(handle)),
+            Err(err) => {
+                eprintln!("Low-level hotkey fallback unavailable: {err}");
+                None
+            }
+        }
+    };
     let _ = unsafe { AddClipboardFormatListener(hwnd) };
     let state_ptr = Box::into_raw(state);
     unsafe {
@@ -358,20 +754,43 @@ fn run_loop(
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
     let mut msg = MSG::default();
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if let Some(bh) = (*state_ptr).broadcast_hwnd.take() {
-            SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(bh);
+    }
+    unsafe {
+        {
+            let state = &mut *state_ptr;
+            let window_alive = state.hwnd_slot.swap(0, Ordering::SeqCst) != 0;
+            state.closed.store(true, Ordering::SeqCst);
+            MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
+            state.image_encoder.shutdown();
+            if let Some(bh) = state.broadcast_hwnd.take() {
+                SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(bh);
+            }
+            if window_alive {
+                let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
+                let _ = RemoveClipboardFormatListener(hwnd);
+                for &id in state.registered_hotkeys.keys() {
+                    let _ = UnregisterHotKey(Some(hwnd), id);
+                }
+                state.registered_hotkeys.clear();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
         }
         drop(Box::from_raw(state_ptr));
     }
     MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
     hwnd_slot.store(0, Ordering::SeqCst);
+    closed.store(true, Ordering::SeqCst);
 }
 
 fn init_tray(on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>) -> Option<TrayIcon> {
@@ -418,7 +837,7 @@ fn dispatch_external_launcher_message(state: &mut LoopState, msg: u32, event: Pl
     if !should_accept_external_message(&mut state.last_external_trigger, msg, Instant::now()) {
         return;
     }
-    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
     (state.on_event)(event);
 }
 
@@ -455,86 +874,134 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let state = unsafe { &mut *ptr };
 
-    if let Some(event) = state.launcher_messages.event(msg) {
-        dispatch_external_launcher_message(state, msg, event);
-        return LRESULT(0);
-    }
-    match msg {
-        WM_HOTKEY => {
-            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-            let id = wparam.0 as i32;
-            let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
-                PlatformEvent::ToggleLauncher
-            } else {
-                PlatformEvent::HotkeyTriggered { id }
-            };
-            (state.on_event)(ev);
-            LRESULT(0)
+    let mut should_shutdown = false;
+    {
+        let state = unsafe { &mut *ptr };
+        if let Some(event) = state.launcher_messages.event(msg) {
+            dispatch_external_launcher_message(state, msg, event);
+            return LRESULT(0);
         }
-        WM_CLIPBOARDUPDATE => {
-            if !state.clipboard_paused {
-                state.clipboard_retry_count = 0;
-                unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
+        match msg {
+            WM_HOTKEY => {
+                let id = wparam.0 as i32;
+                if accept_native_hotkey(id) {
+                    let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
+                    let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
+                        PlatformEvent::ToggleLauncher
+                    } else {
+                        PlatformEvent::HotkeyTriggered { id }
+                    };
+                    (state.on_event)(ev);
+                }
             }
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            if wparam.0 == CLIPBOARD_TIMER_ID {
-                let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
+            WM_APP_HOTKEY_FALLBACK => {
+                let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
+                let id = wparam.0 as i32;
+                let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
+                    PlatformEvent::ToggleLauncher
+                } else {
+                    PlatformEvent::HotkeyTriggered { id }
+                };
+                (state.on_event)(ev);
+            }
+            WM_CLIPBOARDUPDATE => {
                 if !state.clipboard_paused {
-                    handle_debounced_clipboard(hwnd, state);
+                    state.clipboard_retry_count = 0;
+                    unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
                 }
             }
-            LRESULT(0)
-        }
-        WM_SETTINGCHANGE => {
-            if lparam.0 != 0
-                && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
-                    == Some("ImmersiveColorSet")
-            {
-                (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
+            WM_TIMER => {
+                if wparam.0 == CLIPBOARD_TIMER_ID {
+                    let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
+                    if !state.clipboard_paused {
+                        handle_debounced_clipboard(hwnd, state);
+                    }
+                }
             }
-            LRESULT(0)
-        }
-        WM_APP_CMD => {
-            handle_commands(hwnd, state);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
-                let _ = RemoveClipboardFormatListener(hwnd);
-                for &id in &state.registered_hotkeys {
-                    let _ = UnregisterHotKey(Some(hwnd), id);
+            WM_SETTINGCHANGE => {
+                if lparam.0 != 0
+                    && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
+                        == Some("ImmersiveColorSet")
+                {
+                    (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
                 }
-                state.registered_hotkeys.clear();
-                if let Some(bh) = state.broadcast_hwnd.take() {
-                    SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(bh);
+            }
+            WM_APP_CMD => {
+                should_shutdown = handle_commands(hwnd, state);
+            }
+            WM_DESTROY => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                    for &id in state.registered_hotkeys.keys() {
+                        let _ = UnregisterHotKey(Some(hwnd), id);
+                    }
+                    state.registered_hotkeys.clear();
+                    state.hwnd_slot.store(0, Ordering::SeqCst);
+                    state.closed.store(true, Ordering::SeqCst);
+                    MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
+                    if let Some(bh) = state.broadcast_hwnd.take() {
+                        SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(bh);
+                    }
+                    PostQuitMessage(0);
                 }
+            }
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    if should_shutdown {
+        unsafe {
+            (*ptr).hwnd_slot.store(0, Ordering::SeqCst);
+            (*ptr).closed.store(true, Ordering::SeqCst);
+            MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
+            if DestroyWindow(hwnd).is_err() {
+                (*ptr).hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
                 PostQuitMessage(0);
             }
-            LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+    LRESULT(0)
 }
 
-fn handle_commands(hwnd: HWND, state: &mut LoopState) {
+fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
     let pending: Vec<LoopCommand> = match state.commands.lock() {
         Ok(mut q) => q.drain(..).collect(),
-        Err(_) => return,
+        Err(_) => return false,
     };
     for cmd in pending {
         match cmd {
             LoopCommand::RegisterHotkey { id, modifiers, vk } => unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), id);
-                state.registered_hotkeys.remove(&id);
+                let previous = state.registered_hotkeys.get(&id).copied();
+                if previous == Some((modifiers, vk)) {
+                    continue;
+                }
+                if previous.is_some() {
+                    let _ = UnregisterHotKey(Some(hwnd), id);
+                }
                 if RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(modifiers), vk).is_ok() {
-                    state.registered_hotkeys.insert(id);
+                    state.registered_hotkeys.insert(id, (modifiers, vk));
                 } else {
+                    if let Some((prev_modifiers, prev_vk)) = previous {
+                        if RegisterHotKey(
+                            Some(hwnd),
+                            id,
+                            HOT_KEY_MODIFIERS(prev_modifiers),
+                            prev_vk,
+                        )
+                        .is_ok()
+                        {
+                            state
+                                .registered_hotkeys
+                                .insert(id, (prev_modifiers, prev_vk));
+                        } else {
+                            state.registered_hotkeys.remove(&id);
+                        }
+                    } else {
+                        state.registered_hotkeys.remove(&id);
+                    }
                     (state.on_event)(PlatformEvent::HotkeyError(format!(
                         "Could not register hotkey #{id} (already in use)"
                     )));
@@ -548,20 +1015,27 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) {
                 let mods = modifiers | MOD_NOREPEAT.0;
                 if state.current_toggle_hotkey.0 == mods
                     && state.current_toggle_hotkey.1 == vk
-                    && state.registered_hotkeys.contains(&DEFAULT_TOGGLE_HOTKEY_ID)
+                    && state
+                        .registered_hotkeys
+                        .contains_key(&DEFAULT_TOGGLE_HOTKEY_ID)
                 {
                     state.current_toggle_hotkey.2 = label;
                     continue;
                 }
                 let prev = state.current_toggle_hotkey.clone();
-                let had_prev = state.registered_hotkeys.remove(&DEFAULT_TOGGLE_HOTKEY_ID);
+                let had_prev = state
+                    .registered_hotkeys
+                    .remove(&DEFAULT_TOGGLE_HOTKEY_ID)
+                    .is_some();
                 let _ = unsafe { UnregisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID) };
                 if unsafe {
                     RegisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk)
                 }
                 .is_ok()
                 {
-                    state.registered_hotkeys.insert(DEFAULT_TOGGLE_HOTKEY_ID);
+                    state
+                        .registered_hotkeys
+                        .insert(DEFAULT_TOGGLE_HOTKEY_ID, (mods, vk));
                     state.current_toggle_hotkey = (mods, vk, label);
                 } else {
                     if had_prev
@@ -575,7 +1049,9 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) {
                         }
                         .is_ok()
                     {
-                        state.registered_hotkeys.insert(DEFAULT_TOGGLE_HOTKEY_ID);
+                        state
+                            .registered_hotkeys
+                            .insert(DEFAULT_TOGGLE_HOTKEY_ID, (prev.0, prev.1));
                     }
                     (state.on_event)(PlatformEvent::HotkeyError(format!(
                         "Could not register {label} (already in use by another app)"
@@ -589,11 +1065,13 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) {
                 }
             }
             LoopCommand::Shutdown => {
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return;
+                state.image_encoder.shutdown();
+                return true;
             }
         }
     }
+    sync_low_level_hotkey_bindings(&state.registered_hotkeys);
+    false
 }
 
 enum ClipboardReadError {
@@ -688,7 +1166,7 @@ fn handle_debounced_clipboard(hwnd: HWND, state: &mut LoopState) {
             state.last_clipboard_seq = seq;
             state.clipboard_retry_count = 0;
             if let Some(raw) = raw_opt {
-                dispatch_clipboard_data(raw, Arc::clone(&state.on_event));
+                dispatch_clipboard_data(raw, Arc::clone(&state.on_event), &state.image_encoder);
             }
         }
         Err(ClipboardReadError::Busy) => {
@@ -787,6 +1265,7 @@ fn snapshot_clipboard(
 fn dispatch_clipboard_data(
     raw: RawClipboardData,
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+    image_encoder: &ImageEncoder,
 ) {
     match raw {
         RawClipboardData::Files { bytes, source_app } => {
@@ -800,46 +1279,13 @@ fn dispatch_clipboard_data(
             }
         }
         RawClipboardData::Png { bytes, source_app } => {
-            let _ = std::thread::Builder::new().name("wincast-clip-png".into()).spawn(move || {
-                if let Some((width, height)) = probe_png_dimensions(&bytes) {
-                    let hash = blake3::hash(&bytes).to_hex().to_string();
-                    on_event(PlatformEvent::ClipboardImage {
-                        hash,
-                        png_bytes: bytes,
-                        width,
-                        height,
-                        source_app,
-                    });
-                }
-            });
+            image_encoder.submit(ClipboardImageJob::Png { bytes, source_app });
         }
         RawClipboardData::DibV5 { bytes, source_app } => {
-            let _ = std::thread::Builder::new().name("wincast-clip-dib".into()).spawn(move || {
-                if let Some((png_bytes, width, height)) = dibv5_to_png(&bytes) {
-                    let hash = blake3::hash(&png_bytes).to_hex().to_string();
-                    on_event(PlatformEvent::ClipboardImage {
-                        hash,
-                        png_bytes,
-                        width,
-                        height,
-                        source_app,
-                    });
-                }
-            });
+            image_encoder.submit(ClipboardImageJob::DibV5 { bytes, source_app });
         }
         RawClipboardData::Dib { bytes, source_app } => {
-            let _ = std::thread::Builder::new().name("wincast-clip-dib".into()).spawn(move || {
-                if let Some((png_bytes, width, height)) = dib_to_png(&bytes) {
-                    let hash = blake3::hash(&png_bytes).to_hex().to_string();
-                    on_event(PlatformEvent::ClipboardImage {
-                        hash,
-                        png_bytes,
-                        width,
-                        height,
-                        source_app,
-                    });
-                }
-            });
+            image_encoder.submit(ClipboardImageJob::Dib { bytes, source_app });
         }
     }
 }
@@ -934,13 +1380,45 @@ fn parse_dropfiles_payload(raw: &[u8]) -> Vec<PathBuf> {
             if part.is_empty() {
                 break;
             }
-            let s = String::from_utf8_lossy(part).into_owned();
-            if !s.is_empty() {
+            if let Some(s) = decode_ansi_path(part)
+                && !s.is_empty()
+            {
                 paths.push(PathBuf::from(s));
             }
         }
     }
     paths
+}
+
+fn decode_ansi_path(part: &[u8]) -> Option<String> {
+    if part.is_empty() {
+        return None;
+    }
+    let len = i32::try_from(part.len()).ok()?;
+    // SAFETY: `part` is a valid byte slice and `MultiByteToWideChar` only reads `len` bytes.
+    let needed = unsafe {
+        MultiByteToWideChar(CP_ACP, 0, part.as_ptr(), len, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has room for the required UTF-16 code units returned by the sizing call.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            part.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
 }
 
 fn hash_file_paths(paths: &[PathBuf]) -> String {

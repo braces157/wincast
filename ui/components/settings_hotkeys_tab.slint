@@ -150,6 +150,10 @@ export component SettingsHotkeysTab inherits VerticalLayout {
     callback remove_alias(string);
     callback cancel_pending_alias();
 
+    changed pending_alias_item_id => {
+        root.draft_alias = "";
+    }
+
     spacing: 12px;
     alignment: start;
 

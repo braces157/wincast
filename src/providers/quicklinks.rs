@@ -11,6 +11,9 @@ use crate::platform::launch::open_on_monitor;
 use crate::platform::paste::read_clipboard_text;
 use crate::providers::Provider;
 
+const MAX_RESULTS_PER_PROVIDER: usize = 50;
+const MAX_PREVIEW_CHARS: usize = 4096;
+
 pub struct QuicklinksSnippetsProvider {
     storage: Arc<Mutex<Storage>>,
 }
@@ -49,34 +52,58 @@ impl Provider for QuicklinksSnippetsProvider {
         let lower = raw.to_lowercase();
         let mut results = Vec::new();
 
-        let (quicklinks, snippets) = match self.storage.lock() {
-            Ok(guard) => (
-                guard.list_quicklinks().unwrap_or_default(),
-                guard.list_snippets().unwrap_or_default(),
-            ),
-            Err(_) => return Vec::new(),
-        };
-
         let include_quicklinks = matches!(ctx.mode, ViewMode::Quicklinks)
             || (matches!(ctx.mode, ViewMode::Root)
                 && !ctx.prefs.disabled_providers.contains("quicklinks"));
-        if include_quicklinks {
-            for ql in quicklinks {
-                if let Some(item) = match_quicklink(&ql, raw, &lower, &ctx.mode, self.id()) {
-                    results.push(item);
-                }
-            }
-        }
-
         let include_snippets = matches!(ctx.mode, ViewMode::Snippets)
             || (matches!(ctx.mode, ViewMode::Root)
                 && !ctx.prefs.disabled_providers.contains("snippets"));
-        if include_snippets {
-            for snip in snippets {
-                if let Some(item) = match_snippet(&snip, &lower, &ctx.mode, self.id()) {
-                    results.push(item);
+
+        let (quicklinks, snippets) = match self.storage.lock() {
+            Ok(guard) => {
+                let quicklinks = if include_quicklinks {
+                    guard.list_quicklinks().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let snippets = if include_snippets {
+                    guard.list_snippets().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (quicklinks, snippets)
+            }
+            Err(_) => return Vec::new(),
+        };
+
+        if include_quicklinks {
+            let mut quicklink_results = Vec::new();
+            for ql in quicklinks {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                if let Some(item) = match_quicklink(&ql, raw, &lower, &ctx.mode, self.id()) {
+                    quicklink_results.push(item);
                 }
             }
+            quicklink_results.sort_by_key(|b| std::cmp::Reverse(b.score));
+            quicklink_results.truncate(MAX_RESULTS_PER_PROVIDER);
+            results.extend(quicklink_results);
+        }
+
+        if include_snippets {
+            let mut snippet_results = Vec::new();
+            for snip in snippets {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                if let Some(item) = match_snippet(&snip, &lower, &ctx.mode, self.id()) {
+                    snippet_results.push(item);
+                }
+            }
+            snippet_results.sort_by_key(|b| std::cmp::Reverse(b.score));
+            snippet_results.truncate(MAX_RESULTS_PER_PROVIDER);
+            results.extend(snippet_results);
         }
 
         if raw.is_empty() && matches!(ctx.mode, ViewMode::Quicklinks) {
@@ -208,7 +235,7 @@ fn match_quicklink(
             badge: "Quicklink".into(),
             icon: IconSource::Symbol("quicklinks".into()),
             score: 9_000,
-            preview: PreviewContent::Text(expanded),
+            preview: PreviewContent::Text(preview_text(&expanded)),
             actions: vec![
                 ActionItem::new("open", "Open Quicklink", "Enter"),
                 ActionItem::new("copy_url", "Copy Expanded URL", "Ctrl+C"),
@@ -241,7 +268,7 @@ fn match_quicklink(
         badge: "Quicklink".into(),
         icon: IconSource::Symbol("quicklinks".into()),
         score,
-        preview: PreviewContent::Text(ql.template.clone()),
+        preview: PreviewContent::Text(preview_text(&ql.template)),
         actions: vec![
             ActionItem::new("open", "Open Quicklink", "Enter"),
             ActionItem::new("copy_url", "Copy URL", "Ctrl+C"),
@@ -285,7 +312,7 @@ fn match_snippet(
         badge: "Snippet".into(),
         icon: IconSource::Symbol("snippets".into()),
         score,
-        preview: PreviewContent::Text(preview_body),
+        preview: PreviewContent::Text(preview_text(&preview_body)),
         actions: vec![
             ActionItem::new("paste", "Paste Expanded Snippet", "Enter"),
             ActionItem::new("copy", "Copy Expanded Snippet", "Ctrl+C"),
@@ -317,6 +344,15 @@ fn one_line(s: &str) -> String {
     let joined: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = joined.chars().take(60).collect();
     if joined.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+fn preview_text(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() && out.pop().is_some() {
         out.push('…');
     }
     out

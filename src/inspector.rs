@@ -340,11 +340,17 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
     match &item.preview {
         PreviewContent::ImagePath(p) => {
             snap.eyebrow = "Clipboard Image".into();
-            snap.image_path = Some(p.clone());
-            snap.meta.push(PreviewMetaRow::new("Type", "PNG Image"));
-            snap.meta.push(PreviewMetaRow::new("Captured", item.subtitle.clone()));
-            snap.chips
-                .push(("Open Image".into(), "action".into(), "open_image".into()));
+            if !p.as_os_str().is_empty() {
+                snap.image_path = Some(p.clone());
+                snap.meta.push(PreviewMetaRow::new("Type", "PNG Image"));
+                snap.meta.push(PreviewMetaRow::new("Captured", item.subtitle.clone()));
+                snap.chips
+                    .push(("Open Image".into(), "action".into(), "open_image".into()));
+            } else {
+                snap.text = "Image file is no longer available on disk.".into();
+                snap.meta.push(PreviewMetaRow::new("Type", "PNG Image (Missing)"));
+                snap.meta.push(PreviewMetaRow::new("Captured", item.subtitle.clone()));
+            }
         }
         PreviewContent::Text(full) => {
             let trimmed = full.trim();
@@ -465,10 +471,7 @@ fn build_app_inspector(
         .ok()
         .map(|s| {
             let stats = s.frecency_stats(&item.id).ok().flatten();
-            let hk = s
-                .list_hotkeys()
-                .ok()
-                .and_then(|list| list.into_iter().find(|h| h.target_id == item.id).map(|h| h.display));
+            let hk = s.get_hotkey_for_target("app", &item.id).ok().flatten();
             match stats {
                 Some((l, ts)) => (
                     format!("{l}×"),
@@ -576,7 +579,7 @@ fn build_command_inspector(
                     (pinned.to_string(), "Pinned".into()),
                     (settings.clipboard_max_items.to_string(), "Limit".into()),
                 ];
-                if let Ok(latest) = guard.list_clipboard(3) {
+                if let Ok(latest) = guard.list_clipboard_summaries(3) {
                     for (i, c) in latest.iter().enumerate() {
                         snap.meta.push(PreviewMetaRow::new(
                             format!("Recent {}", i + 1),
@@ -792,13 +795,14 @@ fn build_smart_paste_inspector(item: &ResultItem) -> InspectorSnapshot {
         _ => "Smart Paste",
     };
 
+    let copyable = !loading && !text.is_empty();
     InspectorSnapshot {
         title: item.title.clone(),
         subtitle: item.subtitle.clone(),
         eyebrow: eyebrow.into(),
-        text: text.clone(),
+        text,
         is_hero_text: true,
-        copyable: !loading && !text.is_empty(),
+        copyable,
         loading,
         meta,
         chips_title: "Quick actions".into(),
@@ -911,13 +915,24 @@ pub fn parse_ai_markdown_blocks(input: &str) -> Vec<(String, bool)> {
     let mut in_code = false;
     let mut buf = String::new();
 
-    for line in input.lines() {
-        if line.trim_start().starts_with("```") {
+    let push_buf = |blocks: &mut Vec<(String, bool)>, buf: &mut String, is_code: bool| {
+        if is_code {
+            let trimmed = buf.trim_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                blocks.push((trimmed.to_string(), true));
+            }
+        } else {
             let trimmed = buf.trim();
             if !trimmed.is_empty() {
-                blocks.push((trimmed.to_string(), in_code));
+                blocks.push((trimmed.to_string(), false));
             }
-            buf.clear();
+        }
+        buf.clear();
+    };
+
+    for line in input.lines() {
+        if line.trim_start().starts_with("```") {
+            push_buf(&mut blocks, &mut buf, in_code);
             in_code = !in_code;
             continue;
         }
@@ -926,10 +941,7 @@ pub fn parse_ai_markdown_blocks(input: &str) -> Vec<(String, bool)> {
         }
         buf.push_str(line);
     }
-    let tail = buf.trim();
-    if !tail.is_empty() {
-        blocks.push((tail.to_string(), in_code));
-    }
+    push_buf(&mut blocks, &mut buf, in_code);
     blocks
 }
 

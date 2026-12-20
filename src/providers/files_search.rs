@@ -1,8 +1,9 @@
+use std::cmp::Reverse;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use directories::UserDirs;
@@ -30,6 +31,9 @@ const MAX_RESULTS: usize = 50;
 const MAX_PREVIEW_BYTES: usize = 4096;
 const MAX_PREVIEW_LINES: usize = 18;
 const MAX_RECENT_FILES: usize = 20;
+const MAX_FILTERED_FETCH: usize = MAX_RESULTS * 30;
+const RECENT_CACHE_TTL: Duration = Duration::from_secs(5);
+const RECENT_SCAN_PER_FOLDER: usize = 120;
 
 const TEXT_CODE_EXTS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "py", "md", "toml", "json", "yaml", "yml", "txt", "slint",
@@ -39,11 +43,23 @@ const TEXT_CODE_EXTS: &[&str] = &[
 
 pub struct FilesSearchProvider {
     index: Arc<FileIndexManager>,
+    recent_cache: Mutex<Option<(Instant, Vec<RecentEntry>)>>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentEntry {
+    modified: SystemTime,
+    path: PathBuf,
+    is_dir: bool,
+    ext_lower: Option<String>,
 }
 
 impl FilesSearchProvider {
     pub fn new(index: Arc<FileIndexManager>) -> Self {
-        Self { index }
+        Self {
+            index,
+            recent_cache: Mutex::new(None),
+        }
     }
 
     pub fn index_handle(&self) -> Arc<FileIndexManager> {
@@ -59,16 +75,16 @@ pub fn shorten_home_path(path: &str) -> String {
     if let Some(user_dirs) = UserDirs::new() {
         let home = user_dirs.home_dir().to_string_lossy();
         let home_trim = home.trim_end_matches('\\');
-        if !home_trim.is_empty() && path.len() >= home_trim.len() {
-            let prefix = &path[..home_trim.len()];
-            if prefix.eq_ignore_ascii_case(home_trim) {
-                let rest = &path[home_trim.len()..];
-                if rest.is_empty() {
-                    return "~".to_string();
-                }
-                if rest.starts_with('\\') || rest.starts_with('/') {
-                    return format!("~{rest}");
-                }
+        if !home_trim.is_empty()
+            && let Some(prefix) = path.get(..home_trim.len())
+            && prefix.eq_ignore_ascii_case(home_trim)
+        {
+            let rest = &path[home_trim.len()..];
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            if rest.starts_with('\\') || rest.starts_with('/') {
+                return format!("~{rest}");
             }
         }
     }
@@ -237,7 +253,7 @@ impl FilesSearchProvider {
         if term.chars().count() < 2 {
             return Vec::new();
         }
-        let fetch = (ctx.prefs.root_max_files * 3).max(10);
+        let fetch = ctx.prefs.root_max_files.saturating_mul(2).clamp(8, 20);
         let (hits, _) = self.index.search(term, fetch, || ctx.is_cancelled());
         if ctx.is_cancelled() {
             return Vec::new();
@@ -256,29 +272,182 @@ impl FilesSearchProvider {
 
         if term.is_empty() {
             return if let Some(dir) = scope {
-                list_directory_items(dir, filter)
+                list_directory_items(dir, filter, || ctx.is_cancelled())
             } else {
-                build_files_empty_state(filter)
+                self.build_files_empty_state(filter, || ctx.is_cancelled())
             };
         }
 
-        let overfetch = if filter != FileFilter::All || scope.is_some() {
+        let scope_lower = scope.map(|s| normalize_dir_prefix(&s.to_string_lossy()));
+        let filtered_query = filter != FileFilter::All || scope.is_some();
+        let mut fetch_limit = if filtered_query {
             MAX_RESULTS * 6
         } else {
             MAX_RESULTS
         };
-        let (hits, _) = self.index.search(term, overfetch, || ctx.is_cancelled());
-        if ctx.is_cancelled() {
+        let mut previous_returned = 0usize;
+        loop {
+            let (hits, _) = self.index.search(term, fetch_limit, || ctx.is_cancelled());
+            if ctx.is_cancelled() {
+                return Vec::new();
+            }
+            let returned = hits.len();
+            let results: Vec<ResultItem> = hits
+                .into_iter()
+                .filter(|h| matches_scope_and_filter(h, scope_lower.as_deref(), filter))
+                .take(MAX_RESULTS)
+                .enumerate()
+                .map(|(i, h)| file_hit_to_result(h, i, false))
+                .collect();
+            let exhausted = returned < fetch_limit && returned == previous_returned;
+            if !filtered_query
+                || results.len() >= MAX_RESULTS
+                || returned == 0
+                || exhausted
+                || fetch_limit >= MAX_FILTERED_FETCH
+            {
+                return results;
+            }
+            previous_returned = returned;
+            fetch_limit = (fetch_limit * 2).min(MAX_FILTERED_FETCH);
+        }
+    }
+
+    fn recent_entries<F>(&self, is_cancelled: &F) -> Vec<RecentEntry>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
             return Vec::new();
         }
+        if let Ok(guard) = self.recent_cache.lock()
+            && let Some((cached_at, entries)) = guard.as_ref()
+            && cached_at.elapsed() < RECENT_CACHE_TTL
+        {
+            return entries.clone();
+        }
 
-        let scope_lower = scope.map(|s| normalize_dir_prefix(&s.to_string_lossy()));
-        hits.into_iter()
-            .filter(|h| matches_scope_and_filter(h, scope_lower.as_deref(), filter))
-            .take(MAX_RESULTS)
+        let Some(user_dirs) = UserDirs::new() else {
+            return Vec::new();
+        };
+        let folders = [
+            user_dirs.desktop_dir(),
+            user_dirs.download_dir(),
+            user_dirs.document_dir(),
+        ];
+        let mut recent = Vec::new();
+        for maybe_dir in folders.into_iter().flatten() {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let Ok(entries) = std::fs::read_dir(maybe_dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(RECENT_SCAN_PER_FOLDER) {
+                if is_cancelled() {
+                    return Vec::new();
+                }
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let ext_lower = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                recent.push(RecentEntry {
+                    modified: meta.modified().unwrap_or(UNIX_EPOCH),
+                    path,
+                    is_dir: meta.is_dir(),
+                    ext_lower,
+                });
+            }
+        }
+        recent.sort_by_key(|entry| Reverse(entry.modified));
+        if is_cancelled() {
+            return Vec::new();
+        }
+        if let Ok(mut guard) = self.recent_cache.lock() {
+            *guard = Some((Instant::now(), recent.clone()));
+        }
+        recent
+    }
+
+    fn build_files_empty_state<F>(&self, filter: FileFilter, is_cancelled: F) -> Vec<ResultItem>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        let Some(user_dirs) = UserDirs::new() else {
+            return items;
+        };
+
+        let quick_folders: [(&str, Option<&Path>); 4] = [
+            ("Desktop", user_dirs.desktop_dir()),
+            ("Downloads", user_dirs.download_dir()),
+            ("Documents", user_dirs.document_dir()),
+            ("Home", Some(user_dirs.home_dir())),
+        ];
+
+        if filter == FileFilter::All || filter == FileFilter::Folders {
+            for (idx, (label, maybe_dir)) in quick_folders.iter().enumerate() {
+                if is_cancelled() {
+                    return Vec::new();
+                }
+                if let Some(dir) = maybe_dir
+                    && dir.is_dir()
+                {
+                    let path_str = dir.to_string_lossy().to_string();
+                    items.push(ResultItem {
+                        id: format!("file:{path_str}"),
+                        provider_id: "files",
+                        title: (*label).to_string(),
+                        subtitle: shorten_home_path(&path_str),
+                        badge: "Folder".into(),
+                        icon: IconSource::ShellPath(path_str),
+                        score: 1_500 - (idx as i64 * 10),
+                        preview: PreviewContent::None,
+                        actions: folder_actions(false),
+                        keywords: vec![label.to_lowercase(), "folder".into()],
+                    });
+                }
+            }
+        }
+
+        let recent = self.recent_entries(&is_cancelled);
+        if is_cancelled() {
+            return Vec::new();
+        }
+        for (idx, entry) in recent
+            .into_iter()
+            .filter(|entry| filter.matches(entry.is_dir, entry.ext_lower.as_deref()))
+            .take(MAX_RECENT_FILES)
             .enumerate()
-            .map(|(i, h)| file_hit_to_result(h, i, false))
-            .collect()
+        {
+            let name = entry
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let hit = FileHit {
+                name,
+                path: entry.path.to_string_lossy().to_string(),
+                is_dir: entry.is_dir,
+                score: 0,
+            };
+            items.push(file_hit_to_result(hit, idx + 10, false));
+        }
+        items
     }
 }
 
@@ -304,88 +473,21 @@ fn normalize_dir_prefix(dir: &str) -> String {
     s
 }
 
-fn build_files_empty_state(filter: FileFilter) -> Vec<ResultItem> {
-    let mut items = Vec::new();
-    let Some(user_dirs) = UserDirs::new() else {
-        return items;
-    };
-
-    let quick_folders: [(&str, Option<&Path>); 4] = [
-        ("Desktop", user_dirs.desktop_dir()),
-        ("Downloads", user_dirs.download_dir()),
-        ("Documents", user_dirs.document_dir()),
-        ("Home", Some(user_dirs.home_dir())),
-    ];
-
-    if filter == FileFilter::All || filter == FileFilter::Folders {
-        for (idx, (label, maybe_dir)) in quick_folders.iter().enumerate() {
-            if let Some(dir) = maybe_dir
-                && dir.is_dir()
-            {
-                let path_str = dir.to_string_lossy().to_string();
-                items.push(ResultItem {
-                    id: format!("file:{path_str}"),
-                    provider_id: "files",
-                    title: (*label).to_string(),
-                    subtitle: shorten_home_path(&path_str),
-                    badge: "Folder".into(),
-                    icon: IconSource::ShellPath(path_str),
-                    score: 1_500 - (idx as i64 * 10),
-                    preview: PreviewContent::None,
-                    actions: folder_actions(false),
-                    keywords: vec![label.to_lowercase(), "folder".into()],
-                });
-            }
-        }
+fn list_directory_items<F>(dir: &Path, filter: FileFilter, is_cancelled: F) -> Vec<ResultItem>
+where
+    F: Fn() -> bool,
+{
+    if is_cancelled() {
+        return Vec::new();
     }
-
-    let mut recent: Vec<(SystemTime, PathBuf, bool)> = Vec::new();
-    for (_, maybe_dir) in &quick_folders[..3] {
-        let Some(dir) = maybe_dir else { continue };
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        for entry in entries.flatten().take(120) {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            let is_dir = meta.is_dir();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            if !filter.matches(is_dir, ext.as_deref()) {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            recent.push((mtime, path, is_dir));
-        }
-    }
-    recent.sort_by_key(|item| std::cmp::Reverse(item.0));
-    for (idx, (_, path, is_dir)) in recent.into_iter().take(MAX_RECENT_FILES).enumerate() {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        let hit = FileHit {
-            name,
-            path: path.to_string_lossy().to_string(),
-            is_dir,
-            score: 0,
-        };
-        items.push(file_hit_to_result(hit, idx + 10, false));
-    }
-    items
-}
-
-fn list_directory_items(dir: &Path, filter: FileFilter) -> Vec<ResultItem> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut rows: Vec<(bool, String, PathBuf)> = Vec::new();
+    let mut rows: Vec<(bool, String, String, PathBuf)> = Vec::with_capacity(MAX_RESULTS + 1);
     for entry in entries.flatten() {
+        if is_cancelled() {
+            return Vec::new();
+        }
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -396,13 +498,20 @@ fn list_directory_items(dir: &Path, filter: FileFilter) -> Vec<ResultItem> {
         if !filter.matches(is_dir, ext.as_deref()) {
             continue;
         }
-        rows.push((is_dir, name.to_string(), path));
+        rows.push((is_dir, name.to_lowercase(), name.to_string(), path));
+        if rows.len() > MAX_RESULTS {
+            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            rows.truncate(MAX_RESULTS);
+        }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    if is_cancelled() {
+        return Vec::new();
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     rows.into_iter()
         .take(MAX_RESULTS)
         .enumerate()
-        .map(|(i, (is_dir, name, path))| {
+        .map(|(i, (is_dir, _, name, path))| {
             file_hit_to_result(
                 FileHit { name, path: path.to_string_lossy().to_string(), is_dir, score: 0 },
                 i,
@@ -635,6 +744,23 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::core::types::SearchPrefs;
+
+    #[test]
+    fn shorten_home_path_handles_non_ascii_without_panicking() {
+        for path in [r"C:\Users\日本語\Documents\report.txt", r"C:\Users\日本語"] {
+            assert!(!shorten_home_path(path).is_empty());
+        }
+
+        if let Some(user_dirs) = UserDirs::new() {
+            let home = user_dirs.home_dir().to_string_lossy();
+            let home_trim = home.trim_end_matches('\\');
+            if !home_trim.is_empty() {
+                let boundary_path =
+                    format!("{}日\\file.txt", "a".repeat(home_trim.len() - 1));
+                assert_eq!(shorten_home_path(&boundary_path), boundary_path.as_str());
+            }
+        }
+    }
 
     #[test]
     fn provider_queries_native_index_filters_scopes_and_resolves_lazy_preview() {

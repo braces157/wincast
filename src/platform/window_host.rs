@@ -24,10 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, SW_HIDE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, w};
 
@@ -79,7 +79,7 @@ pub enum BackdropMode {
 
 pub struct WindowHost {
     launcher_hwnd: AtomicIsize,
-    previous_hwnd: AtomicIsize,
+    previous_hwnd: Mutex<Option<(isize, u32, u32)>>,
     active_monitor: AtomicIsize,
     current_dpi: AtomicU32,
     logical_open: AtomicBool,
@@ -97,7 +97,7 @@ impl WindowHost {
     pub fn new(launcher_hwnd: isize) -> Self {
         Self {
             launcher_hwnd: AtomicIsize::new(launcher_hwnd),
-            previous_hwnd: AtomicIsize::new(0),
+            previous_hwnd: Mutex::new(None),
             active_monitor: AtomicIsize::new(0),
             current_dpi: AtomicU32::new(0),
             logical_open: AtomicBool::new(false),
@@ -139,7 +139,34 @@ impl WindowHost {
     }
 
     pub fn previous_hwnd(&self) -> isize {
-        self.previous_hwnd.load(Ordering::SeqCst)
+        let Ok(mut guard) = self.previous_hwnd.lock() else {
+            return 0;
+        };
+        let Some((hwnd_raw, pid, tid)) = *guard else {
+            return 0;
+        };
+        if hwnd_raw == 0 {
+            *guard = None;
+            return 0;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        // SAFETY: `IsWindow` validates the handle; `GetWindowThreadProcessId` writes the PID
+        // and returns the owning thread ID.
+        let valid = unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                false
+            } else {
+                let mut current_pid = 0u32;
+                let current_tid = GetWindowThreadProcessId(hwnd, Some(&mut current_pid));
+                current_pid == pid && current_tid == tid
+            }
+        };
+        if valid {
+            hwnd_raw
+        } else {
+            *guard = None;
+            0
+        }
     }
 
     pub fn active_monitor(&self) -> isize {
@@ -227,9 +254,9 @@ impl WindowHost {
     pub fn should_hide_on_blur(&self) -> bool {
         self.is_logical_open()
             && self.is_visible()
-            && self.has_received_focus_since_show()
             && !self.recently_shown()
             && !self.is_blur_hide_paused()
+            && self.has_received_focus_since_show()
     }
 
     pub fn set_launcher_size(&self, w: i32, h: i32) {
@@ -298,12 +325,31 @@ impl WindowHost {
         guard.is_some_and(|t| t.elapsed() < SHOW_BLUR_GRACE)
     }
 
+    fn remember_previous_window(&self, hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        // SAFETY: `GetWindowThreadProcessId` writes the PID and returns the owning thread ID.
+        let (pid, tid) = unsafe {
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            (pid, tid)
+        };
+        if pid == 0 || tid == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.previous_hwnd.lock() {
+            *guard = Some((hwnd_raw, pid, tid));
+        }
+    }
+
     pub fn snapshot_previous_window(&self) -> isize {
         let launcher = self.launcher_hwnd();
         let fg = unsafe { GetForegroundWindow() };
         let fg_raw = fg.0 as isize;
         if fg_raw != 0 && fg_raw != launcher && !is_shell_or_cloaked(fg) {
-            self.previous_hwnd.store(fg_raw, Ordering::SeqCst);
+            self.remember_previous_window(fg_raw);
             return fg_raw;
         }
         self.previous_hwnd()
@@ -319,7 +365,7 @@ impl WindowHost {
         let fg_raw = fg.0 as isize;
         let has_real_fg = fg_raw != 0 && fg_raw != hwnd_raw && !is_shell_or_cloaked(fg);
         if has_real_fg {
-            self.previous_hwnd.store(fg_raw, Ordering::SeqCst);
+            self.remember_previous_window(fg_raw);
         }
 
         let hmon = select_target_monitor(self.monitor_target(), fg, has_real_fg);
