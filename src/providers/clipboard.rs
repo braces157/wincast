@@ -73,9 +73,12 @@ impl Provider for ClipboardProvider {
             let limit = if active_filter == ClipboardFilter::All {
                 UNFILTERED_QUERY_LIMIT
             } else {
-                // Retention applies only to unpinned entries. Include the pins sorted ahead of them.
-                let pinned = storage.clipboard_counts().map_or(0, |(_, pinned)| pinned);
-                storage.clipboard_limit().saturating_add(pinned)
+                // Include all currently retained rows so recently unpinned entries
+                // remain visible under category filters until pruned.
+                storage
+                    .clipboard_counts()
+                    .map_or(storage.clipboard_limit(), |(total, _)| total)
+                    .max(storage.clipboard_limit())
             };
             storage
                 .search_clipboard_summaries(&search_term, limit)

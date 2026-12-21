@@ -103,12 +103,23 @@ pub fn copy_image_to_clipboard(png_path: &Path, ignore_monitor: bool) -> Result<
     let png_bytes =
         std::fs::read(png_path).with_context(|| format!("read image {}", png_path.display()))?;
     let mut formats = Vec::new();
+    let mut first_err = None;
     let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     if png_fmt != 0 {
-        formats.push(ClipboardPayload::prepare(png_fmt, &png_bytes)?);
+        match ClipboardPayload::prepare(png_fmt, &png_bytes) {
+            Ok(payload) => formats.push(payload),
+            Err(err) => first_err = Some(err),
+        }
     }
     if let Ok(dib) = png_bytes_to_dibv5(&png_bytes) {
-        formats.push(ClipboardPayload::prepare(CF_DIBV5.0.into(), &dib)?);
+        match ClipboardPayload::prepare(CF_DIBV5.0.into(), &dib) {
+            Ok(payload) => formats.push(payload),
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    if formats.is_empty() {
+        return Err(first_err.unwrap_or_else(|| anyhow!("no clipboard image format prepared")));
     }
     write_clipboard(formats, ignore_monitor)
 }

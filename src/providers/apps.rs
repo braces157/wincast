@@ -6,7 +6,7 @@ use std::time::Duration;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use anyhow::{Result, anyhow};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
@@ -17,9 +17,10 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsIconic, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
 
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
@@ -409,7 +410,7 @@ fn find_window_for_app(target: &AppLaunchTarget) -> Option<HWND> {
         }
         AppLaunchTarget::AppsFolderAumid(id) => windows
             .iter()
-            .find(|w| process_app_id(w.pid).as_ref() == Some(id))?,
+            .find(|w| window_matches_aumid(HWND(w.hwnd as *mut _), w.pid, id))?,
     };
     Some(HWND(window.hwnd as *mut _))
 }
@@ -433,6 +434,21 @@ fn executable_path(path: &Path) -> Option<String> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
         persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        // Shortcuts with arguments (e.g. browser profiles or --app PWAs) share an
+        // executable; don't collapse them onto an arbitrary running window.
+        let mut args_buf = [0u16; 512];
+        if link.GetArguments(&mut args_buf).is_ok() {
+            let args_len = args_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(args_buf.len());
+            if args_buf[..args_len]
+                .iter()
+                .any(|&c| !char::from_u32(u32::from(c)).is_some_and(char::is_whitespace))
+            {
+                return None;
+            }
+        }
         let mut buf = [0u16; 1024];
         link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
         let len = buf.iter().position(|&c| c == 0)?;
@@ -442,6 +458,53 @@ fn executable_path(path: &Path) -> Option<String> {
         unsafe { CoUninitialize() };
     }
     resolved.filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
+}
+
+fn window_matches_aumid(hwnd: HWND, owner_pid: u32, expected_aumid: &str) -> bool {
+    if process_app_id(owner_pid).as_deref() == Some(expected_aumid) {
+        return true;
+    }
+    hosted_uwp_pid(hwnd, owner_pid)
+        .and_then(process_app_id)
+        .as_deref()
+        == Some(expected_aumid)
+}
+
+fn hosted_uwp_pid(hwnd: HWND, owner_pid: u32) -> Option<u32> {
+    struct Search {
+        owner_pid: u32,
+        hosted_pid: Option<u32>,
+    }
+    unsafe extern "system" fn enum_child(child: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `Search` on `hosted_uwp_pid`'s stack for the duration of `EnumChildWindows`.
+        let state = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+        if pid == 0 || pid == state.owner_pid {
+            return BOOL(1);
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(child, &mut class) };
+        if len > 0
+            && String::from_utf16_lossy(&class[..len as usize]) == "Windows.UI.Core.CoreWindow"
+        {
+            state.hosted_pid = Some(pid);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        owner_pid,
+        hosted_pid: None,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(enum_child),
+            LPARAM((&mut search as *mut Search) as isize),
+        );
+    }
+    search.hosted_pid
 }
 
 fn process_app_id(pid: u32) -> Option<String> {
