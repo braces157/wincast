@@ -96,7 +96,7 @@ fn dibv5_decodes_to_valid_png() {
     }
     .to_vec();
     dib.extend_from_slice(&[30, 20, 10, 255]);
-    let (png_bytes, w, h) = dibv5_to_png(&dib).unwrap();
+    let (png_bytes, w, h) = dib_to_png(&dib).unwrap();
     assert_eq!((w, h), (1, 1));
     assert!(png_bytes.starts_with(b"\x89PNG"));
 }
@@ -128,7 +128,7 @@ fn dibv5_honors_bitfields_masks_and_forces_opaque_without_alpha_mask() {
         dib
     };
     let decode_pixel = |dib: &[u8]| -> Vec<u8> {
-        let (png_bytes, w, h) = dibv5_to_png(dib).unwrap();
+        let (png_bytes, w, h) = dib_to_png(dib).unwrap();
         assert_eq!((w, h), (1, 1));
         let mut reader = png::Decoder::new(&png_bytes[..]).read_info().unwrap();
         let mut buf = vec![0u8; reader.output_buffer_size()];
