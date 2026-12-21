@@ -22,8 +22,8 @@ use crate::indexer::FileIndexManager;
 use crate::indexer::arena::FileHit;
 use crate::indexer::service::launch_elevated_service_action;
 use crate::platform::launch::{
-    LaunchOptions, follow_external_launch_onto_monitor, open_on_monitor, shell_execute_on_monitor,
-    snapshot_before_external_launch,
+    LaunchOptions, executable_on_path, follow_external_launch_onto_monitor, open_on_monitor,
+    shell_execute_on_monitor, snapshot_before_external_launch,
 };
 use crate::providers::Provider;
 
@@ -697,18 +697,20 @@ fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
 
 fn open_terminal_in_dir(dir: &Path, target_monitor: isize) -> Result<()> {
     let dir_str = dir.to_string_lossy().to_string();
-    let wt_args = format!("-d \"{dir_str}\"");
-    if shell_execute_on_monitor(LaunchOptions {
-        verb: "open",
-        file: "wt.exe",
-        args: Some(&wt_args),
-        dir: Some(&dir_str),
-        target_monitor,
-        follow_new_window: true,
-    })
-    .is_ok()
-    {
-        return Ok(());
+    if executable_on_path("wt.exe") {
+        let wt_args = format!("-d \"{dir_str}\"");
+        if shell_execute_on_monitor(LaunchOptions {
+            verb: "open",
+            file: "wt.exe",
+            args: Some(&wt_args),
+            dir: Some(&dir_str),
+            target_monitor,
+            follow_new_window: true,
+        })
+        .is_ok()
+        {
+            return Ok(());
+        }
     }
     shell_execute_on_monitor(LaunchOptions {
         verb: "open",
