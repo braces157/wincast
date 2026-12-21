@@ -14,7 +14,7 @@ pub mod ui_bridge;
 mod callbacks;
 #[path = "main/runtime.rs"]
 mod runtime;
-#[cfg(test)]
+#[cfg(all(test, feature = "software-renderer"))]
 #[path = "main/visual_snapshots.rs"]
 mod visual_snapshots;
 #[path = "main/window.rs"]

@@ -4,7 +4,7 @@ mod icons;
 mod navigation;
 mod platform_events;
 mod query;
-#[cfg(test)]
+#[cfg(all(test, feature = "software-renderer"))]
 mod tests;
 
 use crate::core::engine::{QueryWorker, SearchEngine};
