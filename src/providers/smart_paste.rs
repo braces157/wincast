@@ -548,16 +548,46 @@ fn preview_text(text: &str) -> String {
     out
 }
 
+#[derive(Clone)]
+enum SourceSnapshot {
+    Empty,
+    Oversized { prefix: Arc<str> },
+    Ready { text: Arc<str> },
+}
+
+impl SourceSnapshot {
+    fn capture(raw: &str) -> Self {
+        let (text, truncated) = clip_utf8_prefix(raw.trim(), MAX_SMART_PASTE_SOURCE_BYTES);
+        if truncated {
+            Self::Oversized {
+                prefix: text.into(),
+            }
+        } else if text.is_empty() {
+            Self::Empty
+        } else {
+            Self::Ready { text: text.into() }
+        }
+    }
+
+    fn preview_source(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Oversized { prefix } => prefix,
+            Self::Ready { text } => text,
+        }
+    }
+}
+
 pub struct SmartPasteProvider {
     ai_config: Arc<RwLock<AiConfig>>,
-    last_source: RwLock<String>,
+    last_source: RwLock<Option<(u64, SourceSnapshot)>>,
 }
 
 impl SmartPasteProvider {
     pub fn new(ai_config: Arc<RwLock<AiConfig>>) -> Self {
         Self {
             ai_config,
-            last_source: RwLock::new(String::new()),
+            last_source: RwLock::new(None),
         }
     }
 
@@ -568,81 +598,43 @@ impl SmartPasteProvider {
             .clone()
     }
 
-    fn resolve_source_for_query(
+    fn query_with_clipboard(
         &self,
-        query: &str,
-        clipboard_enabled: bool,
-    ) -> (String, bool, bool) {
-        let trimmed = query.trim();
-        if !trimmed.is_empty() {
-            let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
-            return (clipped.to_string(), false, truncated);
-        }
-        if !clipboard_enabled {
-            return (String::new(), true, false);
-        }
-        let raw = crate::platform::paste::read_clipboard_text().unwrap_or_default();
-        let trimmed = raw.trim();
-        let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
-        (clipped.to_string(), true, truncated)
-    }
-
-    fn resolve_source_for_exec(&self, env: &ExecEnv) -> (String, bool) {
-        if let Ok(guard) = self.last_source.read() {
-            let trimmed = guard.trim();
-            if !trimmed.is_empty() {
-                let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
-                return (clipped.to_string(), truncated);
-            }
-        }
-        if let Some(text) = env.clipboard_text.as_deref() {
-            let trimmed = text.trim();
-            let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
-            return (clipped.to_string(), truncated);
-        }
-        let text = crate::platform::paste::read_clipboard_text().unwrap_or_default();
-        let trimmed = text.trim();
-        let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
-        (clipped.to_string(), truncated)
-    }
-}
-
-impl Provider for SmartPasteProvider {
-    fn id(&self) -> &'static str {
-        "smart_paste"
-    }
-
-    fn prefix(&self) -> Option<&'static str> {
-        Some("sp ")
-    }
-
-    fn supports_mode(&self, mode: &ViewMode) -> bool {
-        matches!(mode, ViewMode::SmartPaste)
-    }
-
-    fn query(&self, ctx: &QueryContext) -> Vec<ResultItem> {
-        if ctx.is_cancelled() {
+        ctx: &QueryContext,
+        read: impl FnOnce() -> Option<String>,
+    ) -> Vec<ResultItem> {
+        if !self.supports_mode(&ctx.mode) || ctx.is_cancelled() {
             return Vec::new();
         }
-        if !matches!(ctx.mode, ViewMode::SmartPaste) {
+        let from_clipboard = ctx.query.trim().is_empty();
+        let snapshot = if !from_clipboard {
+            SourceSnapshot::capture(&ctx.query)
+        } else if ctx.prefs.clipboard_enabled {
+            SourceSnapshot::capture(&read().unwrap_or_default())
+        } else {
+            SourceSnapshot::Empty
+        };
+        let items = self.build_catalog(&snapshot, from_clipboard);
+        let mut last = self.last_source.write().unwrap_or_else(|e| e.into_inner());
+        if ctx.is_cancelled()
+            || last
+                .as_ref()
+                .is_some_and(|(generation, _)| *generation > ctx.generation)
+        {
             return Vec::new();
         }
+        *last = Some((ctx.generation, snapshot));
+        items
+    }
 
-        let (source, from_clipboard, source_truncated) =
-            self.resolve_source_for_query(&ctx.query, ctx.prefs.clipboard_enabled);
-        if let Ok(mut guard) = self.last_source.write() {
-            if source_truncated {
-                guard.clear();
-            } else {
-                *guard = source.clone();
-            }
-        }
-
-        let script = detect_script(&source);
-        let cleaned_url = strip_tracking_params(&source);
+    fn build_catalog(&self, snapshot: &SourceSnapshot, from_clipboard: bool) -> Vec<ResultItem> {
+        let source = snapshot.preview_source();
+        let source_truncated = matches!(snapshot, SourceSnapshot::Oversized { .. });
+        let script = detect_script(source);
+        let cleaned_url = strip_tracking_params(source);
         let source_line_count = source.lines().count();
         let is_multiline = source_line_count > 1;
-        let cleaned_text = clean_plain_text(&source);
+        let cleaned_text = clean_plain_text(source);
         let has_messy_ws = source != cleaned_text;
         let is_foreign = script.is_likely_non_english();
         let source_chars = source.chars().count();
@@ -665,12 +657,12 @@ impl Provider for SmartPasteProvider {
         let source_preview = if source.is_empty() {
             source_tag.clone()
         } else {
-            preview_text(&source)
+            preview_text(source)
         };
 
         let translate_too_long = source_chars > MAX_TRANSLATE_CHARS;
         let cached_tr = (!source.is_empty() && !translate_too_long)
-            .then(|| lookup_cached_translation(&source, "en"))
+            .then(|| lookup_cached_translation(source, "en"))
             .flatten();
 
         let (s_tr_fast, s_tr_ai, s_clean, s_single, s_grammar, s_sum) = if is_foreign {
@@ -902,19 +894,50 @@ impl Provider for SmartPasteProvider {
 
         items
     }
+}
+
+impl Provider for SmartPasteProvider {
+    fn id(&self) -> &'static str {
+        "smart_paste"
+    }
+
+    fn prefix(&self) -> Option<&'static str> {
+        Some("sp ")
+    }
+
+    fn supports_mode(&self, mode: &ViewMode) -> bool {
+        matches!(mode, ViewMode::SmartPaste)
+    }
+
+    fn query(&self, ctx: &QueryContext) -> Vec<ResultItem> {
+        self.query_with_clipboard(ctx, crate::platform::paste::read_clipboard_text)
+    }
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
-        let (source, source_truncated) = self.resolve_source_for_exec(env);
-        if source_truncated {
-            return Err(anyhow!(
-                "Text exceeds the 256 KiB Smart Paste limit; shorten it or use Clean Plain Text from Clipboard History"
-            ));
-        }
-        if source.is_empty() {
-            return Ok(ExecOutcome::Toast(
-                "Nothing to transform — paste text or copy something first".into(),
-            ));
-        }
+        // Direct callers may provide an explicit source before the first query.
+        // Once queried, even an empty or oversized snapshot is authoritative.
+        let snapshot = self
+            .last_source
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, source)| source.clone())
+            .unwrap_or_else(|| {
+                SourceSnapshot::capture(env.clipboard_text.as_deref().unwrap_or_default())
+            });
+        let source = match snapshot {
+            SourceSnapshot::Empty => {
+                return Ok(ExecOutcome::Toast(
+                    "Nothing to transform — paste text or copy something first".into(),
+                ));
+            }
+            SourceSnapshot::Oversized { .. } => {
+                return Err(anyhow!(
+                    "Text exceeds the 256 KiB Smart Paste limit; shorten it or use Clean Plain Text from Clipboard History"
+                ));
+            }
+            SourceSnapshot::Ready { text } => text,
+        };
 
         let transformed = match item_id {
             ITEM_TRANSLATE_FAST => match translate_to_english_cached(&source) {
@@ -940,7 +963,7 @@ impl Provider for SmartPasteProvider {
             }
             ITEM_CLEAN_TEXT => clean_plain_text(&source),
             ITEM_SINGLE_LINE => join_single_line(&source),
-            ITEM_CLEAN_URL => strip_tracking_params(&source).unwrap_or(source),
+            ITEM_CLEAN_URL => strip_tracking_params(&source).unwrap_or_else(|| source.to_string()),
             ITEM_FIX_GRAMMAR => {
                 let cfg = self.current_ai_config();
                 run_ai_transform_blocking(
@@ -1245,6 +1268,70 @@ mod tests {
         assert!(
             matches!(provider.execute(ITEM_TRANSLATE_FAST,"paste",&environment()).unwrap(),
             ExecOutcome::PasteText(out) if out == preview)
+        );
+    }
+
+    #[test]
+    fn empty_and_oversized_queries_never_execute_unrelated_clipboard_text() {
+        let provider = provider();
+        let mut env = environment();
+        env.clipboard_text = Some("unrelated".into());
+        provider.query_with_clipboard(&context("typed", 1), || {
+            panic!("typed query read clipboard")
+        });
+        provider.query_with_clipboard(&context("", 2), || panic!("disabled clipboard read"));
+        assert!(matches!(
+            provider.execute(ITEM_CLEAN_TEXT, "paste", &env).unwrap(),
+            ExecOutcome::Toast(_)
+        ));
+        let large = "a".repeat(MAX_SMART_PASTE_SOURCE_BYTES + 1);
+        provider.query_with_clipboard(&context(&large, 3), || {
+            panic!("oversized query read clipboard")
+        });
+        assert!(
+            provider
+                .execute(ITEM_CLEAN_TEXT, "paste", &env)
+                .unwrap_err()
+                .to_string()
+                .contains("256 KiB")
+        );
+        let mut ctx = context("", 4);
+        ctx.prefs.clipboard_enabled = true;
+        let items = provider.query_with_clipboard(&ctx, || Some("captured".into()));
+        let (preview, meta) = fast_preview(&items);
+        assert_eq!(preview, "captured");
+        assert!(!meta.iter().any(|r| r.value.contains("Translating")));
+        assert!(
+            matches!(provider.execute(ITEM_CLEAN_TEXT, "paste", &env).unwrap(), ExecOutcome::PasteText(text) if text == "captured")
+        );
+        provider.query_with_clipboard(&ctx, || Some(large));
+        assert!(provider.execute(ITEM_CLEAN_TEXT, "paste", &env).is_err());
+    }
+
+    #[test]
+    fn late_clipboard_read_cannot_replace_newer_generation() {
+        let provider = provider();
+        let mut old = context("", 1);
+        old.prefs.clipboard_enabled = true;
+        let (started, wait_started) = mpsc::channel();
+        let (finish, wait_finish) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let provider = &provider;
+            let pending = scope.spawn(move || {
+                provider.query_with_clipboard(&old, || {
+                    started.send(()).unwrap();
+                    wait_finish.recv().unwrap();
+                    Some("stale".into())
+                })
+            });
+            wait_started.recv().unwrap();
+            provider.query(&context("latest", 2));
+            finish.send(()).unwrap();
+            assert!(pending.join().unwrap().is_empty());
+        });
+        assert!(
+            matches!(provider.execute(ITEM_CLEAN_TEXT, "paste", &environment()).unwrap(),
+            ExecOutcome::PasteText(text) if text == "latest")
         );
     }
 }
