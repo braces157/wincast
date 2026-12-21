@@ -74,6 +74,13 @@ pub struct ClipboardRuntime {
 }
 
 impl SharedRuntime {
+    pub(crate) fn settings_snapshot(&self) -> AppSettings {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn update_capture(
         &self,
         change: impl FnOnce(ClipboardCapture) -> ClipboardCapture,
@@ -477,7 +484,7 @@ pub fn sync_window_geometry_with_settings(
 }
 
 pub fn sync_window_geometry_for_window(rt: &Arc<SharedRuntime>, win: &AppWindow) {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+    let settings = rt.settings_snapshot();
     sync_window_geometry_with_settings(rt, win, &settings);
 }
 
@@ -654,24 +661,26 @@ pub fn apply_query_response(
     let expected_gen = resp.generation;
     let pending: Vec<PendingIconJob>;
     {
-        let mut st = ui.borrow_mut();
+        let st = ui.borrow();
         if !st.accept_responses || resp.generation < st.current_gen {
             return;
         }
-        st.results = resp.results;
-        st.selected_index = 0;
-
-        let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+        drop(st);
+        let settings = rt.settings_snapshot();
         if settings.simple_mode
             && resp.mode.is_root()
             && resp.is_empty_query
             && win.get_query().is_empty()
         {
-            st.results.clear();
-            st.selected_index = 0;
-            st.all_actions.clear();
-            st.result_model.set_vec(Vec::new());
-            win.set_results(ModelRc::from(st.result_model.clone()));
+            let model = {
+                let mut st = ui.borrow_mut();
+                st.results.clear();
+                st.selected_index = 0;
+                st.all_actions.clear();
+                st.result_model.clone()
+            };
+            model.set_vec(Vec::new());
+            win.set_results(ModelRc::from(model));
             win.set_selected_index(0);
             win.set_is_loading(false);
             win.set_mode_label(SharedString::from(resp.mode.label()));
@@ -682,7 +691,6 @@ pub fn apply_query_response(
             win.set_actions(ModelRc::default());
             win.set_primary_action_label(SharedString::from("Open"));
             clear_inspector_ui(&win);
-            drop(st);
             sync_window_geometry_with_settings(rt, &win, &settings);
             return;
         }
@@ -690,11 +698,11 @@ pub fn apply_query_response(
         let row_icon_px = physical_icon_px(if settings.compact_density { 24.0 } else { 28.0 }, dpr);
         let row_thumb_px =
             physical_icon_px(if settings.compact_density { 20.0 } else { 24.0 }, dpr);
-        let mut rows = Vec::with_capacity(st.results.len());
+        let mut rows = Vec::with_capacity(resp.results.len());
         let mut icon_jobs = Vec::new();
         let mut last_sec = "";
         let mut section_count_before: i32 = 0;
-        for (idx, item) in st.results.iter().enumerate() {
+        for (idx, item) in resp.results.iter().enumerate() {
             let (icon, has_icon, icon_text) = resolve_icon(
                 rt,
                 &item.icon,
@@ -761,8 +769,14 @@ pub fn apply_query_response(
             }
         }
         let result_count = rows.len();
-        st.result_model.set_vec(rows);
-        win.set_results(ModelRc::from(st.result_model.clone()));
+        let model = {
+            let mut st = ui.borrow_mut();
+            st.results = resp.results;
+            st.selected_index = 0;
+            st.result_model.clone()
+        };
+        model.set_vec(rows);
+        win.set_results(ModelRc::from(model));
         win.set_selected_index(0);
         win.set_is_loading(false);
         win.set_mode_label(SharedString::from(resp.mode.label()));
@@ -932,7 +946,7 @@ fn supports_pin_and_hotkey(item: &ResultItem) -> bool {
 }
 
 pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+    let settings = rt.settings_snapshot();
     let (mode, item_opt, resolved_actions) = {
         let mut st = ui.borrow_mut();
         let item_opt = st.results.get(st.selected_index).cloned();
@@ -1172,11 +1186,7 @@ pub fn execute_selected_action(
         (item, act)
     };
     if action_id == "toggle_favorite" {
-        let mut next = rt
-            .settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut next = rt.settings_snapshot();
         let added = next.toggle_favorite(&item.id);
         if let Err(err) = crate::settings_ui::persist_settings(rt, &next) {
             show_toast(ui, win_weak, &win, &format!("Save failed: {err}"), true);
@@ -1697,7 +1707,7 @@ pub fn handle_dispatch_key_chord(
     }
 
     let action = {
-        let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+        let settings = rt.settings_snapshot();
         let kb = &settings.keybinds;
         let settings_open = win.get_settings_open();
         let simple_collapsed = settings.simple_mode

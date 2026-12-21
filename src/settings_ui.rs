@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -123,11 +123,7 @@ fn has_api_key_for_provider(provider_str: &str) -> bool {
 }
 
 pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> UiSettingsState {
-    let settings = rt
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let settings = rt.settings_snapshot();
     let idx_summary = rt.file_index.status_summary();
     let disabled: HashSet<&str> = settings
         .disabled_providers
@@ -300,78 +296,109 @@ pub fn apply_settings_to_runtime(
 }
 
 pub fn resolve_item_title_and_kind(rt: &Arc<SharedRuntime>, id: &str) -> (String, String) {
-    if let Some(name) = rt.apps.find_name_by_id(id) {
-        return (name, "Application".into());
-    }
-    let known = match id {
-        "mode:clipboard" => Some(("Clipboard History", "Command")),
-        "mode:files" => Some(("Search Files", "Command")),
-        "mode:window_mgr" => Some(("Window Management", "Command")),
-        "mode:kill_process" => Some(("Kill Process", "Command")),
-        "mode:snippets" => Some(("Snippets", "Command")),
-        "mode:quicklinks" => Some(("Quicklinks", "Command")),
-        "mode:ai_chat" => Some(("Ask AI", "Command")),
-        "sys:settings" => Some(("Wincast Settings", "Command")),
-        "sys:lock" => Some(("Lock Screen", "System")),
-        "sys:sleep" => Some(("Sleep", "System")),
-        "sys:toggle_theme" => Some(("Toggle Dark / Light Mode", "System")),
-        "sys:media_play_pause" => Some(("Play / Pause Media", "System")),
-        "sys:media_next" => Some(("Next Track", "System")),
-        "sys:media_prev" => Some(("Previous Track", "System")),
-        "sys:volume_mute" => Some(("Mute / Unmute Volume", "System")),
-        "sys:task_manager" => Some(("Open Task Manager", "System")),
-        "wm:left_half" => Some(("Window: Left Half", "Window")),
-        "wm:right_half" => Some(("Window: Right Half", "Window")),
-        "wm:top_half" => Some(("Window: Top Half", "Window")),
-        "wm:bottom_half" => Some(("Window: Bottom Half", "Window")),
-        "wm:first_third" => Some(("Window: First Third", "Window")),
-        "wm:center_third" => Some(("Window: Center Third", "Window")),
-        "wm:last_third" => Some(("Window: Last Third", "Window")),
-        "wm:first_two_thirds" => Some(("Window: First Two Thirds", "Window")),
-        "wm:last_two_thirds" => Some(("Window: Last Two Thirds", "Window")),
-        "wm:center_70" => Some(("Window: Center (70%)", "Window")),
-        "wm:maximize" => Some(("Window: Maximize", "Window")),
-        "wm:next_monitor" => Some(("Window: Next Monitor", "Window")),
-        "wm:prev_monitor" => Some(("Window: Previous Monitor", "Window")),
-        "wm:next_desktop" => Some(("Desktop: Next Desktop", "Desktop")),
-        "wm:prev_desktop" => Some(("Desktop: Previous Desktop", "Desktop")),
-        "wm:new_desktop" => Some(("Desktop: New Desktop", "Desktop")),
-        "wm:close_desktop" => Some(("Desktop: Close Desktop", "Desktop")),
-        "wm:move_next_desktop" => Some(("Desktop: Move Window to Next", "Desktop")),
-        "wm:move_prev_desktop" => Some(("Desktop: Move Window to Previous", "Desktop")),
-        _ => None,
+    let (links, snippets) = {
+        let db = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            db.list_quicklinks().unwrap_or_default(),
+            db.list_snippets().unwrap_or_default(),
+        )
     };
-    if let Some((t, k)) = known {
-        return (t.to_string(), k.to_string());
-    }
-    if let Ok(storage) = rt.storage.lock() {
-        let ql_id = crate::providers::quicklinks::decode_quicklink_item_id(id).unwrap_or(id);
-        if let Ok(list) = storage.list_quicklinks()
-            && let Some(q) = list.into_iter().find(|q| q.id == ql_id)
-        {
-            return (q.name, "Quicklink".into());
+    LibraryNames::new(&links, &snippets).resolve(rt, id)
+}
+
+struct LibraryNames<'a> {
+    links: HashMap<&'a str, &'a str>,
+    snippets: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> LibraryNames<'a> {
+    fn new(links: &'a [Quicklink], snippets: &'a [Snippet]) -> Self {
+        Self {
+            links: links
+                .iter()
+                .map(|q| (q.id.as_str(), q.name.as_str()))
+                .collect(),
+            snippets: snippets
+                .iter()
+                .map(|s| (s.id.as_str(), s.name.as_str()))
+                .collect(),
         }
-        let sn_id = id.strip_prefix("snippet:").unwrap_or(id);
-        if let Ok(list) = storage.list_snippets()
-            && let Some(s) = list.into_iter().find(|s| s.id == sn_id)
-        {
-            return (s.name, "Snippet".into());
-        }
     }
-    (id.to_string(), "Item".into())
+
+    fn resolve(&self, rt: &SharedRuntime, id: &str) -> (String, String) {
+        if let Some(name) = rt.apps.find_name_by_id(id) {
+            return (name, "Application".into());
+        }
+        let known = match id {
+            "mode:clipboard" => Some(("Clipboard History", "Command")),
+            "mode:files" => Some(("Search Files", "Command")),
+            "mode:window_mgr" => Some(("Window Management", "Command")),
+            "mode:kill_process" => Some(("Kill Process", "Command")),
+            "mode:snippets" => Some(("Snippets", "Command")),
+            "mode:quicklinks" => Some(("Quicklinks", "Command")),
+            "mode:ai_chat" => Some(("Ask AI", "Command")),
+            "sys:settings" => Some(("Wincast Settings", "Command")),
+            "sys:lock" => Some(("Lock Screen", "System")),
+            "sys:sleep" => Some(("Sleep", "System")),
+            "sys:toggle_theme" => Some(("Toggle Dark / Light Mode", "System")),
+            "sys:media_play_pause" => Some(("Play / Pause Media", "System")),
+            "sys:media_next" => Some(("Next Track", "System")),
+            "sys:media_prev" => Some(("Previous Track", "System")),
+            "sys:volume_mute" => Some(("Mute / Unmute Volume", "System")),
+            "sys:task_manager" => Some(("Open Task Manager", "System")),
+            "wm:left_half" => Some(("Window: Left Half", "Window")),
+            "wm:right_half" => Some(("Window: Right Half", "Window")),
+            "wm:top_half" => Some(("Window: Top Half", "Window")),
+            "wm:bottom_half" => Some(("Window: Bottom Half", "Window")),
+            "wm:first_third" => Some(("Window: First Third", "Window")),
+            "wm:center_third" => Some(("Window: Center Third", "Window")),
+            "wm:last_third" => Some(("Window: Last Third", "Window")),
+            "wm:first_two_thirds" => Some(("Window: First Two Thirds", "Window")),
+            "wm:last_two_thirds" => Some(("Window: Last Two Thirds", "Window")),
+            "wm:center_70" => Some(("Window: Center (70%)", "Window")),
+            "wm:maximize" => Some(("Window: Maximize", "Window")),
+            "wm:next_monitor" => Some(("Window: Next Monitor", "Window")),
+            "wm:prev_monitor" => Some(("Window: Previous Monitor", "Window")),
+            "wm:next_desktop" => Some(("Desktop: Next Desktop", "Desktop")),
+            "wm:prev_desktop" => Some(("Desktop: Previous Desktop", "Desktop")),
+            "wm:new_desktop" => Some(("Desktop: New Desktop", "Desktop")),
+            "wm:close_desktop" => Some(("Desktop: Close Desktop", "Desktop")),
+            "wm:move_next_desktop" => Some(("Desktop: Move Window to Next", "Desktop")),
+            "wm:move_prev_desktop" => Some(("Desktop: Move Window to Previous", "Desktop")),
+            _ => None,
+        };
+        if let Some((t, k)) = known {
+            return (t.to_string(), k.to_string());
+        }
+        let link_id = crate::providers::quicklinks::decode_quicklink_item_id(id).unwrap_or(id);
+        if let Some(name) = self.links.get(link_id) {
+            return ((*name).into(), "Quicklink".into());
+        }
+        let snippet_id = id.strip_prefix("snippet:").unwrap_or(id);
+        if let Some(name) = self.snippets.get(snippet_id) {
+            return ((*name).into(), "Snippet".into());
+        }
+        (id.to_string(), "Item".into())
+    }
 }
 
 pub fn refresh_settings_lists(rt: &Arc<SharedRuntime>, win: &AppWindow) {
-    let settings = rt
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let settings = rt.settings_snapshot();
+    let (hotkeys, quicklinks, snippets) = {
+        let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            storage.list_hotkeys().unwrap_or_default(),
+            storage.list_quicklinks().unwrap_or_default(),
+            storage.list_snippets().unwrap_or_default(),
+        )
+    };
+
+    let names = LibraryNames::new(&quicklinks, &snippets);
     let fav_rows: Vec<UiFavoriteItem> = settings
         .favorites
         .iter()
         .map(|id| {
-            let (title, kind) = resolve_item_title_and_kind(rt, id);
+            let (title, kind) = names.resolve(rt, id);
             UiFavoriteItem {
                 id: SharedString::from(id.as_str()),
                 title: SharedString::from(title),
@@ -385,7 +412,7 @@ pub fn refresh_settings_lists(rt: &Arc<SharedRuntime>, win: &AppWindow) {
         .aliases
         .iter()
         .map(|(item_id, alias)| {
-            let (title, _) = resolve_item_title_and_kind(rt, item_id);
+            let (title, _) = names.resolve(rt, item_id);
             UiAliasItem {
                 item_id: SharedString::from(item_id.as_str()),
                 title: SharedString::from(title),
@@ -396,19 +423,10 @@ pub fn refresh_settings_lists(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     alias_rows.sort_by(|a, b| a.alias.as_str().cmp(b.alias.as_str()));
     win.set_settings_aliases(ModelRc::new(VecModel::from(alias_rows)));
 
-    let (hotkeys, quicklinks, snippets) = {
-        let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            storage.list_hotkeys().unwrap_or_default(),
-            storage.list_quicklinks().unwrap_or_default(),
-            storage.list_snippets().unwrap_or_default(),
-        )
-    };
-
     let hk_rows: Vec<UiGlobalHotkeyItem> = hotkeys
         .into_iter()
         .map(|b| {
-            let (title, _) = resolve_item_title_and_kind(rt, &b.target_id);
+            let (title, _) = names.resolve(rt, &b.target_id);
             UiGlobalHotkeyItem {
                 id: SharedString::from(b.id),
                 target_type: SharedString::from(b.target_type),
@@ -694,11 +712,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_changed(move |incoming| {
             let Some(win) = w.upgrade() else { return };
-            let prev = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let prev = rt.settings_snapshot();
             let (mut next, provider_changed) = general_settings(&prev, &incoming);
 
             let current_startup = is_launch_at_startup_enabled();
@@ -718,11 +732,7 @@ pub fn wire_settings_callbacks(
                 return;
             }
 
-            let saved_settings = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let saved_settings = rt.settings_snapshot();
             apply_settings_to_runtime(&rt, &win, &saved_settings, system_uses_dark_mode());
             if saved_settings.simple_mode != prev.simple_mode {
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
@@ -742,11 +752,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_toggle_clipboard_bump(move |enabled| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.clipboard_bump_on_paste = enabled;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -760,11 +766,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_clipboard_excluded_apps(move |raw| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.clipboard_excluded_apps = parse_excludes_input(raw.as_str());
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -781,11 +783,7 @@ pub fn wire_settings_callbacks(
         app.on_settings_set_clipboard_retention_days(move |days| {
             let Some(win) = w.upgrade() else { return };
             let clamped = days.max(0) as u32;
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.clipboard_retention_days = clamped;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -808,11 +806,7 @@ pub fn wire_settings_callbacks(
         app.on_settings_set_clipboard_max_image_mb(move |mb| {
             let Some(win) = w.upgrade() else { return };
             let clamped = mb.max(0) as u32;
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.clipboard_max_image_mb = clamped;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -886,11 +880,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_index_paths(move |roots_str, excludes_str| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.indexed_roots = parse_roots_input(roots_str.as_str());
             next.excluded_dirs = parse_excludes_input(excludes_str.as_str());
             if let Err(err) = persist_settings(&rt, &next) {
@@ -930,11 +920,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_ai_config(move |provider, model, base_url, system_prompt| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.ai_backend = provider_str_from_index(provider).into();
             next.ai_model = model.trim().to_string();
             next.ai_base_url = base_url.trim().to_string();
@@ -1061,11 +1047,7 @@ pub fn wire_settings_callbacks(
                     );
                     return;
                 };
-                let mut next = rt
-                    .settings
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let mut next = rt.settings_snapshot();
                 next.hotkey_label = display;
                 next.hotkey_modifiers = mods;
                 next.hotkey_vk = vk;
@@ -1150,11 +1132,7 @@ pub fn wire_settings_callbacks(
                 return;
             }
 
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             if !next.keybinds.set_by_id(id_str, chord.as_str()) {
                 flash_settings_status(
                     &ui,
@@ -1179,11 +1157,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_reset_keybind(move |id| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             if !next.keybinds.reset_by_id(id.as_str()) {
                 return;
             }
@@ -1211,11 +1185,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_remove_favorite(move |id| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.favorites.retain(|f| f != id.as_str());
             if persist_settings(&rt, &next).is_ok() {
                 rt.engine
@@ -1264,11 +1234,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_alias(move |item_id, alias| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.set_alias(item_id.as_str(), alias.as_str());
             if persist_settings(&rt, &next).is_ok() {
                 rt.engine.update_prefs(|p| p.aliases = next.aliases.clone());
@@ -1284,11 +1250,7 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_remove_alias(move |item_id| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut next = rt.settings_snapshot();
             next.remove_alias(item_id.as_str());
             if persist_settings(&rt, &next).is_ok() {
                 rt.engine.update_prefs(|p| p.aliases = next.aliases.clone());

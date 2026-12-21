@@ -403,3 +403,55 @@ fn failed_favorite_save_never_reports_success() {
         std::fs::remove_file(path).unwrap();
     });
 }
+
+#[test]
+fn settings_lists_resolve_library_names_for_hotkeys_aliases_and_favorites() {
+    with_window(|rt, _, win| {
+        let id = encode_quicklink_item_id("docs");
+        {
+            let db = rt.storage.lock().unwrap();
+            db.upsert_quicklink(&crate::core::types::Quicklink {
+                id: "docs".into(),
+                name: "Docs".into(),
+                keyword: "d".into(),
+                template: "https://example.test".into(),
+            })
+            .unwrap();
+            db.upsert_snippet(&crate::core::types::Snippet {
+                id: "sig".into(),
+                name: "Signature".into(),
+                keyword: "s".into(),
+                body: "Thanks".into(),
+            })
+            .unwrap();
+            db.upsert_hotkey(&crate::core::types::HotkeyBinding {
+                id: "100".into(),
+                target_type: "quicklink".into(),
+                target_id: "docs".into(),
+                modifiers: 1,
+                vk: 65,
+                display: "Alt+A".into(),
+            })
+            .unwrap();
+        }
+        rt.settings.write().unwrap().favorites.push(id);
+        rt.settings
+            .write()
+            .unwrap()
+            .aliases
+            .insert("snippet:sig".into(), "thank".into());
+        crate::settings_ui::refresh_settings_lists(rt, win);
+        assert_eq!(
+            win.get_settings_favorites().row_data(0).unwrap().title,
+            "Docs"
+        );
+        assert_eq!(
+            win.get_settings_aliases().row_data(0).unwrap().title,
+            "Signature"
+        );
+        assert_eq!(
+            win.get_settings_global_hotkeys().row_data(0).unwrap().title,
+            "Docs"
+        );
+    });
+}
