@@ -80,6 +80,7 @@ const WIN_START_MASK_VK: u16 = 0xE8;
 // Distinct from 0 and MotionWM's MASK_TAG / RELEASE_TAG so hooks ignore only their own injections.
 const WINCAST_INJECTED_TAG: usize = 0x5749_4E43;
 
+#[derive(Default)]
 struct LowLevelHotkeyState {
     hwnd: HWND,
     bindings: HashMap<i32, (u32, u32)>,
@@ -410,13 +411,12 @@ fn sync_low_level_hotkey_bindings(bindings: &HashMap<i32, (u32, u32)>) {
     });
 }
 
-fn accept_native_hotkey(id: i32) -> bool {
+fn accept_native_hotkey(id: i32, now: Instant) -> bool {
     LOW_LEVEL_HOTKEY_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(state) = guard.as_mut() else {
             return true;
         };
-        let now = Instant::now();
         if state
             .last_delivery
             .get(&id)
@@ -704,6 +704,7 @@ enum ClipboardImageJob {
     },
 }
 
+#[derive(Default)]
 struct ImageEncodeQueue {
     pending: Option<(u32, ClipboardImageJob)>,
     latest_seq: u32,
@@ -861,9 +862,30 @@ struct LoopState {
     formats: ClipFormats,
     registered_hotkeys: HashMap<i32, (u32, u32)>,
     current_toggle_hotkey: (u32, u32, String),
-    clipboard_paused: bool,
-    last_clipboard_seq: u32,
-    clipboard_retry_count: u8,
+    monitor: ClipboardMonitor,
+}
+
+struct ClipboardMonitor {
+    paused: bool,
+    last_seq: u32,
+    retries: u8,
+}
+
+impl ClipboardMonitor {
+    fn should_read(&self, seq: u32) -> bool {
+        !self.paused && (seq == 0 || seq != self.last_seq)
+    }
+    fn success(&mut self, seq: u32) {
+        self.last_seq = seq;
+        self.retries = 0;
+    }
+    fn retry(&mut self) -> bool {
+        if self.retries >= MAX_CLIPBOARD_RETRIES {
+            return false;
+        }
+        self.retries += 1;
+        true
+    }
 }
 
 fn should_accept_external_message(
@@ -985,9 +1007,11 @@ fn run_loop(
         formats: ClipFormats::register(),
         registered_hotkeys: HashMap::new(),
         current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
-        clipboard_paused: false,
-        last_clipboard_seq: unsafe { GetClipboardSequenceNumber() },
-        clipboard_retry_count: 0,
+        monitor: ClipboardMonitor {
+            paused: false,
+            last_seq: unsafe { GetClipboardSequenceNumber() },
+            retries: 0,
+        },
     });
     if unsafe {
         RegisterHotKey(
@@ -1177,7 +1201,7 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_HOTKEY => {
                 let id = wparam.0 as i32;
-                if accept_native_hotkey(id) {
+                if accept_native_hotkey(id, Instant::now()) {
                     let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
                     (state.on_event)(event_for_native_hotkey(id));
                 }
@@ -1188,8 +1212,8 @@ unsafe extern "system" fn wnd_proc(
                 (state.on_event)(event_for_fallback_hotkey(id));
             }
             WM_CLIPBOARDUPDATE => {
-                if !state.clipboard_paused {
-                    state.clipboard_retry_count = 0;
+                if !state.monitor.paused {
+                    state.monitor.retries = 0;
                     unsafe {
                         SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None)
                     };
@@ -1198,7 +1222,7 @@ unsafe extern "system" fn wnd_proc(
             WM_TIMER => {
                 if wparam.0 == CLIPBOARD_TIMER_ID {
                     let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
-                    if !state.clipboard_paused {
+                    if !state.monitor.paused {
                         handle_debounced_clipboard(hwnd, state);
                     }
                 }
@@ -1248,6 +1272,27 @@ unsafe extern "system" fn wnd_proc(
     LRESULT(0)
 }
 
+type Binding = (u32, u32);
+
+fn replace_hotkey(
+    previous: Option<Binding>,
+    requested: Binding,
+    unregister: impl FnOnce(),
+    mut register: impl FnMut(Binding) -> bool,
+) -> Option<Binding> {
+    if previous == Some(requested) {
+        return previous;
+    }
+    if previous.is_some() {
+        unregister();
+    }
+    if register(requested) {
+        Some(requested)
+    } else {
+        previous.filter(|&binding| register(binding))
+    }
+}
+
 fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
     let pending: Vec<LoopCommand> = match state.commands.lock() {
         Ok(mut q) => q.drain(..).collect(),
@@ -1256,34 +1301,23 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
     for cmd in pending {
         match cmd {
             LoopCommand::RegisterHotkey { id, modifiers, vk } => unsafe {
-                let previous = state.registered_hotkeys.get(&id).copied();
-                if previous == Some((modifiers, vk)) {
-                    continue;
-                }
-                if previous.is_some() {
-                    let _ = UnregisterHotKey(Some(hwnd), id);
-                }
-                if RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(modifiers), vk).is_ok() {
-                    state.registered_hotkeys.insert(id, (modifiers, vk));
+                let requested = (modifiers, vk);
+                let active = replace_hotkey(
+                    state.registered_hotkeys.get(&id).copied(),
+                    requested,
+                    || {
+                        let _ = UnregisterHotKey(Some(hwnd), id);
+                    },
+                    |(mods, key)| {
+                        RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods), key).is_ok()
+                    },
+                );
+                if let Some(binding) = active {
+                    state.registered_hotkeys.insert(id, binding);
                 } else {
-                    if let Some((prev_modifiers, prev_vk)) = previous {
-                        if RegisterHotKey(
-                            Some(hwnd),
-                            id,
-                            HOT_KEY_MODIFIERS(prev_modifiers),
-                            prev_vk,
-                        )
-                        .is_ok()
-                        {
-                            state
-                                .registered_hotkeys
-                                .insert(id, (prev_modifiers, prev_vk));
-                        } else {
-                            state.registered_hotkeys.remove(&id);
-                        }
-                    } else {
-                        state.registered_hotkeys.remove(&id);
-                    }
+                    state.registered_hotkeys.remove(&id);
+                }
+                if active != Some(requested) {
                     (state.on_event)(PlatformEvent::HotkeyError(format!(
                         "Could not register hotkey #{id} (already in use)"
                     )));
@@ -1350,7 +1384,7 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                 }
             }
             LoopCommand::SetClipboardPaused(paused) => {
-                state.clipboard_paused = paused;
+                state.monitor.paused = paused;
                 if paused {
                     let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
                 }
@@ -1464,20 +1498,18 @@ fn choose_clipboard_format(
 
 fn handle_debounced_clipboard(hwnd: HWND, state: &mut LoopState) {
     let seq = unsafe { GetClipboardSequenceNumber() };
-    if seq != 0 && seq == state.last_clipboard_seq {
+    if !state.monitor.should_read(seq) {
         return;
     }
     match snapshot_clipboard(hwnd, &state.formats) {
         Ok(raw_opt) => {
-            state.last_clipboard_seq = seq;
-            state.clipboard_retry_count = 0;
+            state.monitor.success(seq);
             if let Some(raw) = raw_opt {
                 dispatch_clipboard_data(raw, Arc::clone(&state.on_event), &state.image_encoder);
             }
         }
         Err(ClipboardReadError::Busy) => {
-            if state.clipboard_retry_count < MAX_CLIPBOARD_RETRIES {
-                state.clipboard_retry_count += 1;
+            if state.monitor.retry() {
                 unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
             }
         }
@@ -2310,5 +2342,150 @@ mod tests {
         let (png_bytes, w, h) = dib_to_png(&dib).unwrap();
         assert_eq!((w, h), (1, 1));
         assert!(png_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn win_tap_repeat_and_dual_win() {
+        let (l, r) = (u32::from(VK_LWIN.0), u32::from(VK_RWIN.0));
+        let now = Instant::now();
+        for (keys, expected) in [
+            (vec![(l, true), (l, true), (l, false)], 1),
+            (vec![(l, true), (r, true), (l, false), (r, false)], 0),
+            (vec![(l, true), (r, true), (r, false), (l, false)], 0),
+        ] {
+            let mut state = LowLevelHotkeyState::default();
+            let mut taps = 0;
+            for (vk, down) in keys {
+                match state.process_key_event(vk, 0, 0, down, now, |_| true) {
+                    HookAction::Pass => {}
+                    HookAction::BareWinTap {
+                        should_deliver: true,
+                        ..
+                    } if !down => taps += 1,
+                    other => panic!("unexpected action {other:?}"),
+                }
+            }
+            assert_eq!(taps, expected);
+        }
+    }
+
+    #[test]
+    fn native_fallback_dedup_boundary() {
+        let mut state = LowLevelHotkeyState::default();
+        state.bindings.insert(9, (0, 65));
+        let now = Instant::now();
+        assert!(matches!(
+            state.match_fallback_hotkeys(65, 0, now),
+            HookAction::PostFallbacks { .. }
+        ));
+        LOW_LEVEL_HOTKEY_STATE.with(|slot| slot.replace(Some(state)));
+        assert!(!accept_native_hotkey(9, now + Duration::from_millis(119)));
+        assert!(accept_native_hotkey(10, now + Duration::from_millis(119)));
+        assert!(accept_native_hotkey(9, now + Duration::from_millis(120)));
+        LOW_LEVEL_HOTKEY_STATE.with(|slot| slot.take());
+    }
+
+    #[test]
+    fn hotkey_replace_rollback_matrix() {
+        let old = (1, 65);
+        let new = (2, 66);
+        assert_eq!(
+            replace_hotkey(Some(old), old, || panic!(), |_| panic!()),
+            Some(old)
+        );
+        for restored in [true, false] {
+            let mut removed = 0;
+            let mut attempts = Vec::new();
+            let active = replace_hotkey(
+                Some(old),
+                new,
+                || removed += 1,
+                |binding| {
+                    attempts.push(binding);
+                    binding == old && restored
+                },
+            );
+            assert_eq!(removed, 1);
+            assert_eq!(attempts, [new, old]);
+            assert_eq!(active, restored.then_some(old));
+        }
+    }
+
+    #[test]
+    fn clipboard_retry_and_pause() {
+        let mut monitor = ClipboardMonitor {
+            paused: false,
+            last_seq: 0,
+            retries: 0,
+        };
+        assert!(monitor.retry());
+        assert!(monitor.retry());
+        assert!(!monitor.retry());
+        monitor.success(42);
+        assert_eq!(monitor.retries, 0);
+        assert!(!monitor.should_read(42));
+        assert!(monitor.should_read(43));
+        monitor.success(0);
+        assert!(monitor.should_read(0));
+        monitor.paused = true;
+        assert!(!monitor.should_read(0));
+        assert!(!monitor.should_read(43));
+    }
+
+    fn idle_encoder() -> ImageEncoder {
+        ImageEncoder {
+            queue: Arc::new((Mutex::new(ImageEncodeQueue::default()), Condvar::new())),
+            join: None,
+        }
+    }
+
+    fn png_job() -> ClipboardImageJob {
+        ClipboardImageJob::Png {
+            bytes: vec![],
+            source_app: None,
+        }
+    }
+
+    #[test]
+    fn image_queue_generation() {
+        let mut encoder = idle_encoder();
+        encoder.queue.0.lock().unwrap().next_seq = u32::MAX - 1;
+        encoder.submit(png_job());
+        assert!(image_job_is_current(&encoder.queue, u32::MAX));
+        encoder.submit(png_job());
+        assert!(!image_job_is_current(&encoder.queue, u32::MAX));
+        assert!(image_job_is_current(&encoder.queue, 1));
+        assert_eq!(
+            encoder.queue.0.lock().unwrap().pending.as_ref().unwrap().0,
+            1
+        );
+        encoder.shutdown();
+        assert!(!image_job_is_current(&encoder.queue, 1));
+        assert!(encoder.queue.0.lock().unwrap().pending.is_none());
+    }
+
+    fn wide_dropfiles(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+        let len = size_of::<DROPFILES>();
+        let mut raw = vec![0; len];
+        raw[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        raw[16..20].copy_from_slice(&1i32.to_le_bytes());
+        raw.extend(units.into_iter().flat_map(u16::to_le_bytes));
+        raw
+    }
+
+    #[test]
+    fn dropfiles_malformed_boundaries() {
+        let path = r"C:\folder\🚀.txt";
+        let mut raw = wide_dropfiles(path.encode_utf16());
+        assert!(parse_dropfiles_payload(&raw[..19]).is_empty());
+        assert_eq!(parse_dropfiles_payload(&raw), [PathBuf::from(path)]);
+        raw.push(0xff);
+        assert_eq!(parse_dropfiles_payload(&raw), [PathBuf::from(path)]);
+        let mut raw = wide_dropfiles(path.encode_utf16().chain([0, 0, 65, 0]));
+        assert_eq!(parse_dropfiles_payload(&raw), [PathBuf::from(path)]);
+        for offset in [0, 19, raw.len() as u32, u32::MAX] {
+            raw[..4].copy_from_slice(&offset.to_le_bytes());
+            assert!(parse_dropfiles_payload(&raw).is_empty());
+        }
     }
 }

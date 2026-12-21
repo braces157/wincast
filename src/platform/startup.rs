@@ -234,4 +234,24 @@ mod tests {
         ));
         assert!(!startup_command_matches_exe("", exe));
     }
+
+    #[test]
+    fn startup_parser_edge_cases() {
+        assert_eq!(
+            extract_command_executable(r#""C:\wincast.exe --flag"#),
+            None
+        );
+        assert_eq!(
+            extract_command_executable(r#""%APPDATA%\Wincast.exe" --background"#),
+            Some(r"%APPDATA%\Wincast.exe")
+        );
+        assert!(startup_command_matches_exe(
+            r#""\\?\C:\test.exe\Wincast.exe" --other foo.exe"#,
+            Path::new(r"C:\test.exe\Wincast.exe")
+        ));
+        assert_eq!(
+            extract_command_executable(r"C:\wincast.EXE --run app.exe"),
+            Some(r"C:\wincast.EXE")
+        );
+    }
 }
