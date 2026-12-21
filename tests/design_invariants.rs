@@ -280,7 +280,7 @@ fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | ".git" | "node_modules") {
+            if matches!(name, "target" | ".git" | "node_modules" | ".agents") {
                 continue;
             }
             collect_files(&path, ext, out);
@@ -443,24 +443,50 @@ fn brand_windows_and_web_assets_exist() {
     }
 }
 
+fn read_module_sources(root: &Path, module_rel: &str) -> String {
+    let single = root.join(format!("{module_rel}.rs"));
+    let dir = root.join(module_rel);
+    let mut combined = String::new();
+    if single.is_file() {
+        combined.push_str(&fs::read_to_string(&single).unwrap_or_else(|e| {
+            panic!("read {}: {e}", single.display());
+        }));
+    }
+    if dir.is_dir() {
+        let mut files = Vec::new();
+        collect_files(&dir, "rs", &mut files);
+        files.sort();
+        for file in files {
+            combined.push('\n');
+            combined.push_str(&fs::read_to_string(&file).unwrap_or_else(|e| {
+                panic!("read {}: {e}", file.display());
+            }));
+        }
+    }
+    assert!(
+        !combined.is_empty(),
+        "expected module source file or directory at {module_rel}"
+    );
+    combined
+}
+
 #[test]
 fn dwm_zero_flash_uncloak_contract_is_present() {
     let root = repo_root();
-    let host_src =
-        fs::read_to_string(root.join("src/platform/window_host.rs")).expect("read window_host.rs");
-    let main_src = fs::read_to_string(root.join("src/main.rs")).expect("read main.rs");
+    let host_src = read_module_sources(&root, "src/platform/window_host");
+    let main_src = read_module_sources(&root, "src/main");
 
     assert!(
         host_src.contains("DWMWA_CLOAK"),
-        "window_host.rs must maintain DWMWA_CLOAK support"
+        "window_host must maintain DWMWA_CLOAK support"
     );
     assert!(
         host_src.contains("DwmFlush()"),
-        "window_host.rs must latch frame presentation via DwmFlush()"
+        "window_host must latch frame presentation via DwmFlush()"
     );
     assert!(
         main_src.contains("take_pending_uncloak") && main_src.contains("uncloak_if_open"),
-        "main.rs must uncloak only after frame presentation"
+        "main must uncloak only after frame presentation"
     );
 }
 
@@ -468,10 +494,8 @@ fn dwm_zero_flash_uncloak_contract_is_present() {
 fn accent_preset_bounds_stay_synced_across_theme_settings_and_ui() {
     let root = repo_root();
     let theme_src = fs::read_to_string(root.join("ui/theme.slint")).expect("read ui/theme.slint");
-    let settings_src =
-        fs::read_to_string(root.join("src/core/settings.rs")).expect("read src/core/settings.rs");
-    let settings_ui_src =
-        fs::read_to_string(root.join("src/settings_ui.rs")).expect("read src/settings_ui.rs");
+    let settings_src = read_module_sources(&root, "src/core/settings");
+    let settings_ui_src = read_module_sources(&root, "src/settings_ui");
     let appearance_src =
         fs::read_to_string(root.join("ui/components/settings_appearance_tab.slint"))
             .expect("read settings_appearance_tab.slint");
@@ -486,12 +510,12 @@ fn accent_preset_bounds_stay_synced_across_theme_settings_and_ui() {
 
     assert!(
         settings_src.contains(&format!("accent_preset > {max_idx}")),
-        "src/core/settings.rs clamp bound drifted from ui/theme.slint (expected max index {max_idx})"
+        "src/core/settings clamp bound drifted from ui/theme.slint (expected max index {max_idx})"
     );
     assert!(
         settings_ui_src.contains(&format!(".min({max_idx})"))
             && settings_ui_src.contains(&format!(".clamp(0, {max_idx})")),
-        "src/settings_ui.rs clamp bounds drifted from ui/theme.slint (expected max index {max_idx})"
+        "src/settings_ui clamp bounds drifted from ui/theme.slint (expected max index {max_idx})"
     );
     for idx in 0..=max_idx {
         assert!(

@@ -158,7 +158,11 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
     })
 }
 
-slint::include_modules!();
+#[allow(clippy::todo)]
+mod slint_generated {
+    slint::include_modules!();
+}
+pub use slint_generated::*;
 
 type UiContext = (Arc<SharedRuntime>, Rc<RefCell<UiState>>, Weak<AppWindow>);
 
