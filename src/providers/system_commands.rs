@@ -439,29 +439,14 @@ impl Provider for SystemCommandsProvider {
             return Vec::new();
         }
         let q = ctx.query.trim().to_lowercase();
-        let needs_ntfs_status = q.is_empty()
-            || ["ntfs", "index", "service", "file", "search", "rebuild"]
-                .iter()
-                .any(|needle| q.contains(*needle));
-        let ntfs_is_active = if needs_ntfs_status {
-            self.ntfs_active.as_ref().map(|f| f())
-        } else {
-            None
-        };
+        let ntfs_is_active =
+            std::cell::LazyCell::new(|| self.ntfs_active.as_ref().map(|check| check()));
         let sys_disabled = ctx.prefs.disabled_providers.contains("system_commands");
         let mut results = Vec::new();
 
         for cmd in COMMANDS {
             if sys_disabled && !cmd.id.starts_with("mode:") && cmd.id != "sys:settings" {
                 continue;
-            }
-            if let Some(active) = ntfs_is_active {
-                if active && cmd.id == "sys:enable_ntfs_index" {
-                    continue;
-                }
-                if !active && cmd.id == "sys:disable_ntfs_index" {
-                    continue;
-                }
             }
             let score = if q.is_empty() {
                 if cmd.id.starts_with("mode:") || cmd.id == "sys:settings" {
@@ -474,6 +459,17 @@ impl Provider for SystemCommandsProvider {
             } else {
                 continue;
             };
+            let required_status = match cmd.id {
+                "sys:enable_ntfs_index" => Some(false),
+                "sys:disable_ntfs_index" => Some(true),
+                _ => None,
+            };
+            if let Some(required) = required_status
+                && let Some(active) = *ntfs_is_active
+                && active != required
+            {
+                continue;
+            }
             let primary = if cmd.destructive {
                 ActionItem::destructive("run", cmd.title, "Enter")
             } else {
@@ -788,30 +784,65 @@ mod tests {
     use super::*;
     use crate::core::types::SearchPrefs;
 
+    fn query_context(query: &str) -> QueryContext {
+        QueryContext {
+            raw_query: query.into(),
+            query: query.into(),
+            mode: ViewMode::Root,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: SearchPrefs::default(),
+        }
+    }
+
     #[test]
     fn ntfs_service_queries_offer_only_the_applicable_action() {
         for active in [false, true] {
             let provider =
                 SystemCommandsProvider::default().with_ntfs_status(Arc::new(move || active));
-            for query in ["ntfs", "service", "index"] {
-                let rows = provider.query(&QueryContext {
-                    raw_query: query.into(),
-                    query: query.into(),
-                    mode: ViewMode::Root,
-                    generation: 1,
-                    cancel_gen: Arc::new(AtomicU64::new(1)),
-                    prefs: SearchPrefs::default(),
-                });
+            for (query, enable_matches, disable_matches) in [
+                ("ntfs", true, true),
+                ("service", true, true),
+                ("index", true, true),
+                ("mft", true, false),
+                ("usn", true, false),
+                ("disable", false, true),
+                ("uninstall", false, true),
+                ("disk", true, true),
+            ] {
+                let rows = provider.query(&query_context(query));
                 assert_eq!(
                     rows.iter().any(|r| r.id == "sys:enable_ntfs_index"),
-                    !active
+                    enable_matches && !active,
+                    "{query}, active={active}"
                 );
                 assert_eq!(
                     rows.iter().any(|r| r.id == "sys:disable_ntfs_index"),
-                    active
+                    disable_matches && active,
+                    "{query}, active={active}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn ntfs_check_runs_once_only_for_matching_service_commands() {
+        use std::sync::atomic::Ordering;
+        let checks = Arc::new(AtomicU64::new(0));
+        let calls = checks.clone();
+        let provider = SystemCommandsProvider::default().with_ntfs_status(Arc::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        for query in ["", "lock", "rebuild"] {
+            provider.query(&query_context(query));
+        }
+        assert_eq!(checks.load(Ordering::Relaxed), 0);
+        provider.query(&query_context("ntfs"));
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        let rows = SystemCommandsProvider::default().query(&query_context("ntfs"));
+        assert!(rows.iter().any(|r| r.id == "sys:enable_ntfs_index"));
+        assert!(rows.iter().any(|r| r.id == "sys:disable_ntfs_index"));
     }
 
     #[test]
