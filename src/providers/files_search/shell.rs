@@ -1,3 +1,4 @@
+use crate::core::to_wide_null;
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -11,10 +12,6 @@ use crate::platform::launch::{
     LaunchOptions, find_executable_on_path, follow_external_launch_onto_monitor,
     shell_execute_on_monitor, snapshot_before_external_launch,
 };
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 pub(crate) fn reveal_path_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
     let before = snapshot_before_external_launch(target_monitor);
@@ -45,9 +42,9 @@ pub(crate) fn reveal_path_in_explorer(path: &Path, target_monitor: isize) -> Res
 }
 
 pub(super) fn open_terminal_in_dir(dir: &Path, target_monitor: isize) -> Result<()> {
-    let dir_str = dir.to_string_lossy().to_string();
+    let dir_str = dir.to_string_lossy();
     if let Some(wt_path) = find_executable_on_path("wt.exe") {
-        let wt_str = wt_path.to_string_lossy().to_string();
+        let wt_str = wt_path.to_string_lossy();
         let wt_args = format!("-d \"{dir_str}\"");
         if shell_execute_on_monitor(LaunchOptions {
             verb: "open",

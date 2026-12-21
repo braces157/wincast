@@ -213,7 +213,7 @@ impl Provider for ScriptCommandsProvider {
                 .description
                 .clone()
                 .or_else(|| script.package_name.clone())
-                .unwrap_or_else(|| script.path.to_string_lossy().to_string());
+                .unwrap_or_else(|| script.path.to_string_lossy().into_owned());
             let keywords = script.package_name.into_iter().collect();
             out.push(ResultItem {
                 id,
@@ -223,7 +223,7 @@ impl Provider for ScriptCommandsProvider {
                 badge: "Script".into(),
                 icon: IconSource::Symbol("script".into()),
                 score,
-                preview: PreviewContent::Text(script.path.to_string_lossy().to_string()),
+                preview: PreviewContent::Text(script.path.to_string_lossy().into_owned()),
                 actions: vec![
                     ActionItem::new("run", "Run Script", "Enter"),
                     ActionItem::new("copy_path", "Copy Script Path", "Ctrl+Shift+C"),

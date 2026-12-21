@@ -3,20 +3,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Keybinds {
-    // Launcher & navigation
     pub toggle_actions: String,
     pub open_settings: String,
     pub cycle_file_filter: String,
     pub toggle_favorite: String,
     pub assign_hotkey: String,
-    // App & file actions
     pub run_admin: String,
     pub reveal_in_explorer: String,
     pub copy_path: String,
     pub open_in_terminal: String,
     pub show_in_files: String,
     pub delete_item: String,
-    // Clipboard & window actions
     pub pin_item: String,
     pub close_window: String,
     pub quit_app: String,

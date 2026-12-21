@@ -13,10 +13,6 @@ use super::snapshot::{
 };
 use super::win32::{TerminateOutcome, current_pid, terminate_pid, try_enumerate_running_processes};
 
-/// Terminates all instances matching `(name, exe_hash)` plus their verified non-critical
-/// descendant trees. Kills root/supervisor processes first so multi-process apps (Chromium,
-/// Electron, Spotify) cannot respawn crashed children, then runs a mop-up sweep that also
-/// catches late-spawned descendants whose parent already exited.
 pub(super) fn kill_app_group_and_trees(
     pid: u32,
     creation_time: Option<u64>,
@@ -106,8 +102,7 @@ pub(super) fn kill_group_with(
         }
     }
 
-    // Brief settle + mop-up pass for any straggler matching the app group OR late-spawned
-    // descendant whose original parent already exited during pass 1.
+    // A child may have started after the snapshot and already lost its parent.
     std::thread::sleep(Duration::from_millis(80));
     if let Ok(follow_up) = enumerate() {
         let explorer_pids: HashSet<u32> = snapshot
@@ -292,9 +287,6 @@ pub(super) fn kill_single_pid_or_tree(
     }
 }
 
-/// Finds straggler seeds in `follow_up`: either processes still matching `(name, exe_hash)` OR
-/// late-spawned children whose parent was in `prior_targets` with a verified creation timestamp
-/// (never matching a reused parent PID).
 pub(super) fn collect_followup_seeds(
     follow_up: &[ProcessInfo],
     name: &str,

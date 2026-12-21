@@ -1,3 +1,4 @@
+use crate::core::to_wide_null;
 use anyhow::{Context, Result, anyhow};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -121,8 +122,4 @@ impl Drop for OwnedHandle {
             let _ = unsafe { CloseHandle(self.0) };
         }
     }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

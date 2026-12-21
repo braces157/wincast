@@ -1,3 +1,4 @@
+use crate::core::to_wide_null;
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
@@ -38,7 +39,7 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 pub fn store_secret(target_name: &str, secret: &str) -> Result<()> {
-    let mut target_wide = encode_wide(target_name);
+    let mut target_wide = to_wide_null(target_name);
     let mut blob = secret.as_bytes().to_vec();
     let result = match u32::try_from(blob.len()) {
         Ok(blob_size) => {
@@ -64,7 +65,7 @@ pub fn store_secret(target_name: &str, secret: &str) -> Result<()> {
 }
 
 pub fn read_secret(target_name: &str) -> Result<Option<String>> {
-    let target_wide = encode_wide(target_name);
+    let target_wide = to_wide_null(target_name);
     let mut raw_cred: *mut CREDENTIALW = std::ptr::null_mut();
 
     let res = unsafe {
@@ -93,7 +94,7 @@ pub fn read_secret(target_name: &str) -> Result<Option<String>> {
 }
 
 pub fn delete_secret(target_name: &str) -> Result<()> {
-    let target_wide = encode_wide(target_name);
+    let target_wide = to_wide_null(target_name);
     let res = unsafe { CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, None) };
     if let Err(err) = res {
         if err.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
@@ -104,17 +105,13 @@ pub fn delete_secret(target_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn encodes_utf16_with_null_terminator() {
-        let wide = encode_wide("Wincast/ai/openai");
+        let wide = to_wide_null("Wincast/ai/openai");
         assert_eq!(wide.last().copied(), Some(0));
         let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
         assert_eq!(decoded, "Wincast/ai/openai");

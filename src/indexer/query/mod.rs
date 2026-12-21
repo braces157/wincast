@@ -6,9 +6,7 @@ mod score;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use ascii::{
-    eq_ascii_ci, find_ascii_ci, is_word_boundary_match_ascii_ci, starts_with_ascii_ci,
-};
+pub(crate) use ascii::{find_ascii_ci, is_word_boundary_match_ascii_ci, starts_with_ascii_ci};
 pub use matching::{extract_ext_lower, hash_ext, hash_ext_raw};
 pub use pattern::MatchPattern;
 

@@ -48,8 +48,6 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Vec<ProcessGroup> {
             .filter_map(|p| p.creation_time.map(|ct| (p.pid, ct)))
             .collect();
 
-        // Pick the best primary PID: prefer a root process (parent not in group) with a visible
-        // window, then a root process with the highest memory, then highest memory overall.
         let Some(primary) = members.iter().copied().max_by_key(|p| {
             let is_root = !member_pids.contains(&p.parent_pid);
             let has_window = p.window_title.is_some();
@@ -123,7 +121,6 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Vec<ProcessGroup> {
     groups
 }
 
-/// Collects `root_pid` and all verified non-critical, non-self descendant PIDs in BFS order.
 pub fn collect_process_tree_pids(
     snapshot: &[ProcessInfo],
     root_pid: u32,
@@ -132,9 +129,7 @@ pub fn collect_process_tree_pids(
     collect_multi_root_tree_pids(snapshot, &[root_pid], self_pid)
 }
 
-/// Collects `seed_pids` and all non-critical, non-self descendant PIDs whose parent-child edge
-/// is verified by creation timestamp (`child.creation_time >= parent.creation_time`), preventing
-/// stale `th32ParentProcessID` values after PID reuse from pulling in unrelated processes.
+/// A child older than its parent indicates a reused parent PID.
 /// Descendants of `explorer.exe` are never traversed because shell-launched apps are unrelated.
 pub fn collect_multi_root_tree_pids(
     snapshot: &[ProcessInfo],
@@ -189,8 +184,7 @@ pub fn collect_multi_root_tree_pids(
     ordered
 }
 
-/// Orders `target_pids` from top-level roots down to deepest children so parent/supervisor
-/// processes are terminated first and cannot respawn crashed child renderers.
+/// Stop supervisors first so they cannot respawn terminated children.
 pub fn order_parents_first(snapshot: &[ProcessInfo], target_pids: &[u32]) -> Vec<u32> {
     let target_set: HashSet<u32> = target_pids.iter().copied().collect();
     let by_pid: HashMap<u32, &ProcessInfo> = snapshot.iter().map(|p| (p.pid, p)).collect();

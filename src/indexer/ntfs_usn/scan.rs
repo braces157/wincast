@@ -79,10 +79,7 @@ fn scan_single_ntfs_volume(
 
     let mut buf = vec![0u8; IOCTL_BUF_SIZE];
 
-    // Pass 1: enumerate DIRECTORIES ONLY (~5-8% of MFT) to build an exact, order-independent
-    // exclusion tree. Because MFT records arrive in arbitrary FRN order, resolving directories
-    // first guarantees every descendant of Windows/WinSxS/AppData/node_modules/.git/etc. is
-    // rejected before a single excluded file is ever allocated in Pass 2.
+    // MFT records arrive in arbitrary order. Resolve directory exclusions before allocating files.
     let mut dirs: Vec<DirRecord> = Vec::new();
     let mut dir_names: Vec<u8> = Vec::new();
     let mut dir_pos_by_frn: HashMap<u64, usize> = HashMap::new();
@@ -155,7 +152,6 @@ fn scan_single_ntfs_volume(
         med.StartFileReferenceNumber = next_frn;
     }
 
-    // Resolve keep/exclude and depth for every directory via iterative memoized walk.
     let mut state = vec![DirectoryState::Unvisited; dirs.len()];
     let mut depths = vec![0u8; dirs.len()];
     let mut chain: Vec<usize> = Vec::with_capacity(64);
@@ -176,7 +172,6 @@ fn scan_single_ntfs_volume(
                 break (DirectoryState::Keep, 0u8);
             }
             let Some(&ppos) = dir_pos_by_frn.get(&pfrn) else {
-                // Parent does not exist or was never rooted under this volume.
                 break (DirectoryState::Excluded, 0u8);
             };
             match state[ppos] {
@@ -227,16 +222,12 @@ fn scan_single_ntfs_volume(
         dir_arena_idx.insert(rec.frn, idx);
     }
 
-    // Drop Pass 1 directory tables immediately before Pass 2 to minimize peak RAM.
     drop(dirs);
     drop(dir_names);
     drop(dir_pos_by_frn);
     drop(state);
     drop(depths);
 
-    // Pass 2: stream FILES ONLY directly into the arena. Any file whose parent directory is
-    // absent from `dir_arena_idx` belongs to an excluded or orphaned subtree and is skipped
-    // with zero allocations.
     med.StartFileReferenceNumber = 0;
     loop {
         if stop.load(Ordering::Relaxed) {

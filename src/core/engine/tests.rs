@@ -281,7 +281,6 @@ fn disabled_providers_and_file_operator_stripping() {
         p.disabled_providers.insert("apps".into());
         p.disabled_providers.insert("system_commands".into());
     });
-    // "apps" is skipped, "system_commands" always remains active for Settings
     assert!(engine.query("Alpha", ViewMode::Root).is_empty());
     assert_eq!(
         engine.query("Settings", ViewMode::Root)[0].id,

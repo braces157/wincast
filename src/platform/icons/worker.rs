@@ -44,7 +44,6 @@ struct IconQueueState {
 }
 
 impl IconQueueState {
-    // Only a new job needs to wake the worker.
     fn enqueue(&mut self, key: String, cache_key: String, on_ready: IconCallback) -> bool {
         if self.in_flight.contains(&cache_key) {
             self.followers.entry(cache_key).or_default().push(on_ready);

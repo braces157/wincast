@@ -54,7 +54,6 @@ impl ServiceShared {
         scan: impl FnOnce() -> Result<(FileArena, Vec<char>)>,
     ) -> Result<Vec<VolumeCursor>> {
         *self.phase.write().unwrap_or_else(|e| e.into_inner()) = ServicePhase::Scanning;
-        // Drop the previous arena before allocating a replacement.
         *self.arena.write().unwrap_or_else(|e| e.into_inner()) = FileArena::new();
         match scan() {
             Ok((arena, volumes)) => {

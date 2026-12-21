@@ -31,7 +31,7 @@ use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 pub use actions::execute_selected_action;
-pub(crate) use actions::{handle_outcome, paste_or_warn, quicklink_hotkey_id};
+pub(crate) use actions::{handle_outcome, quicklink_hotkey_id};
 pub use clipboard_persist::{
     ClipboardPersistJob, ClipboardRuntime, spawn_clipboard_persist_worker,
 };

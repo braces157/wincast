@@ -26,7 +26,6 @@ fn arena_search_mutations_and_snapshot_roundtrip() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, r"D:\wincast\src\main.rs");
 
-    // Live path upsert & rename
     arena.upsert_by_path(r"D:\wincast\README.md", false, 0);
     arena.rename_by_path(r"D:\wincast\README.md", r"D:\wincast\GUIDE.md", false, 0);
     assert!(arena.search("readme", 10, || false).is_empty());
@@ -34,11 +33,9 @@ fn arena_search_mutations_and_snapshot_roundtrip() {
     assert_eq!(guide.len(), 1);
     assert_eq!(guide[0].path, r"D:\wincast\GUIDE.md");
 
-    // Fuzzy fallback
     let fuzzy = arena.search("crgtl", 10, || false);
     assert!(fuzzy.iter().any(|h| h.name == "Cargo.toml"));
 
-    // Snapshot round-trip
     let tmp = std::env::temp_dir().join(format!("wincast_arena_{}.bin", std::process::id()));
     arena.save_snapshot(&tmp).unwrap();
     let loaded = FileArena::load_snapshot(&tmp).unwrap();

@@ -8,7 +8,6 @@ const MAX_AI_RESPONSE_BYTES: usize = 512 * 1024;
 
 pub fn sanitize_ai_paste_output(raw: &str) -> String {
     let mut s = raw.trim().to_string();
-    // Strip a single wrapping markdown code fence if the model emitted one
     if s.starts_with("```")
         && s.ends_with("```")
         && s.len() >= 6
@@ -17,7 +16,6 @@ pub fn sanitize_ai_paste_output(raw: &str) -> String {
         let inner = &s[first_nl + 1..s.len() - 3];
         s = inner.trim().to_string();
     }
-    // Strip matching straight quotes only if the entire output is a single quoted line
     if !s.contains('\n')
         && s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('“') && s.ends_with('”')))

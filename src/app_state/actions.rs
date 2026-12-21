@@ -353,21 +353,6 @@ enum PastePayload {
     Files(Vec<PathBuf>),
 }
 
-// ui_bridge still uses the original text/image calling convention.
-pub(crate) fn paste_or_warn(
-    rt: &Arc<SharedRuntime>,
-    ui: &Rc<RefCell<UiState>>,
-    win_weak: &Weak<AppWindow>,
-    win: &AppWindow,
-    payload: Result<String, PathBuf>,
-) {
-    let payload = match payload {
-        Ok(text) => PastePayload::Text(text),
-        Err(path) => PastePayload::Image(path),
-    };
-    paste_at(rt, ui, win_weak, win, rt.host.previous_hwnd(), payload);
-}
-
 fn paste_at(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,

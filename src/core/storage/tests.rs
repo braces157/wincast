@@ -207,7 +207,6 @@ fn clipboard_source_app_migration_files_search_touch_and_orphan_cleanup() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("legacy.db");
 
-    // Create legacy table without source_app column.
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
@@ -222,13 +221,11 @@ fn clipboard_source_app_migration_files_search_touch_and_orphan_cleanup() {
         .unwrap();
     }
 
-    // Opening Storage should migrate cleanly and preserve existing rows.
     let s = Storage::open(&db).unwrap();
     let migrated = s.list_clipboard(10).unwrap();
     assert_eq!(migrated.len(), 1);
     assert_eq!(migrated[0].source_app, None);
 
-    // Upsert text, image, and files with source_app.
     let (t_id, _) = s
         .upsert_clipboard_text_with_source("100% pure_rust snippet", Some("Code"), 50)
         .unwrap();
@@ -294,12 +291,10 @@ fn clipboard_source_app_migration_files_search_touch_and_orphan_cleanup() {
     let f2 = s.get_clipboard(f2_id).unwrap().unwrap();
     assert_eq!(f2.preview_text, "a.txt (+2 more)");
 
-    // Touch bumps last_copied_at.
     let legacy_id = migrated[0].id;
     s.touch_clipboard_entry(legacy_id).unwrap();
     assert!(s.get_clipboard(legacy_id).unwrap().unwrap().last_copied_at > 100);
 
-    // SQLite search_clipboard matches text, source_app, and escapes % / _.
     assert_eq!(s.search_clipboard("", 50).unwrap().len(), 5);
     let by_app = s.search_clipboard("snippingtool", 50).unwrap();
     assert_eq!(by_app.len(), 1);
@@ -309,7 +304,6 @@ fn clipboard_source_app_migration_files_search_touch_and_orphan_cleanup() {
     assert_eq!(escaped[0].id, t_id);
     assert!(s.search_clipboard("100X pureXrust", 50).unwrap().is_empty());
 
-    // Orphan image cleanup deletes only unreferenced .png files.
     let removed = s.cleanup_orphaned_clipboard_images(&dir).unwrap();
     assert_eq!(removed, 1);
     assert!(keep_png.exists());
@@ -337,7 +331,6 @@ fn prune_expired_clipboard_at_respects_ttl_and_pins() {
         .unwrap();
     assert!(s.toggle_clipboard_pin(old_pinned_id).unwrap());
 
-    // Insert an old unpinned image and a recent unpinned image with explicit timestamps.
     let (old_img_id, _) = s
         .upsert_clipboard_image("img_old", "old_expired.png", "Old img")
         .unwrap();
@@ -357,7 +350,6 @@ fn prune_expired_clipboard_at_respects_ttl_and_pins() {
         )
         .unwrap();
 
-    // retention_days == 0 disables expiration.
     assert!(s.prune_expired_clipboard_at(0, now).unwrap().is_empty());
     assert_eq!(s.list_clipboard(20).unwrap().len(), 5);
 
@@ -419,10 +411,8 @@ fn prune_clipboard_images_to_budget_prunes_oldest_unpinned_only() {
         )
         .unwrap();
 
-    // max_bytes == 0 disables pruning.
     assert!(s.prune_clipboard_images_to_budget(0).unwrap().is_empty());
 
-    // Budget 900 bytes keeps newest two unpinned images (400 + 400 = 800 <= 900) and prunes oldest (img1).
     let removed = s.prune_clipboard_images_to_budget(900).unwrap();
     assert_eq!(removed, vec![p1.to_string_lossy().into_owned()]);
     assert!(s.get_clipboard(id1).unwrap().is_none());
@@ -440,7 +430,6 @@ fn auto_vacuum_incremental_and_reclaim_space() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // New database gets auto_vacuum = 2 (INCREMENTAL).
     let fresh_db = dir.join("fresh.db");
     let fresh = Storage::open(&fresh_db).unwrap();
     let av_fresh: i64 = fresh
@@ -451,7 +440,6 @@ fn auto_vacuum_incremental_and_reclaim_space() {
     fresh.reclaim_space().unwrap();
     drop(fresh);
 
-    // Existing legacy database with auto_vacuum = 0 (NONE) is upgraded to 2 (INCREMENTAL).
     let legacy_db = dir.join("legacy.db");
     {
         let conn = Connection::open(&legacy_db).unwrap();

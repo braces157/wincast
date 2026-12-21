@@ -85,10 +85,7 @@ fn predecimate_rgba_box(icon: &RgbaIcon, tw: usize, th: usize) -> RgbaIcon {
     }
 }
 
-/// Separable two-pass premultiplied-alpha Lanczos-3 resampler so icons match
-/// Slint's physical target pixels 1:1 without nearest-neighbor aliasing or dark fringes.
-/// Large multi-megapixel images (>256x256, >2x shrink) pre-decimate in O(W*H) to 2x target
-/// before applying Lanczos-3 so 4K clipboard screenshots scale in a few milliseconds.
+/// Filter premultiplied colors to avoid dark fringes along translucent edges.
 pub fn resample_rgba_lanczos3(icon: &RgbaIcon, max_dim: u32, allow_upscale: bool) -> RgbaIcon {
     if max_dim == 0 || icon.width == 0 || icon.height == 0 {
         return icon.clone();

@@ -36,7 +36,7 @@ impl Storage {
         text: &str,
         max_unpinned: usize,
     ) -> Result<(i64, Vec<String>)> {
-        self.upsert_clipboard_text_at_with_limit(text, now_epoch_secs(), max_unpinned.max(1))
+        self.upsert_clipboard_text_at_with_limit(text, now_epoch_secs(), max_unpinned)
     }
 
     pub fn upsert_clipboard_text_at(&self, text: &str, now: i64) -> Result<(i64, Vec<String>)> {

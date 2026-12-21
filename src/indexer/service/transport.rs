@@ -21,7 +21,6 @@ pub(super) fn send_pipe_request(payload: &[u8]) -> Result<Vec<u8>> {
 
 pub(super) fn send_pipe_request_to(pipe_name: &str, payload: &[u8]) -> Result<Vec<u8>> {
     let wide = to_wide_null(pipe_name);
-    // Quick non-blocking wait check so missing service fails in <1ms.
     let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 25) };
     let handle = unsafe {
         CreateFileW(

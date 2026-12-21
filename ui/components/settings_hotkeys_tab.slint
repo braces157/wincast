@@ -153,7 +153,6 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         color: Theme.text_primary;
     }
 
-    // Active global hotkey recorder banner (when triggered from an App/Command/Window)
     if root.pending_hotkey_title != "" && root.recording_keybind != "": Rectangle {
         border-radius: Theme.radius_row;
         background: Theme.accent_soft_bg;
@@ -197,7 +196,6 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         }
     }
 
-    // Inline alias setter banner (when triggered via "Set Alias" from Action Panel)
     if root.pending_alias_item_id != "": Rectangle {
         border-radius: Theme.radius_row;
         background: Theme.surface_card;
@@ -273,7 +271,6 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         }
     }
 
-    // 1. Pinned Favorites
     Text {
         text: "Pinned Favorites (top of Root Search)";
         font-family: Theme.font_sans;
@@ -356,7 +353,6 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         }
     }
 
-    // 2. Active System-Wide Global Hotkeys
     Text {
         text: "Active Global Hotkeys (work from any app)";
         font-family: Theme.font_sans;
@@ -474,7 +470,6 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         }
     }
 
-    // 3. Quick-Bind Popular Commands & Window Snaps
     Text {
         text: "Quick-Bind Built-In Commands & Window Snaps";
         font-family: Theme.font_sans;
@@ -606,7 +601,6 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         }
     }
 
-    // 4. Custom Aliases
     Text {
         text: "Custom Aliases (short keywords for instant launch)";
         font-family: Theme.font_sans;

@@ -28,7 +28,6 @@ impl ClipboardCapture {
     }
 }
 
-// main constructs SharedRuntime with the handle returned by spawn_clipboard_persist_worker.
 pub struct ClipboardRuntime {
     pub(super) tx: mpsc::SyncSender<(u64, ClipboardPersistJob)>,
     pub(super) clipboard_clear_epoch: Arc<AtomicU64>,

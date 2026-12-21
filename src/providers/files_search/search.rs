@@ -187,7 +187,7 @@ where
             file_hit_to_result(
                 FileHit {
                     name,
-                    path: path.to_string_lossy().to_string(),
+                    path: path.to_string_lossy().into_owned(),
                     is_dir,
                     score: 0,
                 },

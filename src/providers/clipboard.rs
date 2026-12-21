@@ -484,7 +484,6 @@ mod tests {
 
         let provider = ClipboardProvider::new(Arc::clone(&storage));
 
-        // Filter to Files only.
         let file_items = provider.query(&mk_ctx("", ClipboardFilter::Files));
         assert_eq!(file_items.len(), 1);
         assert_eq!(file_items[0].id, format!("clip:{files_id}"));
@@ -493,13 +492,11 @@ mod tests {
         assert!(file_items[0].subtitle.contains("Explorer"));
         assert!(file_items[0].subtitle.contains("2 files"));
 
-        // Search by source_app in SQLite.
         let code_items = provider.query(&mk_ctx("code", ClipboardFilter::All));
         assert_eq!(code_items.len(), 1);
         assert_eq!(code_items[0].id, format!("clip:{text_id}"));
         assert!(code_items[0].subtitle.contains("Code"));
 
-        // Execute paste on files returns PasteFiles.
         let env = ExecEnv::new(0, Arc::clone(&storage), std::env::temp_dir());
         let out = provider
             .execute(&format!("clip:{files_id}"), "paste", &env)
@@ -517,7 +514,6 @@ mod tests {
             other => panic!("expected PasteFiles, got {other:?}"),
         }
 
-        // Execute paste_trimmed collapses whitespace into single line.
         let out = provider
             .execute(&format!("clip:{text_id}"), "paste_trimmed", &env)
             .unwrap();
@@ -526,7 +522,6 @@ mod tests {
             other => panic!("expected PasteText, got {other:?}"),
         }
 
-        // Execute clear_unpinned returns ConfirmClearClipboard without deleting entries.
         let out = provider
             .execute(&format!("clip:{text_id}"), "clear_unpinned", &env)
             .unwrap();
@@ -551,7 +546,6 @@ mod tests {
         let provider = ClipboardProvider::new(Arc::clone(&storage));
         let env = ExecEnv::new(0, Arc::clone(&storage), std::env::temp_dir());
 
-        // With bump disabled, last_copied_at remains 100.
         let _ = provider
             .execute(&format!("clip:{old_id}"), "paste", &env)
             .unwrap();
@@ -566,7 +560,6 @@ mod tests {
             100
         );
 
-        // Enable bump and paste again: last_copied_at advances.
         {
             let guard = storage.lock().unwrap();
             let settings = AppSettings {

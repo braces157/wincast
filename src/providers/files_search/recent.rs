@@ -117,7 +117,7 @@ impl FilesSearchProvider {
                 if let Some(dir) = maybe_dir
                     && dir.is_dir()
                 {
-                    let path_str = dir.to_string_lossy().to_string();
+                    let path_str = dir.to_string_lossy().into_owned();
                     items.push(ResultItem {
                         id: format!("file:{path_str}"),
                         provider_id: "files",
@@ -152,7 +152,7 @@ impl FilesSearchProvider {
                 .to_string();
             let hit = FileHit {
                 name,
-                path: entry.path.to_string_lossy().to_string(),
+                path: entry.path.to_string_lossy().into_owned(),
                 is_dir: entry.is_dir,
                 score: 0,
             };

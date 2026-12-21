@@ -1,15 +1,8 @@
 #[inline]
-pub(crate) fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
-}
-
-#[inline]
 pub(crate) fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len()
-        && haystack[..needle.len()]
-            .iter()
-            .zip(needle)
-            .all(|(&h, &n)| h.eq_ignore_ascii_case(&n))
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
 }
 
 #[inline]
@@ -107,10 +100,7 @@ pub(crate) fn is_word_boundary_match_ascii_ci(haystack: &[u8], needle: &[u8]) ->
             return false;
         };
         let abs = start + rel;
-        if abs == 0 {
-            return true;
-        }
-        if !haystack[abs - 1].is_ascii_alphanumeric() {
+        if abs == 0 || !haystack[abs - 1].is_ascii_alphanumeric() {
             return true;
         }
         start = abs + needle.len();

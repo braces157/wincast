@@ -53,7 +53,7 @@ pub(super) fn is_local_app_icon_path(path: &str) -> bool {
 }
 
 pub(super) fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::core::to_wide_null(path);
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
     let size = SIZE {

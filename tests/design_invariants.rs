@@ -1,8 +1,3 @@
-//! Executable invariants replacing unstructured prose from `DESIGN.md` and
-//! `assets/brand/BRAND_GUIDELINES.md`.
-//!
-//! Runs automatically under `cargo test --locked` and `cargo clippy --all-targets`.
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,7 +75,6 @@ impl Rgba {
     }
 }
 
-/// Extract the full right-hand expression of `out property <color> <name>: <expr>;` from `ui/theme.slint`.
 fn extract_theme_property<'a>(theme_src: &'a str, prop_name: &str) -> &'a str {
     let needle = format!("out property <color> {prop_name}:");
     let start = theme_src
@@ -94,7 +88,6 @@ fn extract_theme_property<'a>(theme_src: &'a str, prop_name: &str) -> &'a str {
     rest[..end].trim()
 }
 
-/// Extract all `#RRGGBB` and `rgba(...)` literals in source order from a Slint expression.
 fn extract_color_literals(expr: &str) -> Vec<Rgba> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
@@ -136,7 +129,6 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
     let theme_src =
         fs::read_to_string(repo_root().join("ui/theme.slint")).expect("read ui/theme.slint");
 
-    // surface_window has 3 dark modes (Acrylic, Solid, Mica) then 3 light modes (Acrylic, Solid, Mica).
     let surfaces = extract_color_literals(extract_theme_property(&theme_src, "surface_window"));
     assert_eq!(
         surfaces.len(),
@@ -178,7 +170,6 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
         }
     }
 
-    // Selected row contrast
     let (dark_sel_bg, light_sel_bg) = parse_dark_light_pair(&theme_src, "row_selected_bg");
     for prop in ["text_selected_primary", "text_selected_secondary"] {
         let (dark_fg, light_fg) = parse_dark_light_pair(&theme_src, prop);
@@ -204,7 +195,7 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
         }
     }
 
-    // 6 Accent presets (indices 1..=5 then default 0 in dark, then 1..=5 then default 0 in light)
+    // Each mode lists presets 1 through 5 before the default (0).
     let accents = extract_color_literals(extract_theme_property(&theme_src, "accent"));
     assert_eq!(
         accents.len(),
@@ -214,7 +205,6 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
     let dark_accents = &accents[0..6];
     let light_accents = &accents[6..12];
 
-    // Default brand accents (last branch in each mode: Fluent Sky #60CDFF and Cast Cobalt #0052A3)
     let fluent_sky = Rgba::from_hex("#60CDFF");
     let cast_cobalt = Rgba::from_hex("#0052A3");
     let obsidian = Rgba::from_hex("#18181C");
@@ -240,8 +230,6 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
         "Cast Cobalt (#0052A3) on White (#FFFFFF) must clear WCAG AAA (actual ~7.71:1)"
     );
 
-    // Every accent preset must clear WCAG AA graphical contrast (>= 3.0:1) on window surfaces
-    // and >= 4.5:1 against its paired accent_text_on foreground.
     let (dark_accent_fg, light_accent_fg) = parse_dark_light_pair(&theme_src, "accent_text_on");
 
     for (idx, &acc) in dark_accents.iter().enumerate() {
@@ -326,7 +314,7 @@ fn slint_ui_uses_theme_tokens_and_preserves_software_renderer_budget() {
         }
     }
 
-    // DWM owns the outer window shadow; only the floating Action Panel overlay may cast a Slint shadow.
+    // DWM draws the outer window shadow.
     assert!(
         drop_shadow_files
             .iter()
@@ -371,7 +359,6 @@ fn brand_master_svgs_pass_flat_vector_and_palette_audit() {
             );
         }
 
-        // Validate every hex color attribute in the SVG.
         let bytes = src.as_bytes();
         let mut i = 0;
         let mut used_hexes = BTreeSet::new();
@@ -408,7 +395,6 @@ fn brand_master_svgs_pass_flat_vector_and_palette_audit() {
 fn brand_windows_and_web_assets_exist() {
     let root = repo_root();
 
-    // Check assets/app.rc quoted paths exist relative to assets/
     let rc = fs::read_to_string(root.join("assets/app.rc")).expect("read assets/app.rc");
     for line in rc.lines() {
         if let Some(first) = line.find('"')
@@ -424,7 +410,6 @@ fn brand_windows_and_web_assets_exist() {
         }
     }
 
-    // Check site.webmanifest icon paths exist under assets/brand/web-icons/
     let manifest_path = root.join("assets/brand/web-icons/site.webmanifest");
     let manifest: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read site.webmanifest"))
@@ -546,7 +531,6 @@ fn markdown_docs_have_valid_relative_links_and_no_machine_paths() {
         );
 
         let base_dir = path.parent().unwrap();
-        // Check Markdown `[label](target)` links
         let mut rest = src.as_str();
         while let Some(open) = rest.find("](") {
             rest = &rest[open + 2..];
@@ -568,7 +552,6 @@ fn markdown_docs_have_valid_relative_links_and_no_machine_paths() {
             }
         }
 
-        // Check HTML `src="..."` and `srcset="..."` attributes
         for attr in ["src=\"", "srcset=\""] {
             let mut cursor = src.as_str();
             while let Some(idx) = cursor.find(attr) {

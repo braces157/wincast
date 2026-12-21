@@ -345,7 +345,6 @@ pub(super) fn identify_source(
     foreground: impl FnOnce() -> HWND,
     identify: impl FnOnce(HWND) -> Option<String>,
 ) -> Option<String> {
-    // Only ownerless clipboard data may use the foreground heuristic.
     let hwnd = match owner {
         Ok(hwnd) => hwnd,
         Err(HRESULT(0)) => foreground(),

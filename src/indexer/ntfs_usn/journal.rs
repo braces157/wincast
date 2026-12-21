@@ -13,7 +13,9 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{
+    ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE, GetLastError,
+};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -102,9 +104,8 @@ fn tail_usn_journal(
             )
         };
         if res.is_err() {
-            let err = unsafe { GetLastError() }.0;
-            // ERROR_JOURNAL_NOT_ACTIVE (1179) or ERROR_JOURNAL_ENTRY_DELETED (1181)
-            if err == 1179 || err == 1181 {
+            let err = unsafe { GetLastError() };
+            if matches!(err, ERROR_JOURNAL_NOT_ACTIVE | ERROR_JOURNAL_ENTRY_DELETED) {
                 request_rebuild();
                 return;
             }
