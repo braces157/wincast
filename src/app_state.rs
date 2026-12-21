@@ -244,6 +244,7 @@ pub struct UiState {
     pub dock_targets: Vec<(String, &'static str)>,
     pub selected_index: usize,
     pub current_gen: u64,
+    launcher_session: u64,
     pub accept_responses: bool,
     pub all_actions: Vec<ActionItem>,
     pub toast_timer: Timer,
@@ -262,6 +263,7 @@ impl Default for UiState {
             dock_targets: Vec::new(),
             selected_index: 0,
             current_gen: 0,
+            launcher_session: 0,
             accept_responses: true,
             all_actions: Vec::new(),
             toast_timer: Timer::default(),
@@ -378,6 +380,11 @@ pub fn sync_window_geometry_for_window(rt: &Arc<SharedRuntime>, win: &AppWindow)
 
 pub fn wake_launcher(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
     let _ = rt.ext_host.reap_idle();
+    {
+        let mut state = ui.borrow_mut();
+        state.launcher_session = state.launcher_session.wrapping_add(1);
+    }
+    win.set_is_loading(false);
     win.set_is_open(true);
     if !win.get_settings_open() {
         sync_mode_chrome(rt, ui, win);
@@ -980,6 +987,46 @@ fn set_actions_model(win: &AppWindow, actions: &[ActionItem], filter: &str) {
     win.set_actions(ModelRc::new(VecModel::from(rows)));
 }
 
+#[derive(Clone, Copy)]
+struct PasteTarget {
+    hwnd: isize,
+    session: u64,
+}
+
+impl PasteTarget {
+    fn new(ui: &RefCell<UiState>, hwnd: isize) -> Self {
+        Self {
+            hwnd,
+            session: ui.borrow().launcher_session,
+        }
+    }
+
+    fn is_current(self, session: u64, open: bool, hwnd: isize) -> bool {
+        open && self.session == session && self.hwnd != 0 && self.hwnd == hwnd
+    }
+}
+
+fn complete_slow_action(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    weak: &Weak<AppWindow>,
+    win: &AppWindow,
+    target: PasteTarget,
+    outcome: ExecOutcome,
+) {
+    if matches!(
+        &outcome,
+        ExecOutcome::PasteText(_) | ExecOutcome::PasteImage(_) | ExecOutcome::PasteFiles(_)
+    ) && !target.is_current(
+        ui.borrow().launcher_session,
+        win.get_is_open() && rt.host.is_logical_open(),
+        rt.host.previous_hwnd(),
+    ) {
+        return;
+    }
+    handle_outcome_at(rt, ui, weak, win, outcome, target.hwnd);
+}
+
 fn is_slow_command(provider_id: &str, item_id: &str) -> bool {
     provider_id == "scripts"
         || provider_id == "kill_process"
@@ -1085,6 +1132,7 @@ pub fn execute_selected_action(
     .with_target_monitor(rt.host.active_monitor());
 
     if is_slow_command(item.provider_id, &item.id) {
+        let target = PasteTarget::new(ui, env.previous_hwnd);
         win.set_is_loading(true);
         let rt_bg = Arc::clone(rt);
         let provider_id = item.provider_id;
@@ -1097,9 +1145,14 @@ pub fn execute_selected_action(
             let _ = slint::invoke_from_event_loop(move || {
                 crate::with_ui_ctx(|rt_ui, ui_ctx, _| {
                     let Some(win_up) = w_bg.upgrade() else { return };
+                    if ui_ctx.borrow().launcher_session != target.session || !win_up.get_is_open() {
+                        return;
+                    }
                     win_up.set_is_loading(false);
                     match res {
-                        Ok(outcome) => handle_outcome(rt_ui, ui_ctx, &w_bg, &win_up, outcome),
+                        Ok(outcome) => {
+                            complete_slow_action(rt_ui, ui_ctx, &w_bg, &win_up, target, outcome)
+                        }
                         Err(err) => {
                             show_toast(ui_ctx, &w_bg, &win_up, &format!("Error: {err}"), true)
                         }
@@ -1125,6 +1178,17 @@ pub(crate) fn handle_outcome(
     win_weak: &Weak<AppWindow>,
     win: &AppWindow,
     outcome: ExecOutcome,
+) {
+    handle_outcome_at(rt, ui, win_weak, win, outcome, rt.host.previous_hwnd());
+}
+
+fn handle_outcome_at(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win_weak: &Weak<AppWindow>,
+    win: &AppWindow,
+    outcome: ExecOutcome,
+    target: isize,
 ) {
     match outcome {
         ExecOutcome::Hide => hide_and_release_ui(rt, ui, win),
@@ -1152,9 +1216,15 @@ pub(crate) fn handle_outcome(
             Ok(()) => show_toast(ui, win_weak, win, &toast, false),
             Err(e) => show_toast(ui, win_weak, win, &format!("Copy failed: {e}"), true),
         },
-        ExecOutcome::PasteText(text) => paste_or_warn(rt, ui, win_weak, win, Ok(text)),
-        ExecOutcome::PasteImage(path) => paste_or_warn(rt, ui, win_weak, win, Err(path)),
-        ExecOutcome::PasteFiles(paths) => paste_files_or_warn(rt, ui, win_weak, win, paths),
+        ExecOutcome::PasteText(text) => {
+            paste_at(rt, ui, win_weak, win, target, PastePayload::Text(text))
+        }
+        ExecOutcome::PasteImage(path) => {
+            paste_at(rt, ui, win_weak, win, target, PastePayload::Image(path))
+        }
+        ExecOutcome::PasteFiles(paths) => {
+            paste_at(rt, ui, win_weak, win, target, PastePayload::Files(paths))
+        }
         ExecOutcome::PauseClipboard { minutes } => {
             if minutes == 0 {
                 ui.borrow().clipboard_resume_timer.stop();
@@ -1314,6 +1384,13 @@ pub(crate) fn handle_outcome(
     }
 }
 
+enum PastePayload {
+    Text(String),
+    Image(PathBuf),
+    Files(Vec<PathBuf>),
+}
+
+// ui_bridge still uses the original text/image calling convention.
 pub(crate) fn paste_or_warn(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
@@ -1321,11 +1398,26 @@ pub(crate) fn paste_or_warn(
     win: &AppWindow,
     payload: Result<String, PathBuf>,
 ) {
-    let target = rt.host.previous_hwnd();
+    let payload = match payload {
+        Ok(text) => PastePayload::Text(text),
+        Err(path) => PastePayload::Image(path),
+    };
+    paste_at(rt, ui, win_weak, win, rt.host.previous_hwnd(), payload);
+}
+
+fn paste_at(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win_weak: &Weak<AppWindow>,
+    win: &AppWindow,
+    target: isize,
+    payload: PastePayload,
+) {
     if !is_current_process_elevated() && is_window_elevated(target) {
         let copy_res = match &payload {
-            Ok(t) => copy_text_to_clipboard(t, true),
-            Err(p) => copy_image_to_clipboard(p, true),
+            PastePayload::Text(t) => copy_text_to_clipboard(t, true),
+            PastePayload::Image(p) => copy_image_to_clipboard(p, true),
+            PastePayload::Files(paths) => copy_files_to_clipboard(paths, true),
         };
         match copy_res {
             Ok(()) => show_toast(
@@ -1341,43 +1433,11 @@ pub(crate) fn paste_or_warn(
     }
     hide_immediately(rt, win);
     let res = match payload {
-        Ok(t) => paste_text_to_window(&t, target),
-        Err(p) => paste_image_to_window(&p, target),
+        PastePayload::Text(t) => paste_text_to_window(&t, target),
+        PastePayload::Image(p) => paste_image_to_window(&p, target),
+        PastePayload::Files(paths) => paste_files_to_window(&paths, target),
     };
     match res {
-        Ok(PasteResult::CopiedAdminFallback(msg)) => {
-            show_toast(ui, win_weak, win, &msg, true);
-        }
-        Err(err) => {
-            show_toast(ui, win_weak, win, &format!("Paste failed: {err}"), true);
-        }
-        Ok(PasteResult::Pasted) => {}
-    }
-}
-
-pub(crate) fn paste_files_or_warn(
-    rt: &Arc<SharedRuntime>,
-    ui: &Rc<RefCell<UiState>>,
-    win_weak: &Weak<AppWindow>,
-    win: &AppWindow,
-    paths: Vec<PathBuf>,
-) {
-    let target = rt.host.previous_hwnd();
-    if !is_current_process_elevated() && is_window_elevated(target) {
-        match copy_files_to_clipboard(&paths, true) {
-            Ok(()) => show_toast(
-                ui,
-                win_weak,
-                win,
-                "Copied — press Ctrl+V (target window is Admin)",
-                true,
-            ),
-            Err(err) => show_toast(ui, win_weak, win, &format!("Copy failed: {err}"), true),
-        }
-        return;
-    }
-    hide_immediately(rt, win);
-    match paste_files_to_window(&paths, target) {
         Ok(PasteResult::CopiedAdminFallback(msg)) => {
             show_toast(ui, win_weak, win, &msg, true);
         }
@@ -1821,6 +1881,7 @@ fn dispatch_custom_hotkey(
                 let rt_bg = Arc::clone(rt);
                 let target_id = b.target_id.clone();
                 let prev_hwnd = rt.host.snapshot_previous_window();
+                let target = PasteTarget::new(ui, prev_hwnd);
                 let monitor = rt.host.current_target_monitor();
                 let _ = std::thread::Builder::new()
                     .name("wincast-hotkey-cmd".to_string())
@@ -1838,7 +1899,7 @@ fn dispatch_custom_hotkey(
                             let _ = slint::invoke_from_event_loop(move || {
                                 crate::with_ui_ctx(|rt, ui, weak| {
                                     if let Some(win) = weak.upgrade() {
-                                        handle_outcome(rt, ui, weak, &win, outcome);
+                                        complete_slow_action(rt, ui, weak, &win, target, outcome);
                                     }
                                 });
                             });

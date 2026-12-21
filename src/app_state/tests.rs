@@ -150,3 +150,18 @@ fn query_projection_preserves_sections_selection_and_icons() {
         assert_eq!(win.get_primary_action_label(), "Open item");
     });
 }
+
+#[test]
+fn slow_paste_completion_cannot_target_reopened_launcher_session() {
+    with_window(|rt, ui, win| {
+        let target = PasteTarget::new(ui, 41);
+        let session = ui.borrow().launcher_session;
+        assert!(target.is_current(session, true, 41));
+        assert!(!target.is_current(session, false, 41));
+        assert!(!target.is_current(session, true, 42));
+        assert!(!PasteTarget::new(ui, 0).is_current(session, true, 0));
+        hide_immediately(rt, win);
+        wake_launcher(rt, ui, win);
+        assert!(!target.is_current(ui.borrow().launcher_session, true, 41));
+    });
+}
