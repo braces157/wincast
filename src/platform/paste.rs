@@ -275,17 +275,16 @@ fn inject_ctrl_v(mut send: impl FnMut(&[INPUT]) -> usize) -> bool {
         key(VK_CONTROL, true),
     ];
     // The inserted prefix determines which keys are still down.
-    match send(&inputs) {
+    let releases = match send(&inputs) {
         4 => return true,
-        1 | 3 => {
-            send(&inputs[3..]);
-        }
-        2 => {
-            if send(&inputs[2..]) < 2 {
-                send(&inputs[3..]);
-            }
-        }
-        _ => {}
+        1 | 3 => &inputs[3..],
+        2 => &inputs[2..],
+        _ => return false,
+    };
+    let released = send(releases);
+    // If cleanup itself is partial, attempt each remaining release once.
+    for key in releases.iter().skip(released) {
+        send(std::slice::from_ref(key));
     }
     false
 }
@@ -648,5 +647,22 @@ mod tests {
             assert_eq!(ok, sent == 4);
             assert_eq!(cleanup, expected);
         }
+    }
+
+    #[test]
+    fn partial_cleanup_retries_only_unreleased_keys() {
+        let mut counts = [2, 1, 1].into_iter();
+        let mut keys = Vec::new();
+        assert!(!inject_ctrl_v(|batch| {
+            keys.push(
+                batch
+                    .iter()
+                    .map(|input| unsafe { input.Anonymous.ki.wVk })
+                    .collect::<Vec<_>>(),
+            );
+            counts.next().unwrap()
+        }));
+        assert_eq!(keys[1], [VK_V, VK_CONTROL]);
+        assert_eq!(keys[2], [VK_CONTROL]);
     }
 }
