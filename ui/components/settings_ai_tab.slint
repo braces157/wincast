@@ -1,0 +1,201 @@
+import { Theme, UiSettingsState } from "../theme.slint";
+import {
+    SettingsButton, SettingsCard, SettingsHeading, SettingsInput, SettingsSegments, SegmentedChip,
+} from "settings_controls.slint";
+
+export component SettingsAiTab inherits VerticalLayout {
+    in-out property <UiSettingsState> state;
+    in-out property <string> draft_ai_model;
+    in-out property <string> draft_ai_base_url;
+    in-out property <string> draft_ai_system_prompt;
+    in-out property <string> draft_ai_api_key;
+
+    callback state_changed(UiSettingsState);
+    callback save_ai_config(int, string, string, string);
+    callback save_ai_api_key(string);
+    callback clear_ai_api_key();
+
+    padding: 0px;
+    spacing: 12px;
+    alignment: start;
+
+    SettingsHeading { text: "AI Assistant"; }
+
+    SettingsCard {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+
+            Text {
+                text: "Provider";
+                font-family: Theme.font_sans;
+                font-size: 11.5px;
+                font-weight: 500;
+                color: Theme.text_secondary;
+            }
+
+            SettingsSegments {
+                inset: 3px;
+
+                SegmentedChip {
+                    label: "Ollama";
+                    active: root.state.ai_provider == 0;
+                    clicked => { root.state.ai_provider = 0; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "OpenAI";
+                    active: root.state.ai_provider == 1;
+                    clicked => { root.state.ai_provider = 1; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Anthropic";
+                    active: root.state.ai_provider == 2;
+                    clicked => { root.state.ai_provider = 2; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Gemini";
+                    active: root.state.ai_provider == 3;
+                    clicked => { root.state.ai_provider = 3; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "DeepSeek";
+                    active: root.state.ai_provider == 4;
+                    clicked => { root.state.ai_provider = 4; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Custom";
+                    active: root.state.ai_provider == 5;
+                    clicked => { root.state.ai_provider = 5; root.state_changed(root.state); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Model Name";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                }
+                SettingsInput {
+                    text <=> root.draft_ai_model;
+                    placeholder: "workbuddy-ai/hy4flash / llama3.2 / gpt-4o-mini";
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Base URL";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                }
+                SettingsInput {
+                    text <=> root.draft_ai_base_url;
+                    placeholder: "http://127.0.0.1:3425/v1";
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "System Prompt";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                }
+                SettingsInput {
+                    text <=> root.draft_ai_system_prompt;
+                    placeholder: "Be concise and helpful.";
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                SettingsButton {
+                    label: "Save AI Settings";
+                    primary: true;
+                    clicked => {
+                        root.state.ai_model = root.draft_ai_model;
+                        root.state.ai_base_url = root.draft_ai_base_url;
+                        root.state.ai_system_prompt = root.draft_ai_system_prompt;
+                        root.save_ai_config(
+                            root.state.ai_provider,
+                            root.draft_ai_model,
+                            root.draft_ai_base_url,
+                            root.draft_ai_system_prompt
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    SettingsHeading { text: "API Key (Windows Credential Manager)"; }
+
+    SettingsCard {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: stretch;
+
+                SettingsInput {
+                    horizontal-stretch: 1;
+                    text <=> root.draft_ai_api_key;
+                    password: true;
+                    placeholder: root.state.ai_has_api_key ? "•••••••••••••••• (stored securely)" : "Paste API key...";
+                }
+
+                Rectangle {
+                    width: key_badge.preferred-width + 14px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_pill;
+                    background: Theme.badge_bg;
+                    border-width: 1px;
+                    border-color: Theme.badge_border;
+
+                    key_badge := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.state.ai_has_api_key ? "Saved" : "Not Set";
+                        font-family: Theme.font_sans;
+                        font-size: 10.5px;
+                        font-weight: 500;
+                        color: root.state.ai_has_api_key ? Theme.text_primary : Theme.text_muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+
+                SettingsButton {
+                    label: "Clear Key";
+                    destructive: true;
+                    clicked => {
+                        root.draft_ai_api_key = "";
+                        root.clear_ai_api_key();
+                    }
+                }
+
+                SettingsButton {
+                    label: "Save Key";
+                    primary: true;
+                    clicked => {
+                        root.save_ai_api_key(root.draft_ai_api_key);
+                        root.draft_ai_api_key = "";
+                    }
+                }
+            }
+        }
+    }
+}

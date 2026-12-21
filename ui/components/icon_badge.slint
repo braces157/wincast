@@ -92,25 +92,6 @@ export component SearchLensIcon inherits Path {
     LineTo { x: 17.5; y: 17.5; }
 }
 
-export component ModeIcon inherits Image {
-    in property <string> mode_label: "";
-    in property <length> size: 16px;
-    in property <color> tint: #FFFFFF;
-    width: root.size;
-    height: root.size;
-    colorize: root.tint;
-    source: root.mode_label == "Clipboard" ? @image-url("../../assets/icons/clipboard.svg")
-        : root.mode_label == "Files" ? @image-url("../../assets/icons/files.svg")
-        : root.mode_label == "AI Chat" ? @image-url("../../assets/icons/ai.svg")
-        : root.mode_label == "Snippets" ? @image-url("../../assets/icons/snippets.svg")
-        : root.mode_label == "Quicklinks" ? @image-url("../../assets/icons/quicklinks.svg")
-        : root.mode_label == "Window" ? @image-url("../../assets/icons/window.svg")
-        : root.mode_label == "Kill Process" ? @image-url("../../assets/icons/kill.svg")
-        : root.mode_label == "Smart Paste" ? @image-url("../../assets/icons/clipboard.svg")
-        : root.mode_label == "Settings" ? @image-url("../../assets/icons/settings.svg")
-        : @image-url("../../assets/icons/script.svg");
-}
-
 export component IconBadge inherits Rectangle {
     in property <string> icon_key: "";
     in property <bool> has_icon: false;

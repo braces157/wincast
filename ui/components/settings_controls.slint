@@ -1,0 +1,250 @@
+import { Theme } from "../theme.slint";
+
+export component SettingsToggle inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.checked ? Theme.toggle_on_bg : Theme.toggle_off_bg;
+    animate background { duration: 110ms; easing: ease-out; }
+
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        x: root.checked ? 19px : 3px;
+        y: 3px;
+        background: root.checked ? Theme.toggle_on_knob : Theme.toggle_off_knob;
+        animate x { duration: 110ms; easing: cubic-bezier(0.23, 1.0, 0.32, 1.0); }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+export component SettingsButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> destructive: false;
+    callback clicked();
+
+    height: 28px;
+    width: btn_txt.preferred-width + 22px;
+    border-radius: Theme.radius_pill;
+    background: root.destructive
+        ? (btn_touch.pressed || btn_touch.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        : root.primary
+        ? Theme.btn_primary_bg
+        : (btn_touch.pressed
+            ? Theme.row_pressed_bg
+            : (btn_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill));
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+    animate background { duration: 90ms; easing: ease-out; }
+
+    btn_txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: root.destructive
+            ? Theme.destructive
+            : root.primary
+            ? Theme.btn_primary_fg
+            : Theme.text_primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    btn_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> password: false;
+
+    height: 30px;
+    border-radius: Theme.radius_pill;
+    background: Theme.surface_input;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.accent_border : Theme.divider;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+
+            if root.text == "": Text {
+                width: 100%;
+                height: 100%;
+                text: root.placeholder;
+                font-family: Theme.font_sans;
+                font-size: 12px;
+                color: Theme.text_muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            field := TextInput {
+                width: 100%;
+                height: 100%;
+                text <=> root.text;
+                single-line: true;
+                input-type: root.password ? InputType.password : InputType.text;
+                font-family: Theme.font_sans;
+                font-size: 12px;
+                color: Theme.text_primary;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent_selection;
+                selection-foreground-color: Theme.text_selected_primary;
+            }
+        }
+    }
+}
+
+export component SettingsSegments inherits Rectangle {
+    in property <length> inset: 2px;
+
+    height: 24px + 2 * root.inset;
+    border-radius: Theme.radius_pill;
+    background: Theme.surface_input;
+
+    HorizontalLayout {
+        padding: root.inset;
+        spacing: root.inset;
+        @children
+    }
+}
+
+export component SegmentedChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 24px;
+    horizontal-stretch: 1;
+    border-radius: 5px;
+    background: root.active
+        ? Theme.surface_segment_active
+        : (seg_touch.has-hover ? Theme.row_hover_bg : transparent);
+    animate background { duration: 105ms; easing: ease-out; }
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-family: Theme.font_sans;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    seg_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> show_divider: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        if root.show_divider: Rectangle {
+            height: 1px;
+            background: Theme.divider;
+        }
+
+        HorizontalLayout {
+            padding-top: 9px;
+            padding-bottom: 9px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.title;
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    overflow: elide;
+                }
+
+                if root.subtitle != "": Text {
+                    text: root.subtitle;
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_muted;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    @children
+                }
+            }
+        }
+    }
+}
+
+export component SettingsCardFrame inherits Rectangle {
+    border-radius: Theme.radius_row;
+    background: Theme.surface_card;
+    border-width: 1px;
+    border-color: Theme.divider;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+        @children
+    }
+}
+
+export component SettingsCard inherits SettingsCardFrame {
+    border-radius: Theme.radius_panel;
+    clip: false;
+}
+
+export component SettingsHeading inherits Text {
+    font-family: Theme.font_sans;
+    font-size: 13px;
+    font-weight: 600;
+    color: Theme.text_primary;
+}

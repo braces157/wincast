@@ -1,17 +1,5 @@
 import { Theme, UiSettingsState } from "../theme.slint";
-
-component ShortcutCard inherits Rectangle {
-    border-radius: Theme.radius_row;
-    background: Theme.surface_card;
-    border-width: 1px;
-    border-color: Theme.divider;
-    clip: true;
-
-    VerticalLayout {
-        spacing: 0px;
-        @children
-    }
-}
+import { SettingsCardFrame } from "settings_controls.slint";
 
 component KeybindRow inherits Rectangle {
     in property <string> bind_id: "";
@@ -213,7 +201,7 @@ export component SettingsShortcutsTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    ShortcutCard {
+    SettingsCardFrame {
         KeybindRow {
             show_divider: false;
             bind_id: "toggle_actions";
@@ -275,7 +263,7 @@ export component SettingsShortcutsTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    ShortcutCard {
+    SettingsCardFrame {
         KeybindRow {
             show_divider: false;
             bind_id: "run_admin";
@@ -347,7 +335,7 @@ export component SettingsShortcutsTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    ShortcutCard {
+    SettingsCardFrame {
         KeybindRow {
             show_divider: false;
             bind_id: "pin_item";

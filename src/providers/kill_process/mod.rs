@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow};
 
 use crate::core::types::{ExecEnv, ExecOutcome, QueryContext, ResultItem, ViewMode};
 use crate::providers::Provider;
+use crate::providers::files_search::reveal_path_in_explorer;
 
 pub use identity::{
     ProcessInfo, ProcessTarget, format_app_item_id, format_single_pid_item_id, hash_exe_path,
@@ -29,7 +30,7 @@ pub use win32::{enumerate_running_processes, try_enumerate_running_processes};
 
 use identity::matches_app_group;
 use terminate::{kill_app_group_and_trees, kill_single_pid_or_tree};
-use win32::{query_process_image, reveal_in_explorer, try_enumerate_running_processes_with_cancel};
+use win32::{query_process_image, try_enumerate_running_processes_with_cancel};
 
 const PROCESS_CACHE_TTL: Duration = Duration::from_millis(2000);
 
@@ -165,7 +166,7 @@ impl Provider for KillProcessProvider {
                             .and_then(|p| p.exe_path)
                     })
                     .ok_or_else(|| anyhow!("Executable path unavailable for {name} (PID {pid})"))?;
-                reveal_in_explorer(Path::new(&exe), env.target_monitor)?;
+                reveal_path_in_explorer(Path::new(&exe), env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "refresh" => Ok(ExecOutcome::RefreshResults),

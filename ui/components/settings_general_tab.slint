@@ -1,0 +1,323 @@
+import { Theme, UiSettingsState } from "../theme.slint";
+import {
+    SettingsButton, SettingsCard, SettingsHeading, SettingsInput,
+    SettingsRow, SettingsSegments, SettingsToggle, SegmentedChip,
+} from "settings_controls.slint";
+
+export component SettingsGeneralTab inherits VerticalLayout {
+    in-out property <UiSettingsState> state;
+    in-out property <string> recording_keybind;
+    in-out property <bool> clipboard_bump_on_paste;
+    in-out property <int> clipboard_retention_days;
+    in-out property <int> clipboard_max_image_mb;
+    in-out property <string> draft_clipboard_excluded_apps;
+
+    callback state_changed(UiSettingsState);
+    callback toggle_clipboard_bump(bool);
+    callback save_clipboard_excluded_apps(string);
+    callback set_clipboard_retention_days(int);
+    callback set_clipboard_max_image_mb(int);
+
+    padding: 0px;
+    spacing: 12px;
+    alignment: start;
+
+    SettingsHeading { text: "General"; }
+
+    SettingsCard {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: stretch;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Launcher Hotkey";
+                    font-family: Theme.font_sans;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 0;
+                    width: max(126px, custom_hk_txt.preferred-width + 20px);
+                    height: 24px;
+                    border-radius: Theme.radius_pill;
+                    background: root.recording_keybind == "launcher_hotkey"
+                        ? Theme.accent_soft_bg
+                        : (custom_hk_ta.has-hover ? Theme.row_selected_bg : Theme.surface_input);
+                    border-width: 1px;
+                    border-color: root.recording_keybind == "launcher_hotkey" ? Theme.accent : Theme.divider;
+
+                    custom_hk_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.recording_keybind == "launcher_hotkey"
+                            ? "Press keys…"
+                            : (root.state.hotkey_label != "" ? root.state.hotkey_label : "Record Custom");
+                        font-family: root.recording_keybind == "launcher_hotkey" ? Theme.font_sans : Theme.font_mono;
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: root.recording_keybind == "launcher_hotkey" ? Theme.accent : Theme.text_primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    custom_hk_ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.recording_keybind = (root.recording_keybind == "launcher_hotkey" ? "" : "launcher_hotkey");
+                        }
+                    }
+                }
+            }
+
+            SettingsSegments {
+                inset: 3px;
+
+                SegmentedChip {
+                    label: "Alt+Space";
+                    active: root.state.hotkey_preset == 0;
+                    clicked => { root.state.hotkey_preset = 0; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Ctrl+Space";
+                    active: root.state.hotkey_preset == 1;
+                    clicked => { root.state.hotkey_preset = 1; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Ctrl+Shift+Spc";
+                    active: root.state.hotkey_preset == 2;
+                    clicked => { root.state.hotkey_preset = 2; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Alt+Q";
+                    active: root.state.hotkey_preset == 3;
+                    clicked => { root.state.hotkey_preset = 3; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Ctrl+Alt+Spc";
+                    active: root.state.hotkey_preset == 4;
+                    clicked => { root.state.hotkey_preset = 4; root.state_changed(root.state); }
+                }
+            }
+
+            if root.state.hotkey_error != "": Text {
+                text: root.state.hotkey_error;
+                font-family: Theme.font_sans;
+                font-size: 11px;
+                color: Theme.warning_text;
+                wrap: word-wrap;
+            }
+        }
+
+        SettingsRow {
+            title: "Launch at Windows Startup";
+            subtitle: "Start Wincast quietly in the system tray when signing in";
+
+            SettingsToggle {
+                checked: root.state.launch_at_startup;
+                toggled(v) => { root.state.launch_at_startup = v; root.state_changed(root.state); }
+            }
+        }
+
+        SettingsRow {
+            title: "Preferred Monitor";
+            subtitle: "Choose which display opens the launcher";
+
+            SettingsSegments {
+                width: 210px;
+
+                SegmentedChip {
+                    label: "Focused";
+                    active: root.state.preferred_monitor == 0;
+                    clicked => { root.state.preferred_monitor = 0; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Cursor";
+                    active: root.state.preferred_monitor == 1;
+                    clicked => { root.state.preferred_monitor = 1; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "Primary";
+                    active: root.state.preferred_monitor == 2;
+                    clicked => { root.state.preferred_monitor = 2; root.state_changed(root.state); }
+                }
+            }
+        }
+
+        SettingsRow {
+            title: "Reset Query on Hide";
+            subtitle: "Return to Root Search and clear query after dismissing";
+
+            SettingsToggle {
+                checked: root.state.reset_query_on_hide;
+                toggled(v) => { root.state.reset_query_on_hide = v; root.state_changed(root.state); }
+            }
+        }
+    }
+
+    SettingsHeading { text: "Clipboard History"; }
+
+    SettingsCard {
+        SettingsRow {
+            show_divider: false;
+            title: "Record Clipboard History";
+            subtitle: "Save copied text and screenshots locally in SQLite";
+
+            SettingsToggle {
+                checked: root.state.clipboard_enabled;
+                toggled(v) => { root.state.clipboard_enabled = v; root.state_changed(root.state); }
+            }
+        }
+
+        SettingsRow {
+            title: "Maximum Stored Items";
+            subtitle: "Unpinned entries beyond this limit are pruned";
+
+            SettingsSegments {
+                width: 192px;
+
+                SegmentedChip {
+                    label: "50";
+                    active: root.state.clipboard_max_items == 50;
+                    clicked => { root.state.clipboard_max_items = 50; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "200";
+                    active: root.state.clipboard_max_items == 200;
+                    clicked => { root.state.clipboard_max_items = 200; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "500";
+                    active: root.state.clipboard_max_items == 500;
+                    clicked => { root.state.clipboard_max_items = 500; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "1000";
+                    active: root.state.clipboard_max_items == 1000;
+                    clicked => { root.state.clipboard_max_items = 1000; root.state_changed(root.state); }
+                }
+            }
+        }
+
+        SettingsRow {
+            title: "Auto-Expire Unpinned";
+            subtitle: "Automatically remove unpinned clipboard entries older than this";
+
+            SettingsSegments {
+                width: 212px;
+
+                SegmentedChip {
+                    label: "7d";
+                    active: root.clipboard_retention_days == 7;
+                    clicked => { root.clipboard_retention_days = 7; root.set_clipboard_retention_days(7); }
+                }
+                SegmentedChip {
+                    label: "30d";
+                    active: root.clipboard_retention_days == 30;
+                    clicked => { root.clipboard_retention_days = 30; root.set_clipboard_retention_days(30); }
+                }
+                SegmentedChip {
+                    label: "90d";
+                    active: root.clipboard_retention_days == 90;
+                    clicked => { root.clipboard_retention_days = 90; root.set_clipboard_retention_days(90); }
+                }
+                SegmentedChip {
+                    label: "Never";
+                    active: root.clipboard_retention_days == 0;
+                    clicked => { root.clipboard_retention_days = 0; root.set_clipboard_retention_days(0); }
+                }
+            }
+        }
+
+        SettingsRow {
+            title: "Max Image Cache";
+            subtitle: "Prune oldest unpinned screenshots when disk cache exceeds this cap";
+
+            SettingsSegments {
+                width: 244px;
+
+                SegmentedChip {
+                    label: "100 MB";
+                    active: root.clipboard_max_image_mb == 100;
+                    clicked => { root.clipboard_max_image_mb = 100; root.set_clipboard_max_image_mb(100); }
+                }
+                SegmentedChip {
+                    label: "250 MB";
+                    active: root.clipboard_max_image_mb == 250;
+                    clicked => { root.clipboard_max_image_mb = 250; root.set_clipboard_max_image_mb(250); }
+                }
+                SegmentedChip {
+                    label: "500 MB";
+                    active: root.clipboard_max_image_mb == 500;
+                    clicked => { root.clipboard_max_image_mb = 500; root.set_clipboard_max_image_mb(500); }
+                }
+                SegmentedChip {
+                    label: "1 GB";
+                    active: root.clipboard_max_image_mb == 1024;
+                    clicked => { root.clipboard_max_image_mb = 1024; root.set_clipboard_max_image_mb(1024); }
+                }
+            }
+        }
+
+        SettingsRow {
+            title: "Move Pasted Items to Top";
+            subtitle: "Bump clipboard entries to the top of history when pasted";
+
+            SettingsToggle {
+                checked: root.clipboard_bump_on_paste;
+                toggled(v) => { root.clipboard_bump_on_paste = v; root.toggle_clipboard_bump(v); }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.divider; }
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Excluded Apps";
+                        font-family: Theme.font_sans;
+                        font-size: 12.5px;
+                        font-weight: 500;
+                        color: Theme.text_primary;
+                    }
+
+                    Text {
+                        text: "Ignore copies from these apps (comma-separated process names)";
+                        font-family: Theme.font_sans;
+                        font-size: 11px;
+                        color: Theme.text_muted;
+                        wrap: word-wrap;
+                    }
+                }
+
+                SettingsButton {
+                    label: "Save";
+                    clicked => { root.save_clipboard_excluded_apps(root.draft_clipboard_excluded_apps); }
+                }
+            }
+
+            SettingsInput {
+                text <=> root.draft_clipboard_excluded_apps;
+                placeholder: "KeePass, 1Password, Bitwarden";
+            }
+        }
+    }
+}
