@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 
+use crate::core::storage::now_epoch_secs;
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
     ViewMode,
@@ -203,7 +204,7 @@ impl Provider for UtilitiesProvider {
         if matches!(lower.as_str(), "timestamp" | "epoch" | "unix" | "now")
             || ("timestamp".starts_with(&lower) && lower.len() >= 4)
         {
-            let secs = now_unix_secs();
+            let secs = now_epoch_secs();
             let iso = format_unix_utc(secs);
             results.push(self.copy_item(
                 CopyKind::Timestamp,
@@ -351,40 +352,25 @@ pub fn generate_uuid_v4() -> String {
     b.copy_from_slice(&random_bytes_32()[..16]);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(b));
     format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
     )
 }
 
 pub fn generate_password(len: usize) -> String {
     const ALPHABET: &[u8] =
         b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*-_+=?";
-    let mut out = String::with_capacity(len);
-    while out.len() < len {
-        for byte in random_bytes_32() {
-            if out.len() >= len {
-                break;
-            }
-            out.push(ALPHABET[(byte as usize) % ALPHABET.len()] as char);
-        }
-    }
-    out
+    std::iter::repeat_with(random_bytes_32)
+        .flatten()
+        .take(len)
+        .map(|byte| ALPHABET[byte as usize % ALPHABET.len()] as char)
+        .collect()
 }
 
 pub fn parse_color(raw: &str) -> Option<(u8, u8, u8)> {
@@ -393,39 +379,42 @@ pub fn parse_color(raw: &str) -> Option<(u8, u8, u8)> {
         return None;
     }
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some((r, g, b));
+        if !matches!(hex.len(), 3 | 6) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
-        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            return Some((r, g, b));
-        }
+        let width = hex.len() / 3;
+        let factor = if width == 1 { 17 } else { 1 };
+        let channel = |offset: usize| {
+            u8::from_str_radix(&hex[offset..offset + width], 16)
+                .ok()
+                .map(|v| v * factor)
+        };
+        return Some((channel(0)?, channel(width)?, channel(2 * width)?));
     }
     let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|t| t.strip_suffix(')')) {
-        let nums: Vec<u8> = inner
-            .split(',')
-            .map(|p| p.trim().parse::<u8>().ok())
-            .collect::<Option<Vec<u8>>>()?;
-        if nums.len() == 3 {
-            return Some((nums[0], nums[1], nums[2]));
-        }
+    let (kind, values) = lower.strip_suffix(')')?.split_once('(')?;
+    let mut parts = values.split(',').map(str::trim);
+    let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
     }
-    if let Some(inner) = lower.strip_prefix("hsl(").and_then(|t| t.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() == 3 {
-            let h: f64 = parts[0].trim_end_matches("deg").parse().ok()?;
-            let sat: f64 = parts[1].trim_end_matches('%').parse().ok()?;
-            let lig: f64 = parts[2].trim_end_matches('%').parse().ok()?;
-            return Some(hsl_to_rgb(h, sat.clamp(0.0, 100.0), lig.clamp(0.0, 100.0)));
+    match kind {
+        "rgb" => Some((a.parse().ok()?, b.parse().ok()?, c.parse().ok()?)),
+        "hsl" => {
+            let percent = |s: &str| {
+                s.trim_end_matches('%')
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| v.clamp(0.0, 100.0))
+            };
+            Some(hsl_to_rgb(
+                a.trim_end_matches("deg").parse().ok()?,
+                percent(b)?,
+                percent(c)?,
+            ))
         }
+        _ => None,
     }
-    None
 }
 
 pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
@@ -496,13 +485,6 @@ fn hsl_to_rgb(h_deg: f64, s_pct: f64, l_pct: f64) -> (u8, u8, u8) {
         (hue2rgb(h) * 255.0).round() as u8,
         (hue2rgb(h - 1.0 / 3.0) * 255.0).round() as u8,
     )
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn parse_unix_timestamp_input(raw: &str) -> Option<String> {
