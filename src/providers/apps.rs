@@ -4,20 +4,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::providers::windows_open::OpenWindowsProvider;
 use anyhow::{Context, Result, anyhow};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, KF_FLAG_DEFAULT,
+    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible, SW_MINIMIZE,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetForegroundWindow, IsIconic, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::BOOL;
+use windows::core::{Interface, PCWSTR};
 
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
@@ -44,12 +46,9 @@ pub struct AppEntry {
     pub keywords: Vec<String>,
 }
 
-pub type HotkeyAssignCallback = Arc<dyn Fn(&str) + Send + Sync>;
-
 pub struct AppsProvider {
     entries: Arc<RwLock<Vec<AppEntry>>>,
     refreshing: Arc<AtomicBool>,
-    on_assign_hotkey: Option<HotkeyAssignCallback>,
 }
 
 impl AppsProvider {
@@ -69,13 +68,7 @@ impl AppsProvider {
         Self {
             entries,
             refreshing,
-            on_assign_hotkey: None,
         }
-    }
-
-    pub fn with_hotkey_callback(mut self, cb: HotkeyAssignCallback) -> Self {
-        self.on_assign_hotkey = Some(cb);
-        self
     }
 
     pub fn refresh_now(&self) -> usize {
@@ -93,12 +86,9 @@ impl AppsProvider {
 
     pub fn toggle_or_launch(&self, app_id: &str, target_monitor: isize) -> Result<ExecOutcome> {
         let entry = self
-            .entries
-            .read()
-            .ok()
-            .and_then(|list| list.iter().find(|e| e.id == app_id).cloned())
+            .find_entry_by_id(app_id)
             .ok_or_else(|| anyhow!("App not found: {app_id}"))?;
-        if let Some(hwnd) = find_window_for_app(&entry.name) {
+        if let Some(hwnd) = find_window_for_app(&entry.target) {
             unsafe {
                 if GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -185,7 +175,6 @@ impl Provider for AppsProvider {
         }
         let q = ctx.query.trim().to_lowercase();
         let limit = if q.is_empty() { 15 } else { 40 };
-        let has_hotkey_cb = self.on_assign_hotkey.is_some();
         let Ok(guard) = self.entries.read() else {
             return Vec::new();
         };
@@ -213,7 +202,7 @@ impl Provider for AppsProvider {
 
         let mut results = Vec::with_capacity(selected.len());
         for (score, entry) in selected {
-            let (icon, actions) = entry_icon_and_actions(&entry.target, has_hotkey_cb);
+            let (icon, actions) = entry_icon_and_actions(&entry.target);
             results.push(ResultItem {
                 id: entry.id,
                 provider_id: self.id(),
@@ -238,10 +227,7 @@ impl Provider for AppsProvider {
             )));
         }
         let entry = self
-            .entries
-            .read()
-            .ok()
-            .and_then(|list| list.iter().find(|e| e.id == item_id).cloned())
+            .find_entry_by_id(item_id)
             .ok_or_else(|| anyhow!("Application entry not found"))?;
         match action_id {
             "" | "open" => {
@@ -271,64 +257,25 @@ impl Provider for AppsProvider {
                     toast: format!("Copied path for {}", entry.name),
                 })
             }
-            "assign_hotkey" => {
-                if let Some(cb) = &self.on_assign_hotkey {
-                    cb(&entry.id);
-                    Ok(ExecOutcome::Toast(format!(
-                        "Hotkey target selected: {}",
-                        entry.name
-                    )))
-                } else {
-                    Ok(ExecOutcome::OpenSettings)
-                }
-            }
             other => Err(anyhow!("Unknown apps action: {other}")),
         }
     }
 }
 
-fn entry_icon_and_actions(
-    target: &AppLaunchTarget,
-    include_hotkey: bool,
-) -> (IconSource, Vec<ActionItem>) {
-    match target {
+fn entry_icon_and_actions(target: &AppLaunchTarget) -> (IconSource, Vec<ActionItem>) {
+    let mut actions = vec![ActionItem::new("open", "Open Application", "Enter")];
+    let path = match target {
         AppLaunchTarget::FilePath(p) => {
-            let mut actions = vec![
-                ActionItem::new("open", "Open Application", "Enter"),
+            actions.extend([
                 ActionItem::new("run_admin", "Run as Administrator", "Ctrl+Shift+Enter"),
                 ActionItem::new("reveal", "Reveal in Explorer", "Ctrl+E"),
-                ActionItem::new("copy_path", "Copy Path", "Ctrl+C"),
-            ];
-            if include_hotkey {
-                actions.push(ActionItem::new(
-                    "assign_hotkey",
-                    "Assign Global Hotkey",
-                    "Ctrl+H",
-                ));
-            }
-            (
-                IconSource::ShellPath(p.to_string_lossy().into_owned()),
-                actions,
-            )
+            ]);
+            p.to_string_lossy().into_owned()
         }
-        AppLaunchTarget::AppsFolderAumid(aumid) => {
-            let mut actions = vec![
-                ActionItem::new("open", "Open Application", "Enter"),
-                ActionItem::new("copy_path", "Copy Path", "Ctrl+C"),
-            ];
-            if include_hotkey {
-                actions.push(ActionItem::new(
-                    "assign_hotkey",
-                    "Assign Global Hotkey",
-                    "Ctrl+H",
-                ));
-            }
-            (
-                IconSource::ShellPath(format!("shell:AppsFolder\\{aumid}")),
-                actions,
-            )
-        }
-    }
+        AppLaunchTarget::AppsFolderAumid(aumid) => format!("shell:AppsFolder\\{aumid}"),
+    };
+    actions.push(ActionItem::new("copy_path", "Copy Path", "Ctrl+C"));
+    (IconSource::ShellPath(path), actions)
 }
 
 fn scan_all_apps() -> Vec<AppEntry> {
@@ -523,38 +470,70 @@ fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
     .with_context(|| path.display().to_string())
 }
 
-fn find_window_for_app(app_name: &str) -> Option<HWND> {
-    struct Search {
-        needle: String,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
-            let state = &mut *(lparam.0 as *mut Search);
-            if !IsWindowVisible(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let mut buf = [0u16; 256];
-            let len = GetWindowTextW(hwnd, &mut buf);
-            if len > 0
-                && String::from_utf16_lossy(&buf[..len as usize])
-                    .to_lowercase()
-                    .contains(&state.needle)
-            {
-                state.found = Some(hwnd);
-                return BOOL(0);
-            }
-            BOOL(1)
+fn find_window_for_app(target: &AppLaunchTarget) -> Option<HWND> {
+    let windows = OpenWindowsProvider::new().enumerate();
+    let window = match target {
+        AppLaunchTarget::FilePath(path) => {
+            let exe = executable_path(path)?;
+            windows
+                .iter()
+                .find(|w| matches_executable(&exe, w.exe_path.as_deref()))?
         }
-    }
-    let mut state = Search {
-        needle: app_name.to_lowercase(),
-        found: None,
+        AppLaunchTarget::AppsFolderAumid(id) => windows
+            .iter()
+            .find(|w| process_app_id(w.pid).as_ref() == Some(id))?,
     };
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut Search as isize));
+    Some(HWND(window.hwnd as *mut _))
+}
+
+fn matches_executable(target: &str, image: Option<&str>) -> bool {
+    image.is_some_and(|path| path.eq_ignore_ascii_case(target))
+}
+
+fn executable_path(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("exe") {
+        return Some(path.to_str()?.to_owned());
     }
-    state.found
+    if !ext.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+    let wide: Vec<u16> = path.to_str()?.encode_utf16().chain([0]).collect();
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    // Drop both COM interfaces before balancing a successful CoInitializeEx.
+    let resolved = (|| unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let len = buf.iter().position(|&c| c == 0)?;
+        String::from_utf16(&buf[..len]).ok()
+    })();
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    resolved.filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
+}
+
+fn process_app_id(pid: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetApplicationUserModelId(process: HANDLE, length: *mut u32, id: *mut u16) -> u32;
+    }
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // The count includes the terminating NUL on success.
+    let status = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = GetApplicationUserModelId(handle, &mut len, buf.as_mut_ptr());
+        let _ = CloseHandle(handle);
+        result
+    };
+    if status != 0 || len <= 1 {
+        return None;
+    }
+    String::from_utf16(&buf[..len as usize - 1]).ok()
 }
 
 fn match_score(query: &str, name: &str, keywords: &[String]) -> Option<i64> {
@@ -573,4 +552,19 @@ fn match_score(query: &str, name: &str, keywords: &[String]) -> Option<i64> {
         return Some(400);
     }
     keywords.iter().any(|k| k.contains(query)).then_some(300)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_identity_requires_a_matching_image_path() {
+        let exe = executable_path(Path::new(r"C:\Tools\Editor.exe")).unwrap();
+        assert!(matches_executable(&exe, Some(r"c:\tools\EDITOR.EXE")));
+        assert!(!matches_executable(&exe, Some(r"C:\Other\Editor.exe")));
+        assert!(!matches_executable(&exe, Some(r"C:\Tools\Editor.exe.old")));
+        assert!(!matches_executable(&exe, None));
+        assert!(executable_path(Path::new("Editor.url")).is_none());
+    }
 }
