@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WM_QUIT,
 };
+use windows::core::HRESULT;
 
 use anyhow::{Result, anyhow};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -1516,7 +1518,12 @@ fn snapshot_clipboard(
         return Ok(None);
     }
 
-    let source_app = resolve_clipboard_source_app();
+    // A known owner that cannot be identified might be excluded. Do not
+    // attribute its content to an unrelated foreground process.
+    let Some(app) = resolve_clipboard_source_app() else {
+        return Ok(None);
+    };
+    let source_app = Some(app);
     let has_files = is_format_present(CF_HDROP.0 as u32);
     let has_text = is_format_present(CF_UNICODETEXT.0 as u32);
     let has_png = fmts.png != 0 && is_format_present(fmts.png);
@@ -1612,17 +1619,25 @@ fn dispatch_clipboard_data(
 }
 
 fn resolve_clipboard_source_app() -> Option<String> {
-    let owner = unsafe { GetClipboardOwner() }
-        .ok()
-        .filter(|h| !h.0.is_null());
-    if let Some(app) = owner.and_then(window_process_stem) {
-        return Some(app);
+    let owner = unsafe { GetClipboardOwner() }.ok();
+    identify_source(
+        owner,
+        || unsafe { GetForegroundWindow() },
+        window_process_stem,
+    )
+}
+
+fn identify_source(
+    owner: Option<HWND>,
+    foreground: impl FnOnce() -> HWND,
+    identify: impl FnOnce(HWND) -> Option<String>,
+) -> Option<String> {
+    // Only ownerless clipboard data may use the foreground heuristic.
+    let hwnd = owner.unwrap_or_else(foreground);
+    if hwnd.is_invalid() {
+        return None;
     }
-    let fg = unsafe { GetForegroundWindow() };
-    if !fg.0.is_null() {
-        return window_process_stem(fg);
-    }
-    None
+    identify(hwnd)
 }
 
 fn window_process_stem(hwnd: HWND) -> Option<String> {
@@ -1632,24 +1647,40 @@ fn window_process_stem(hwnd: HWND) -> Option<String> {
         return None;
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    let res = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
+    let path = query_process_path(|buf| {
+        let mut len = buf.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .map(|()| len as usize)
+        .map_err(|err| err.code())
+    });
     let _ = unsafe { CloseHandle(handle) };
-    res.ok()?;
-    let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-    let stem = Path::new(&exe_path)
-        .file_stem()?
-        .to_string_lossy()
-        .into_owned();
+    let stem = Path::new(&path?).file_stem()?.to_str()?.to_owned();
     (!stem.is_empty()).then_some(stem)
+}
+
+fn query_process_path(
+    mut query: impl FnMut(&mut [u16]) -> Result<usize, HRESULT>,
+) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        match query(&mut buf) {
+            Ok(len) => return String::from_utf16(buf.get(..len)?).ok(),
+            Err(code)
+                if code == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+                    && buf.len() < 32768 =>
+            {
+                buf.resize(buf.len() * 2, 0);
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn decode_utf16_string(raw: &[u8]) -> String {
@@ -2494,5 +2525,39 @@ mod tests {
         let _held = commands.pending.lock().unwrap_err().into_inner();
         commands.push(LoopCommand::Shutdown);
         assert!(commands.stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn inaccessible_owner_never_uses_foreground() {
+        let hwnd = HWND(1 as *mut c_void);
+        assert_eq!(identify_source(Some(hwnd), || panic!(), |_| None), None);
+        assert_eq!(
+            identify_source(None, || hwnd, |_| Some("editor".into())).as_deref(),
+            Some("editor")
+        );
+        assert!(identify_source(None, HWND::default, |_| panic!()).is_none());
+    }
+
+    #[test]
+    fn process_path_retries_only_insufficient_buffer() {
+        let long = "a".repeat(2500);
+        let mut sizes = Vec::new();
+        let path = query_process_path(|buf| {
+            sizes.push(buf.len());
+            if buf.len() <= long.len() {
+                return Err(HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0));
+            }
+            buf[..long.len()].fill(97);
+            Ok(long.len())
+        });
+        assert_eq!(sizes, [1024, 2048, 4096]);
+        assert_eq!(path, Some(long));
+        assert!(
+            query_process_path(|buf| {
+                assert_eq!(buf.len(), 1024);
+                Err(HRESULT::from_win32(5))
+            })
+            .is_none()
+        );
     }
 }
