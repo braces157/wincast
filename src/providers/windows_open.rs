@@ -33,15 +33,6 @@ const WINDOW_CACHE_TTL: Duration = Duration::from_millis(1500);
 const MAX_PROCESS_IMAGE_PATH_CHARS: usize = 32_768;
 
 #[derive(Debug, Clone)]
-pub struct OpenWindowInfo {
-    pub hwnd: isize,
-    pub pid: u32,
-    pub title: String,
-    pub process_name: String,
-    pub exe_path: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 struct WindowEntry {
     hwnd: isize,
     pid: u32,
@@ -49,18 +40,6 @@ struct WindowEntry {
     process_name: String,
     exe_path: Option<String>,
     creation_time: Option<u64>,
-}
-
-impl WindowEntry {
-    fn to_info(&self) -> OpenWindowInfo {
-        OpenWindowInfo {
-            hwnd: self.hwnd,
-            pid: self.pid,
-            title: self.title.clone(),
-            process_name: self.process_name.clone(),
-            exe_path: self.exe_path.clone(),
-        }
-    }
 }
 
 pub struct OpenWindowsProvider {
@@ -86,13 +65,6 @@ impl OpenWindowsProvider {
     pub fn set_launcher_hwnd(&self, hwnd: isize) {
         self.launcher_hwnd.store(hwnd, Ordering::Relaxed);
         self.invalidate_cache();
-    }
-
-    pub fn enumerate(&self) -> Vec<OpenWindowInfo> {
-        self.window_entries()
-            .iter()
-            .map(WindowEntry::to_info)
-            .collect()
     }
 
     fn window_entries(&self) -> Vec<WindowEntry> {
