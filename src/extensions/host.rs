@@ -412,6 +412,22 @@ mod tests {
     }
 
     #[test]
+    fn oversized_line_is_drained_before_next_response() {
+        let mut input = BufReader::with_capacity(2, &b"12345\nok\r\n"[..]);
+        assert!(matches!(
+            read_bounded_line(&mut input, 4).unwrap(),
+            BoundedLine::TooLong
+        ));
+        assert!(
+            matches!(read_bounded_line(&mut input, 4).unwrap(), BoundedLine::Line(s) if s == "ok")
+        );
+        assert!(matches!(
+            read_bounded_line(&mut input, 4).unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[test]
     fn handles_invalid_json_and_crash_cleanly() {
         let host = ExtensionHost::new(Duration::from_secs(5), DEFAULT_IDLE_TIMEOUT);
         host.register(cmd_spec("bad-json", "echo {not-valid-json"));

@@ -814,6 +814,43 @@ mod tests {
     }
 
     #[test]
+    fn worker_latest_generation_wins_under_barrier() {
+        use std::sync::Barrier;
+        struct BlockingProvider(Barrier);
+        impl Provider for BlockingProvider {
+            fn id(&self) -> &'static str {
+                "apps"
+            }
+            fn supports_mode(&self, _: &ViewMode) -> bool {
+                true
+            }
+            fn query(&self, ctx: &QueryContext) -> Vec<ResultItem> {
+                if ctx.query == "first" {
+                    self.0.wait();
+                    self.0.wait();
+                }
+                vec![item(&ctx.query, &ctx.query)]
+            }
+            fn execute(&self, _: &str, _: &str, _: &ExecEnv) -> Result<ExecOutcome> {
+                unreachable!()
+            }
+        }
+        let provider = Arc::new(BlockingProvider(Barrier::new(2)));
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let engine = Arc::new(SearchEngine::new(vec![provider.clone()], storage));
+        let (tx, rx) = mpsc::channel();
+        let worker = QueryWorker::spawn(engine, move |r| tx.send(r).unwrap());
+        worker.submit("first", ViewMode::Root);
+        provider.0.wait();
+        worker.submit("second", ViewMode::Root);
+        let latest = worker.submit("third", ViewMode::Root);
+        provider.0.wait();
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(result.generation, latest);
+        assert_eq!(result.results[0].id, "third");
+    }
+
+    #[test]
     fn acronym_prefix_priority_and_frecency_top_50() {
         let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
         let prov = Arc::new(StaticProvider {

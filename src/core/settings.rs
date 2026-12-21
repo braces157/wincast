@@ -956,6 +956,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_invalid_fields_preserve_valid_siblings() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .set_setting(LEGACY_LIVE_CURRENCY_KEY, "true")
+            .unwrap();
+        storage
+            .set_setting(
+                SETTINGS_KEY,
+                r#"{
+            "enable_live_currency_rates": "bad", "theme_mode": 7,
+            "simple_mode": true, "root_max_files": 99, "accent_preset": 6,
+            "favorites": ["one", "", "one", "two"],
+            "keybinds": {"copy_path": 42, "run_admin": "ctrl+shift+r"}
+        }"#,
+            )
+            .unwrap();
+        let settings = AppSettings::load(&storage);
+        let defaults = AppSettings::default();
+        assert!(settings.enable_live_currency_rates && settings.simple_mode);
+        assert_eq!(settings.theme_mode, defaults.theme_mode);
+        assert_eq!(settings.keybinds.copy_path, defaults.keybinds.copy_path);
+        assert_eq!(settings.keybinds.run_admin, "Ctrl+Shift+R");
+        assert_eq!(settings.favorites, ["one", "two"]);
+        assert_eq!((settings.root_max_files, settings.accent_preset), (25, 0));
+        settings.save(&storage).unwrap();
+        assert_eq!(
+            storage.get_setting(SETTINGS_KEY).unwrap().unwrap(),
+            serde_json::to_string(&settings).unwrap()
+        );
+        storage
+            .set_setting(LEGACY_LIVE_CURRENCY_KEY, "false")
+            .unwrap();
+        assert!(AppSettings::load(&storage).enable_live_currency_rates);
+    }
+
+    #[test]
     fn settings_roundtrip_and_legacy_currency_sync() {
         let storage = Storage::open_in_memory().unwrap();
         let mut settings = AppSettings::default();
