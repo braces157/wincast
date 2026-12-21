@@ -684,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn launch_candidate_without_pid() {
+        let before = HashSet::from([1]);
+        let current = [1, 2, 3].map(|hwnd| WindowCandidate {
+            hwnd,
+            pid: hwnd as u32,
+            exe_lower: None,
+        });
+        let pick = |windows: &[WindowCandidate], foreground| {
+            pick_new_window_candidate(windows, &before, &LaunchIdentity::default(), foreground)
+        };
+        assert_eq!(pick(&current, 3), Some(3));
+        assert_eq!(pick(&current, 0), Some(2));
+        assert_eq!(pick(&current, 1), Some(2));
+        assert_eq!(pick(&current[..1], 1), None);
+    }
+
+    #[test]
     fn picks_spawned_pid_then_expected_exe_then_foreground_then_first_new_window() {
         let before: HashSet<isize> = [10, 20].into_iter().collect();
         let current = vec![

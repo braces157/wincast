@@ -90,6 +90,29 @@ struct IconQueueState {
     followers: HashMap<String, Vec<IconCallback>>,
 }
 
+impl IconQueueState {
+    // Only a new job needs to wake the worker.
+    fn enqueue(&mut self, key: String, cache_key: String, on_ready: IconCallback) -> bool {
+        if self.in_flight.contains(&cache_key) {
+            self.followers.entry(cache_key).or_default().push(on_ready);
+            return false;
+        }
+        if self.pending.len() == ICON_PENDING_CAP
+            && let Some(dropped) = self.pending.pop_front()
+        {
+            self.in_flight.remove(&dropped.cache_key);
+            self.followers.remove(&dropped.cache_key);
+        }
+        self.in_flight.insert(cache_key.clone());
+        self.pending.push_back(IconRequest {
+            key,
+            cache_key,
+            on_ready,
+        });
+        true
+    }
+}
+
 struct ByteBudgetedLru<V> {
     entries: LruCache<String, V>,
     bytes: usize,
@@ -252,23 +275,9 @@ impl IconLoader {
             Ok(queue) => queue,
             Err(_) => return,
         };
-        if queue.in_flight.contains(&cache_key) {
-            queue.followers.entry(cache_key).or_default().push(on_ready);
+        if !queue.enqueue(key, cache_key, on_ready) {
             return;
         }
-        while queue.pending.len() >= ICON_PENDING_CAP {
-            let Some(dropped) = queue.pending.pop_front() else {
-                break;
-            };
-            queue.in_flight.remove(&dropped.cache_key);
-            queue.followers.remove(&dropped.cache_key);
-        }
-        queue.in_flight.insert(cache_key.clone());
-        queue.pending.push_back(IconRequest {
-            key,
-            cache_key,
-            on_ready,
-        });
         drop(queue);
         let _ = self.notify_tx.send(());
     }
@@ -1125,6 +1134,67 @@ fn channel_from_mask(pixel: u32, mask: u32) -> u8 {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::BITMAPV5HEADER;
+
+    #[test]
+    fn icon_queue_followers_and_overflow() {
+        let mut queue = IconQueueState::default();
+        let add = |queue: &mut IconQueueState, key: &str| {
+            queue.enqueue(key.into(), normalize_icon_cache_key(key), Box::new(|_| {}))
+        };
+        assert!(add(&mut queue, r"\\server\share\a.TXT"));
+        assert!(!add(&mut queue, r"\\server\share\b.txt"));
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(queue.followers["ext:.txt"].len(), 1);
+        for i in 1..128 {
+            assert!(add(&mut queue, &format!("{i}.exe")));
+        }
+        assert_eq!(queue.pending[0].cache_key, "ext:.txt");
+        assert!(add(&mut queue, "128.exe"));
+        assert_eq!(queue.pending.len(), 128);
+        assert_eq!(queue.pending[0].key, "1.exe");
+        assert_eq!(queue.in_flight.len(), 128);
+        assert!(!queue.in_flight.contains("ext:.txt"));
+        assert!(!queue.followers.contains_key("ext:.txt"));
+    }
+
+    #[test]
+    fn dib_rejects_invalid_layouts() {
+        let mut dib = vec![0; 40];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib.extend_from_slice(&[3, 2, 1, 99, 6, 5, 4, 88]);
+        for (height, expected) in [
+            (-2i32, [1, 2, 3, 255, 4, 5, 6, 255]),
+            (2, [4, 5, 6, 255, 1, 2, 3, 255]),
+        ] {
+            dib[8..12].copy_from_slice(&height.to_le_bytes());
+            let (png, w, h) = dib_to_png(&dib).unwrap();
+            assert_eq!((w, h), (1, 2));
+            let mut reader = png::Decoder::new(&png[..]).read_info().unwrap();
+            let mut pixels = [0; 8];
+            reader.next_frame(&mut pixels).unwrap();
+            assert_eq!(pixels, expected);
+            assert!(dib_to_png(&dib[..dib.len() - 1]).is_none());
+        }
+        for (offset, value) in [
+            (0, 39u32),
+            (0, 49),
+            (32, u32::MAX),
+            (16, BI_BITFIELDS.0),
+            (4, 16_385),
+            (8, 16_385),
+            (8, i32::MIN as u32),
+        ] {
+            let mut invalid = dib.clone();
+            invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                dib_to_png(&invalid).is_none(),
+                "offset {offset}, value {value}"
+            );
+        }
+    }
 
     #[test]
     fn bgra_to_rgba_flips_channels_and_fixes_zero_alpha() {
