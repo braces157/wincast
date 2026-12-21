@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::providers::windows_open::OpenWindowsProvider;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -27,6 +27,7 @@ use crate::core::types::{
 };
 use crate::platform::launch::{LaunchOptions, shell_execute_on_monitor};
 use crate::providers::Provider;
+use crate::providers::files_search::reveal_path_in_explorer;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_START_MENU_DEPTH: usize = 16;
@@ -240,7 +241,7 @@ impl Provider for AppsProvider {
             }
             "reveal" => match &entry.target {
                 AppLaunchTarget::FilePath(p) => {
-                    reveal_in_explorer(p, env.target_monitor)?;
+                    reveal_path_in_explorer(p, env.target_monitor)?;
                     Ok(ExecOutcome::Hide)
                 }
                 AppLaunchTarget::AppsFolderAumid(_) => Ok(ExecOutcome::Toast(
@@ -455,19 +456,6 @@ fn launch_target(
         target_monitor,
         follow_new_window: true,
     })
-}
-
-fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
-    let arg = format!("/select,\"{}\"", path.display());
-    shell_execute_on_monitor(LaunchOptions {
-        verb: "open",
-        file: "explorer.exe",
-        args: Some(&arg),
-        dir: None,
-        target_monitor,
-        follow_new_window: true,
-    })
-    .with_context(|| path.display().to_string())
 }
 
 fn find_window_for_app(target: &AppLaunchTarget) -> Option<HWND> {

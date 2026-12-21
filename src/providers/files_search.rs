@@ -61,14 +61,6 @@ impl FilesSearchProvider {
             recent_cache: Mutex::new(None),
         }
     }
-
-    pub fn index_handle(&self) -> Arc<FileIndexManager> {
-        Arc::clone(&self.index)
-    }
-
-    pub fn resolve_preview(&self, item_id: &str) -> PreviewContent {
-        resolve_file_preview(item_id)
-    }
 }
 
 pub fn shorten_home_path(path: &str) -> String {
@@ -226,7 +218,7 @@ impl Provider for FilesSearchProvider {
                 Ok(ExecOutcome::SwitchModeWithQuery(ViewMode::Files, name))
             }
             "reveal" => {
-                reveal_in_explorer(path, env.target_monitor)?;
+                reveal_path_in_explorer(path, env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "copy_file" => {
@@ -729,7 +721,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
+pub(crate) fn reveal_path_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
     let before = snapshot_before_external_launch(target_monitor);
     let wide = to_wide_null(&path.to_string_lossy());
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -894,7 +886,7 @@ mod tests {
         assert_eq!(results[0].preview, PreviewContent::None);
 
         // Lazy preview produces Rich code preview + structured metadata
-        let preview = provider.resolve_preview(&results[0].id);
+        let preview = resolve_file_preview(&results[0].id);
         match preview {
             PreviewContent::Rich {
                 title,
