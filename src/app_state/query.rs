@@ -192,6 +192,7 @@ pub fn apply_query_response(
     let model = {
         let mut st = ui.borrow_mut();
         st.results = resp.results;
+        st.results_generation = resp.generation;
         st.selected_index = 0;
         st.result_model.clone()
     };

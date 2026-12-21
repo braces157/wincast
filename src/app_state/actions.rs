@@ -156,12 +156,14 @@ pub fn execute_selected_action(
         return;
     }
 
+    let results_gen = ui.borrow().results_generation;
     let env = ExecEnv::new(
         rt.host.previous_hwnd(),
         Arc::clone(&rt.storage),
         Storage::data_dir(),
     )
-    .with_target_monitor(rt.host.active_monitor());
+    .with_target_monitor(rt.host.active_monitor())
+    .with_query_generation(results_gen);
 
     if is_slow_command(item.provider_id, &item.id) {
         let target = PasteTarget::new(ui, env.previous_hwnd);
