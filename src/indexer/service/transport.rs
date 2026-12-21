@@ -106,7 +106,7 @@ impl PipeIo {
                 bail!("pipe I/O stopped or timed out");
             }
         }
-        unsafe { GetOverlappedResult(self.pipe, &ov, &mut n, false) }?;
+        unsafe { GetOverlappedResult(self.pipe, &ov, &mut n, true) }?;
         if n == 0 {
             bail!("unexpected EOF on named pipe");
         }

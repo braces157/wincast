@@ -200,6 +200,24 @@ pub(super) fn kill_single_pid_or_tree(
     expected_name: &str,
     include_tree: bool,
 ) -> Result<ExecOutcome> {
+    kill_single_with(
+        pid,
+        expected_creation_time,
+        expected_name,
+        include_tree,
+        try_enumerate_running_processes,
+        terminate_pid,
+    )
+}
+
+pub(super) fn kill_single_with(
+    pid: u32,
+    expected_creation_time: Option<u64>,
+    expected_name: &str,
+    include_tree: bool,
+    mut enumerate: impl FnMut() -> Result<Vec<ProcessInfo>>,
+    mut terminate: impl FnMut(u32, Option<u64>, u32) -> TerminateOutcome,
+) -> Result<ExecOutcome> {
     if is_protected_pid_or_name(pid, expected_name) {
         return Ok(ExecOutcome::Toast(format!(
             "Refused to kill protected process {expected_name} (PID {pid})"
@@ -210,8 +228,7 @@ pub(super) fn kill_single_pid_or_tree(
             "Cannot verify {expected_name} (PID {pid}) identity; refresh process list"
         )));
     };
-    let snapshot =
-        try_enumerate_running_processes().context("Failed to enumerate running processes")?;
+    let snapshot = enumerate().context("Failed to enumerate running processes")?;
     let Some(live) = snapshot.iter().find(|p| p.pid == pid) else {
         return Ok(ExecOutcome::RefreshAndToast(format!(
             "{expected_name} (PID {pid}) already exited"
@@ -234,19 +251,77 @@ pub(super) fn kill_single_pid_or_tree(
 
     let ct_by_pid: HashMap<u32, Option<u64>> =
         snapshot.iter().map(|p| (p.pid, p.creation_time)).collect();
-    let total = targets.len();
+    let mut targeted_identities: HashMap<u32, Option<u64>> = HashMap::new();
+    for &tpid in &targets {
+        targeted_identities.insert(tpid, ct_by_pid.get(&tpid).copied().flatten());
+    }
+    let mut total = targets.len();
     let mut exited = 0usize;
     let mut pending = 0usize;
     let mut mismatched = 0usize;
+    let mut denied_pids: HashSet<u32> = HashSet::new();
 
     for (idx, &tpid) in targets.iter().enumerate() {
         let wait_ms = if idx == 0 { 250 } else { 50 };
         let ct = ct_by_pid.get(&tpid).copied().flatten();
-        match terminate_pid(tpid, ct, wait_ms) {
+        match terminate(tpid, ct, wait_ms) {
             TerminateOutcome::Terminated | TerminateOutcome::AlreadyExited => exited += 1,
             TerminateOutcome::PendingExit => pending += 1,
             TerminateOutcome::IdentityMismatch => mismatched += 1,
-            TerminateOutcome::AccessDenied => {}
+            TerminateOutcome::AccessDenied => {
+                denied_pids.insert(tpid);
+            }
+        }
+    }
+
+    if include_tree && (exited > 0 || pending > 0) {
+        std::thread::sleep(Duration::from_millis(80));
+        if let Ok(follow_up) = enumerate() {
+            let explorer_pids: HashSet<u32> = snapshot
+                .iter()
+                .filter(|p| p.name.eq_ignore_ascii_case("explorer.exe"))
+                .map(|p| p.pid)
+                .collect();
+            let straggler_seeds: Vec<u32> = collect_descendant_followup_seeds(
+                &follow_up,
+                expected_name,
+                &targeted_identities,
+                &denied_pids,
+                self_pid,
+            )
+            .into_iter()
+            .filter(|spid| {
+                !follow_up
+                    .iter()
+                    .any(|p| p.pid == *spid && explorer_pids.contains(&p.parent_pid))
+            })
+            .collect();
+            if !straggler_seeds.is_empty() {
+                let extra = collect_multi_root_tree_pids(&follow_up, &straggler_seeds, self_pid);
+                let follow_ct: HashMap<u32, Option<u64>> =
+                    follow_up.iter().map(|p| (p.pid, p.creation_time)).collect();
+                for &extra_pid in &order_parents_first(&follow_up, &extra) {
+                    if denied_pids.contains(&extra_pid) {
+                        continue;
+                    }
+                    let Some(ct) = follow_ct.get(&extra_pid).copied().flatten() else {
+                        continue;
+                    };
+                    if targeted_identities.insert(extra_pid, Some(ct)).is_none() {
+                        total += 1;
+                    }
+                    match terminate(extra_pid, Some(ct), 100) {
+                        TerminateOutcome::Terminated | TerminateOutcome::AlreadyExited => {
+                            exited += 1
+                        }
+                        TerminateOutcome::PendingExit => pending += 1,
+                        TerminateOutcome::IdentityMismatch => mismatched += 1,
+                        TerminateOutcome::AccessDenied => {
+                            denied_pids.insert(extra_pid);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -287,29 +362,23 @@ pub(super) fn kill_single_pid_or_tree(
     }
 }
 
-pub(super) fn collect_followup_seeds(
+fn collect_descendant_followup_seeds(
     follow_up: &[ProcessInfo],
     name: &str,
-    exe_hash: Option<&str>,
     prior_targets: &HashMap<u32, Option<u64>>,
     denied_pids: &HashSet<u32>,
     self_pid: u32,
 ) -> Vec<u32> {
+    if name.eq_ignore_ascii_case("explorer.exe") {
+        return Vec::new();
+    }
     let live_by_pid: HashMap<u32, &ProcessInfo> = follow_up.iter().map(|p| (p.pid, p)).collect();
     let mut seeds = Vec::new();
     for p in follow_up {
         if p.pid == self_pid || denied_pids.contains(&p.pid) || is_critical_process(&p.name) {
             continue;
         }
-        if matches_app_group(p, name, exe_hash) {
-            seeds.push(p.pid);
-            continue;
-        }
-        if !name.eq_ignore_ascii_case("explorer.exe")
-            && let Some(Some(parent_ct)) = prior_targets.get(&p.parent_pid)
-        {
-            // Reject reused parent PIDs: if `parent_pid` is live now with a different creation
-            // time, this child belongs to an unrelated newer process, not our exited parent.
+        if let Some(Some(parent_ct)) = prior_targets.get(&p.parent_pid) {
             let parent_reused = live_by_pid
                 .get(&p.parent_pid)
                 .is_some_and(|lp| lp.creation_time != Some(*parent_ct));
@@ -319,6 +388,27 @@ pub(super) fn collect_followup_seeds(
             {
                 seeds.push(p.pid);
             }
+        }
+    }
+    seeds
+}
+
+pub(super) fn collect_followup_seeds(
+    follow_up: &[ProcessInfo],
+    name: &str,
+    exe_hash: Option<&str>,
+    prior_targets: &HashMap<u32, Option<u64>>,
+    denied_pids: &HashSet<u32>,
+    self_pid: u32,
+) -> Vec<u32> {
+    let mut seeds =
+        collect_descendant_followup_seeds(follow_up, name, prior_targets, denied_pids, self_pid);
+    for p in follow_up {
+        if p.pid == self_pid || denied_pids.contains(&p.pid) || is_critical_process(&p.name) {
+            continue;
+        }
+        if matches_app_group(p, name, exe_hash) && !seeds.contains(&p.pid) {
+            seeds.push(p.pid);
         }
     }
     seeds

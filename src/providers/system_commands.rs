@@ -461,7 +461,8 @@ impl Provider for SystemCommandsProvider {
             };
             let required_status = match cmd.id {
                 "sys:enable_ntfs_index" => Some(false),
-                "sys:disable_ntfs_index" => Some(true),
+                // Keep explicit "uninstall" reachable even if an installed NTFS service is stopped.
+                "sys:disable_ntfs_index" if !q.contains("uninstall") => Some(true),
                 _ => None,
             };
             if let Some(required) = required_status
@@ -813,9 +814,10 @@ mod tests {
                     enable_matches && !active,
                     "{query}, active={active}"
                 );
+                let expect_disable = disable_matches && (active || query.contains("uninstall"));
                 assert_eq!(
                     rows.iter().any(|r| r.id == "sys:disable_ntfs_index"),
-                    disable_matches && active,
+                    expect_disable,
                     "{query}, active={active}"
                 );
             }
