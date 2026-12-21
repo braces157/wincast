@@ -6,7 +6,9 @@ use super::{LoopState, PlatformEvent};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HGLOBAL, HWND, SetLastError,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -325,7 +327,12 @@ fn dispatch_clipboard_data(
 }
 
 fn resolve_clipboard_source_app() -> Option<String> {
-    let owner = unsafe { GetClipboardOwner() }.ok();
+    // The windows binding reports a null owner as Err even when Win32
+    // supplies no error. Clear the thread error first to distinguish the two.
+    let owner = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        GetClipboardOwner().map_err(|error| error.code())
+    };
     identify_source(
         owner,
         || unsafe { GetForegroundWindow() },
@@ -334,12 +341,16 @@ fn resolve_clipboard_source_app() -> Option<String> {
 }
 
 pub(super) fn identify_source(
-    owner: Option<HWND>,
+    owner: Result<HWND, HRESULT>,
     foreground: impl FnOnce() -> HWND,
     identify: impl FnOnce(HWND) -> Option<String>,
 ) -> Option<String> {
     // Only ownerless clipboard data may use the foreground heuristic.
-    let hwnd = owner.unwrap_or_else(foreground);
+    let hwnd = match owner {
+        Ok(hwnd) => hwnd,
+        Err(HRESULT(0)) => foreground(),
+        Err(_) => return None,
+    };
     if hwnd.is_invalid() {
         return None;
     }

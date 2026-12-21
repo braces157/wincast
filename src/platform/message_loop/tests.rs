@@ -722,12 +722,13 @@ fn shutdown_bypasses_poisoned_or_locked_queue() {
 #[test]
 fn inaccessible_owner_never_uses_foreground() {
     let hwnd = HWND(std::ptr::dangling_mut());
-    assert_eq!(identify_source(Some(hwnd), || panic!(), |_| None), None);
+    assert!(identify_source(Err(HRESULT::from_win32(5)), || panic!(), |_| panic!()).is_none());
+    assert_eq!(identify_source(Ok(hwnd), || panic!(), |_| None), None);
     assert_eq!(
-        identify_source(None, || hwnd, |_| Some("editor".into())).as_deref(),
+        identify_source(Err(HRESULT(0)), || hwnd, |_| Some("editor".into())).as_deref(),
         Some("editor")
     );
-    assert!(identify_source(None, HWND::default, |_| panic!()).is_none());
+    assert!(identify_source(Err(HRESULT(0)), HWND::default, |_| panic!()).is_none());
 }
 
 #[test]
