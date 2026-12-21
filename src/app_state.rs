@@ -221,18 +221,10 @@ fn persist_job(
     job: ClipboardPersistJob,
     tmp_seq: &mut u64,
 ) -> bool {
-    // Cleanup is owed even when another clear has since advanced the epoch.
-    if let ClipboardPersistJob::CleanupAndVacuum(paths) = job {
-        cleanup_and_vacuum(storage, &paths);
-        return false;
-    }
     let current_storage = || {
         let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
         (epoch == current.load(Ordering::Acquire)).then_some(guard)
     };
-    if epoch != current.load(Ordering::Acquire) {
-        return false;
-    }
     let saved = match job {
         ClipboardPersistJob::Text {
             text,
@@ -264,6 +256,9 @@ fn persist_job(
             limit,
             max_image_mb,
         } => {
+            if epoch != current.load(Ordering::Acquire) {
+                return false;
+            }
             let dir = data_dir.join("clipboard");
             if std::fs::create_dir_all(&dir).is_err() {
                 return false;
@@ -319,7 +314,11 @@ fn persist_job(
             }
             result
         }
-        ClipboardPersistJob::CleanupAndVacuum(_) => unreachable!(),
+        // Cleanup is owed even when another clear has since advanced the epoch.
+        ClipboardPersistJob::CleanupAndVacuum(paths) => {
+            cleanup_and_vacuum(storage, &paths);
+            return false;
+        }
     };
     if let Ok((_, pruned)) = saved {
         cleanup_files(&pruned);
@@ -590,19 +589,12 @@ pub fn reset_to_root_state(
     win.set_query(SharedString::new());
     sync_mode_chrome(rt, ui, win);
     if !requery || is_simple_collapsed(rt, win) {
-        let mut st = ui.borrow_mut();
-        st.current_gen = rt.engine.next_generation();
-        st.accept_responses = false;
-        st.results.clear();
-        st.selected_index = 0;
-        st.all_actions.clear();
-        st.result_model.set_vec(Vec::new());
-        win.set_results(ModelRc::from(st.result_model.clone()));
-        win.set_selected_index(0);
-        win.set_is_loading(false);
-        win.set_breadcrumb_text(SharedString::new());
-        win.set_actions(ModelRc::default());
-        clear_inspector_ui(win);
+        {
+            let mut st = ui.borrow_mut();
+            st.current_gen = rt.engine.next_generation();
+            st.accept_responses = false;
+        }
+        clear_results(ui, win);
     } else {
         submit_query(rt, ui, win, String::new());
     }
@@ -633,6 +625,24 @@ fn sync_mode_chrome(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &Ap
     sync_window_geometry_for_window(rt, win);
 }
 
+fn clear_results(ui: &RefCell<UiState>, win: &AppWindow) {
+    let model = {
+        let mut st = ui.borrow_mut();
+        st.results.clear();
+        st.selected_index = 0;
+        st.all_actions.clear();
+        st.result_model.clone()
+    };
+    model.set_vec(Vec::new());
+    win.set_results(ModelRc::from(model));
+    win.set_selected_index(0);
+    win.set_is_loading(false);
+    win.set_breadcrumb_text(SharedString::new());
+    win.set_actions(ModelRc::default());
+    win.set_primary_action_label("Open".into());
+    clear_inspector_ui(win);
+}
+
 pub fn submit_query(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
@@ -640,13 +650,33 @@ pub fn submit_query(
     raw: String,
 ) {
     let mode = ui.borrow().mode.clone();
-    let guard = rt.worker.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(worker) = guard.as_ref() {
-        let mut st = ui.borrow_mut();
-        st.current_gen = worker.submit(raw, mode);
-        st.accept_responses = true;
+    let generation = rt
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|worker| worker.submit(raw, mode));
+    if let Some(generation) = generation {
+        {
+            let mut st = ui.borrow_mut();
+            st.current_gen = generation;
+            st.accept_responses = true;
+        }
         win.set_is_loading(true);
     }
+}
+
+fn breadcrumb(mode: &ViewMode, empty: bool, count: usize) -> SharedString {
+    let (one, many) = match mode {
+        ViewMode::AiChat => return SharedString::new(),
+        ViewMode::Clipboard => ("item", "items"),
+        ViewMode::KillProcess => ("process", "processes"),
+        ViewMode::SmartPaste => ("transform", "transforms"),
+        _ if !empty && count > 0 => ("result", "results"),
+        _ => return SharedString::new(),
+    };
+    let label = if count == 1 { one } else { many };
+    format!("· {count} {label}").into()
 }
 
 pub fn apply_query_response(
@@ -672,25 +702,11 @@ pub fn apply_query_response(
             && resp.is_empty_query
             && win.get_query().is_empty()
         {
-            let model = {
-                let mut st = ui.borrow_mut();
-                st.results.clear();
-                st.selected_index = 0;
-                st.all_actions.clear();
-                st.result_model.clone()
-            };
-            model.set_vec(Vec::new());
-            win.set_results(ModelRc::from(model));
-            win.set_selected_index(0);
-            win.set_is_loading(false);
+            clear_results(ui, &win);
             win.set_mode_label(SharedString::from(resp.mode.label()));
             win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
             win.set_is_split_mode(false);
             win.set_show_file_filter(false);
-            win.set_breadcrumb_text(SharedString::new());
-            win.set_actions(ModelRc::default());
-            win.set_primary_action_label(SharedString::from("Open"));
-            clear_inspector_ui(&win);
             sync_window_geometry_with_settings(rt, &win, &settings);
             return;
         }
@@ -783,36 +799,7 @@ pub fn apply_query_response(
         win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
         win.set_is_split_mode(resp.mode.is_split_mode());
         win.set_show_file_filter(matches!(resp.mode, ViewMode::Files));
-        let crumb = if matches!(resp.mode, ViewMode::AiChat) {
-            String::new()
-        } else if matches!(resp.mode, ViewMode::Clipboard) {
-            if result_count == 1 {
-                "· 1 item".into()
-            } else {
-                format!("· {result_count} items")
-            }
-        } else if matches!(resp.mode, ViewMode::KillProcess) {
-            if result_count == 1 {
-                "· 1 process".into()
-            } else {
-                format!("· {result_count} processes")
-            }
-        } else if matches!(resp.mode, ViewMode::SmartPaste) {
-            if result_count == 1 {
-                "· 1 transform".into()
-            } else {
-                format!("· {result_count} transforms")
-            }
-        } else if !resp.is_empty_query && result_count > 0 {
-            if result_count == 1 {
-                "· 1 result".into()
-            } else {
-                format!("· {result_count} results")
-            }
-        } else {
-            String::new()
-        };
-        win.set_breadcrumb_text(SharedString::from(crumb));
+        win.set_breadcrumb_text(breadcrumb(&resp.mode, resp.is_empty_query, result_count));
         pending = icon_jobs;
     }
 
@@ -1081,6 +1068,11 @@ fn schedule_smart_paste_translate_preview(
     });
 }
 
+fn close_actions(win: &AppWindow) {
+    win.set_action_panel_open(false);
+    win.set_action_filter(SharedString::new());
+}
+
 pub fn filter_actions(ui: &Rc<RefCell<UiState>>, win: &AppWindow, filter: &str) {
     set_actions_model(win, &ui.borrow().all_actions, filter);
     win.set_selected_action_index(0);
@@ -1193,8 +1185,7 @@ pub fn execute_selected_action(
             return;
         }
         rt.engine.update_prefs(|p| p.favorites = next.favorites);
-        win.set_action_panel_open(false);
-        win.set_action_filter(SharedString::new());
+        close_actions(&win);
         let msg = if added {
             format!("Pinned {} to Favorites", item.title)
         } else {
@@ -1205,8 +1196,7 @@ pub fn execute_selected_action(
         return;
     }
 
-    win.set_action_panel_open(false);
-    win.set_action_filter(SharedString::new());
+    close_actions(&win);
     if action_id == "assign_hotkey" {
         let (target_type, target_id) = match item.provider_id {
             "apps" => ("app", item.id.as_str()),
@@ -1547,8 +1537,7 @@ pub fn handle_escape(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &A
     if win.get_settings_open() {
         close_settings_view(rt, win);
     } else if win.get_action_panel_open() {
-        win.set_action_panel_open(false);
-        win.set_action_filter(SharedString::new());
+        close_actions(win);
         win.invoke_focus_input();
     } else if cancel_ai_stream(rt) {
         win.set_ai_streaming(false);
@@ -1707,14 +1696,14 @@ pub fn handle_dispatch_key_chord(
     }
 
     let action = {
-        let settings = rt.settings_snapshot();
-        let kb = &settings.keybinds;
+        let kb = rt
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keybinds
+            .clone();
         let settings_open = win.get_settings_open();
-        let simple_collapsed = settings.simple_mode
-            && !settings_open
-            && !win.get_ai_panel_active()
-            && win.get_mode_label().is_empty()
-            && win.get_query().is_empty();
+        let simple_collapsed = is_simple_collapsed(rt, &win);
 
         if normalize_keybind(&kb.open_settings) == want {
             Some(if settings_open {
@@ -1767,13 +1756,7 @@ pub fn handle_dispatch_key_chord(
             true
         }
         Some(ChordAction::ToggleActions) => {
-            let next = !win.get_action_panel_open();
-            win.set_action_panel_open(next);
-            if next {
-                win.set_action_filter(SharedString::new());
-                win.set_selected_action_index(0);
-                filter_actions(ui, &win, "");
-            }
+            win.invoke_toggle_action_panel();
             true
         }
         Some(ChordAction::CycleFileFilter) => {
