@@ -181,7 +181,8 @@ impl Provider for ScriptCommandsProvider {
         if ctx.is_cancelled() {
             return Vec::new();
         }
-        let q = ctx.query.trim().to_lowercase();
+        let raw = ctx.query.trim();
+        let q = raw.to_lowercase();
         let mut out = Vec::new();
         for script in self.load_scripts() {
             let title_l = script.title.to_lowercase();
@@ -195,8 +196,12 @@ impl Provider for ScriptCommandsProvider {
                 (820, None)
             } else if title_l.contains(&q) || pkg_l.contains(&q) || desc_l.contains(&q) {
                 (680, None)
-            } else if let Some(rest) = q.strip_prefix(&format!("{title_l} ")) {
-                (860, Some(rest.trim().to_string()))
+            } else if let Some((end, _)) = raw.match_indices(' ').nth(title_l.matches(' ').count())
+                && raw[..end].to_lowercase() == title_l
+            {
+                // Case folding can change UTF-8 length. Slice the original query
+                // at its own word boundary, never at an offset in the folded text.
+                (860, Some(raw[end..].trim().to_string()))
             } else {
                 continue;
             };
@@ -499,6 +504,24 @@ fn build_command(path: &Path, args: &[&str]) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_argument_preserves_case() {
+        let provider = ScriptCommandsProvider::with_dirs(vec![]);
+        let mut script = parse_script_header(Path::new("case.ps1"), "");
+        script.title = "İnvoke Tool".into();
+        *provider.cache.write().unwrap() = Some(ScriptCache::capture(&[], &[script]));
+        let query = "İNVOKE tool   MyFile.TXT AbCß";
+        let results = provider.query(&QueryContext {
+            raw_query: query.into(),
+            query: query.into(),
+            mode: ViewMode::Root,
+            generation: 0,
+            cancel_gen: Default::default(),
+            prefs: Default::default(),
+        });
+        assert_eq!(results[0].id, "script:case.ps1::arg=MyFile.TXT AbCß");
+    }
 
     #[test]
     fn parses_ps1_and_py_headers_with_arguments() {
