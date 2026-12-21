@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::BuildHasher;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +46,7 @@ impl UtilitiesProvider {
         secrets.push_back((id.clone(), password.to_owned()));
         id
     }
+
     fn copy_item(
         &self,
         kind: CopyKind,
@@ -249,43 +250,31 @@ impl Provider for UtilitiesProvider {
                 return Ok(ExecOutcome::Hide);
             }
         }
-        if item_id.starts_with("util:secret:") {
-            let text = self
-                .secrets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        let (text, toast) = if item_id.starts_with("util:secret:") {
+            let secrets = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, password) = secrets
                 .iter()
                 .find(|(id, _)| id == item_id)
-                .map(|(_, password)| password.clone())
                 .ok_or_else(|| anyhow!("Password expired. Generate a new one."))?;
-            return Ok(if action_id == "paste" {
-                ExecOutcome::PasteText(text)
-            } else {
-                ExecOutcome::CopyAndToast {
-                    text,
-                    toast: "Copied password".into(),
-                }
-            });
-        }
-        if let Some(val) = item_id.strip_prefix("util:copy:") {
-            if action_id == "copy_rgb"
-                && let Some((r, g, b)) = parse_color(val)
+            (password.clone(), "Copied password".into())
+        } else if let Some(value) = item_id.strip_prefix("util:copy:") {
+            let text = if action_id == "copy_rgb"
+                && let Some((r, g, b)) = parse_color(value)
             {
-                let rgb = format!("rgb({r}, {g}, {b})");
-                return Ok(ExecOutcome::CopyAndToast {
-                    text: rgb.clone(),
-                    toast: format!("Copied {rgb}"),
-                });
-            }
-            return match action_id {
-                "paste" => Ok(ExecOutcome::PasteText(val.to_string())),
-                _ => Ok(ExecOutcome::CopyAndToast {
-                    text: val.to_string(),
-                    toast: format!("Copied {val}"),
-                }),
+                format!("rgb({r}, {g}, {b})")
+            } else {
+                value.to_owned()
             };
-        }
-        Err(anyhow!("Unknown utility item: {item_id}"))
+            let toast = format!("Copied {text}");
+            (text, toast)
+        } else {
+            return Err(anyhow!("Unknown utility item: {item_id}"));
+        };
+        Ok(if action_id == "paste" {
+            ExecOutcome::PasteText(text)
+        } else {
+            ExecOutcome::CopyAndToast { text, toast }
+        })
     }
 }
 
@@ -300,33 +289,23 @@ fn detect_direct_url(raw: &str) -> Option<String> {
     if lower.starts_with("localhost:") && lower.len() > "localhost:".len() {
         return Some(format!("http://{raw}"));
     }
-    if lower.starts_with("www.") && lower.len() > 6 && lower.contains('.') {
+    if lower.starts_with("www.") && lower.len() > 6 {
         return Some(format!("https://{raw}"));
     }
     None
 }
 
 fn is_direct_windows_path(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    (bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/'))
-        || raw.starts_with(r"\\")
+    raw.starts_with(r"\\")
+        || matches!(raw.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 fn parse_password_query(lower: &str) -> Option<usize> {
-    if lower == "pass" || lower == "password" || lower == "pw" {
-        return Some(20);
+    let (keyword, length) = lower.split_once(' ').unwrap_or((lower, "20"));
+    if !matches!(keyword, "pass" | "password" | "pw") {
+        return None;
     }
-    for prefix in ["pass ", "password ", "pw "] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && let Ok(n) = rest.trim().parse::<usize>()
-        {
-            return Some(n.clamp(8, 64));
-        }
-    }
-    None
+    Some(length.trim().parse::<usize>().ok()?.clamp(8, 64))
 }
 
 fn random_bytes_32() -> [u8; 32] {
@@ -340,9 +319,7 @@ fn random_bytes_32() -> [u8; 32] {
     h.update(&nanos.to_le_bytes());
     h.update(&std::process::id().to_le_bytes());
     for _ in 0..4 {
-        let mut s = RandomState::new().build_hasher();
-        s.write_u64(seq);
-        h.update(&s.finish().to_le_bytes());
+        h.update(&RandomState::new().hash_one(seq).to_le_bytes());
     }
     *h.finalize().as_bytes()
 }
