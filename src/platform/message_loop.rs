@@ -2,10 +2,16 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WM_QUIT,
+};
 
 use anyhow::{Result, anyhow};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -33,12 +39,12 @@ use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, MSGFLT_ALLOW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
-    SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HWND_MESSAGE,
+    KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, MSGFLT_ALLOW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
@@ -48,7 +54,6 @@ use crate::platform::window_host::system_uses_dark_mode;
 
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
 pub const WIN_TAP_HOTKEY_ID: i32 = 2;
-const WM_APP_CMD: u32 = WM_APP + 1;
 const WM_APP_HOTKEY_FALLBACK: u32 = WM_APP + 2;
 const CLIPBOARD_TIMER_ID: usize = 1;
 const CLIPBOARD_DEBOUNCE_MS: u32 = 80;
@@ -485,39 +490,51 @@ pub enum LoopCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+struct Commands {
+    pending: Mutex<VecDeque<LoopCommand>>,
+    stopped: AtomicBool,
+}
+
+impl Commands {
+    fn push(&self, cmd: LoopCommand) {
+        // Stopping never depends on acquiring or draining the command queue.
+        if matches!(cmd, LoopCommand::Shutdown) {
+            self.stopped.store(true, Ordering::Release);
+        } else if !self.stopped.load(Ordering::Acquire) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(cmd);
+        }
+    }
+
+    fn take(&self) -> VecDeque<LoopCommand> {
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 pub struct MessageLoopHandle {
-    hwnd: Arc<AtomicIsize>,
-    commands: Arc<Mutex<VecDeque<LoopCommand>>>,
-    closed: Arc<AtomicBool>,
+    commands: Arc<Commands>,
+    wake: Arc<OwnedHandle>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl MessageLoopHandle {
     pub fn start(on_event: impl Fn(PlatformEvent) + Send + Sync + 'static) -> Result<Self> {
         let on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync> = Arc::new(on_event);
-        let hwnd_slot = Arc::new(AtomicIsize::new(0));
-        let commands = Arc::new(Mutex::new(VecDeque::new()));
-        let closed = Arc::new(AtomicBool::new(false));
+        let commands = Arc::new(Commands::default());
+        // Auto-reset events coalesce sends without consuming Win32 message queue slots.
+        let event = unsafe { CreateEventW(None, false, false, None)? };
+        // SAFETY: CreateEventW returned a fresh handle and transfers ownership to us.
+        let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
         let image_encoder = ImageEncoder::spawn(Arc::clone(&on_event))?;
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
-        let (th_hwnd, th_cmds, th_closed) = (
-            Arc::clone(&hwnd_slot),
-            Arc::clone(&commands),
-            Arc::clone(&closed),
-        );
-
+        let th_commands = Arc::clone(&commands);
+        let th_wake = Arc::clone(&wake);
         let join = std::thread::Builder::new()
             .name("wincast-win32-loop".to_string())
-            .spawn(move || {
-                run_loop(
-                    on_event,
-                    th_hwnd,
-                    th_cmds,
-                    th_closed,
-                    image_encoder,
-                    ready_tx,
-                )
-            })?;
+            .spawn(move || run_loop(on_event, th_commands, th_wake, image_encoder, ready_tx))?;
 
         match ready_rx.recv() {
             Ok(Ok(_)) => {}
@@ -531,63 +548,24 @@ impl MessageLoopHandle {
             }
         }
         Ok(Self {
-            hwnd: hwnd_slot,
             commands,
-            closed,
+            wake,
             join: Mutex::new(Some(join)),
         })
     }
 
     pub fn send(&self, cmd: LoopCommand) {
-        if self.closed.load(Ordering::SeqCst) {
-            return;
-        }
-        let is_shutdown = matches!(cmd, LoopCommand::Shutdown);
-        match self.commands.lock() {
-            Ok(mut queue) => {
-                if self.closed.load(Ordering::SeqCst) {
-                    return;
-                }
-                queue.push_back(cmd);
-                if is_shutdown {
-                    self.closed.store(true, Ordering::SeqCst);
-                }
-            }
-            Err(_) => return,
-        }
-        let raw = self.hwnd.load(Ordering::SeqCst);
-        if raw != 0 {
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(raw as *mut c_void)),
-                    WM_APP_CMD,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+        self.commands.push(cmd);
+        if let Err(err) = unsafe { SetEvent(HANDLE(self.wake.as_raw_handle())) } {
+            eprintln!("Win32 wake failed, relying on bounded wait: {err}");
         }
     }
 
     pub fn shutdown(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let raw = self.hwnd.load(Ordering::SeqCst);
-        if raw != 0 {
-            if let Ok(mut queue) = self.commands.lock()
-                && !queue.iter().any(|cmd| matches!(cmd, LoopCommand::Shutdown))
-            {
-                queue.push_back(LoopCommand::Shutdown);
-            }
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(raw as *mut c_void)),
-                    WM_APP_CMD,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
-        }
-        if let Ok(mut guard) = self.join.lock()
-            && let Some(join) = guard.take()
+        self.send(LoopCommand::Shutdown);
+        let join = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(join) = join
+            && join.thread().id() != std::thread::current().id()
         {
             let _ = join.join();
         }
@@ -853,9 +831,7 @@ fn encode_clipboard_image(job: ClipboardImageJob) -> Option<PlatformEvent> {
 
 struct LoopState {
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
-    commands: Arc<Mutex<VecDeque<LoopCommand>>>,
-    hwnd_slot: Arc<AtomicIsize>,
-    closed: Arc<AtomicBool>,
+    window_alive: Cell<bool>,
     image_encoder: ImageEncoder,
     launcher_messages: LauncherMessages,
     broadcast_hwnd: Cell<Option<HWND>>,
@@ -950,9 +926,8 @@ fn create_broadcast_window(hinstance: Option<HINSTANCE>) -> Option<HWND> {
 
 fn run_loop(
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
-    hwnd_slot: Arc<AtomicIsize>,
-    commands: Arc<Mutex<VecDeque<LoopCommand>>>,
-    closed: Arc<AtomicBool>,
+    commands: Arc<Commands>,
+    wake: Arc<OwnedHandle>,
     image_encoder: ImageEncoder,
     ready_tx: mpsc::Sender<Result<isize>>,
 ) {
@@ -983,8 +958,6 @@ fn run_loop(
     } {
         Ok(h) => h,
         Err(err) => {
-            hwnd_slot.store(0, Ordering::SeqCst);
-            closed.store(true, Ordering::SeqCst);
             let _ = ready_tx.send(Err(anyhow!("CreateWindowExW failed: {err}")));
             return;
         }
@@ -1003,9 +976,7 @@ fn run_loop(
     let default_vk = u32::from(VK_SPACE.0);
     let mut state = Box::new(LoopState {
         on_event: Arc::clone(&on_event),
-        commands,
-        hwnd_slot: Arc::clone(&hwnd_slot),
-        closed: Arc::clone(&closed),
+        window_alive: Cell::new(true),
         image_encoder,
         launcher_messages,
         broadcast_hwnd: Cell::new(broadcast_hwnd),
@@ -1069,30 +1040,36 @@ fn run_loop(
 
     let _tray: Option<TrayIcon> = init_tray(Arc::clone(&on_event));
     MESSAGE_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
-    let mut msg = MSG::default();
-    loop {
-        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if ret.0 <= 0 {
+    let handles = [HANDLE(wake.as_raw_handle())];
+    while !commands.stopped.load(Ordering::Acquire) && state.window_alive.get() {
+        // Bound the wait even if SetEvent fails. PeekMessage can dispatch sent
+        // messages synchronously, so check for shutdown after every iteration.
+        let result = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), 5000, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if result == WAIT_FAILED || commands.stopped.load(Ordering::Acquire) {
             break;
         }
-        if msg.hwnd == hwnd && msg.message == WM_APP_CMD {
-            if handle_commands(hwnd, &state, &mut bindings) {
+        if result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT {
+            handle_commands(hwnd, &state, &mut bindings, commands.take());
+        }
+        let mut msg = MSG::default();
+        if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
                 break;
             }
-            continue;
-        }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
     drop(low_level_hotkey_hook);
-    closed.store(true, Ordering::SeqCst);
+    commands.stopped.store(true, Ordering::Release);
     MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
-    let window_alive = hwnd_slot.swap(0, Ordering::SeqCst) != 0;
+    let window_alive = state.window_alive.get();
     unsafe {
         if let Some(bh) = state.broadcast_hwnd.take() {
             SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
@@ -1261,8 +1238,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            state.hwnd_slot.store(0, Ordering::SeqCst);
-            state.closed.store(true, Ordering::SeqCst);
+            state.window_alive.set(false);
             MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
             PostQuitMessage(0);
         },
@@ -1292,11 +1268,12 @@ fn replace_hotkey(
     }
 }
 
-fn handle_commands(hwnd: HWND, state: &LoopState, bindings: &mut Bindings) -> bool {
-    let pending: Vec<LoopCommand> = match state.commands.lock() {
-        Ok(mut q) => q.drain(..).collect(),
-        Err(_) => return false,
-    };
+fn handle_commands(
+    hwnd: HWND,
+    state: &LoopState,
+    bindings: &mut Bindings,
+    pending: VecDeque<LoopCommand>,
+) {
     for cmd in pending {
         match cmd {
             LoopCommand::RegisterHotkey { id, modifiers, vk } => unsafe {
@@ -1390,13 +1367,10 @@ fn handle_commands(hwnd: HWND, state: &LoopState, bindings: &mut Bindings) -> bo
                     let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
                 }
             }
-            LoopCommand::Shutdown => {
-                return true;
-            }
+            LoopCommand::Shutdown => return,
         }
     }
     sync_low_level_hotkey_bindings(&bindings.registered_hotkeys);
-    false
 }
 
 enum ClipboardReadError {
@@ -2506,5 +2480,19 @@ mod tests {
             dispatch_trigger(&last, 2, now, || nested.set(true));
         });
         assert!(nested.get());
+    }
+
+    #[test]
+    fn shutdown_bypasses_poisoned_or_locked_queue() {
+        let commands = Commands::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _held = commands.pending.lock().unwrap();
+            panic!("poison command queue");
+        });
+        commands.push(LoopCommand::SetClipboardPaused(true));
+        assert_eq!(commands.take().len(), 1);
+        let _held = commands.pending.lock().unwrap_err().into_inner();
+        commands.push(LoopCommand::Shutdown);
+        assert!(commands.stopped.load(Ordering::Acquire));
     }
 }
