@@ -23,9 +23,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SPACE,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -135,6 +135,29 @@ fn is_bare_win_tap(tap: &WinTapState, elapsed: Duration, has_binding: bool) -> b
     !tap.interrupted && elapsed <= WIN_TAP_MAX_DURATION && has_binding
 }
 
+fn reconcile_held_vks<F>(held_vks: &mut HashSet<u32>, mut is_down: F)
+where
+    F: FnMut(u32) -> bool,
+{
+    held_vks.retain(|vk| is_down(*vk));
+}
+
+fn physical_key_is_down(vk: u32) -> bool {
+    // SAFETY: GetAsyncKeyState accepts any virtual-key code and has no pointer arguments.
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn reconcile_stale_win_state(state: &mut LowLevelHotkeyState) {
+    reconcile_held_vks(&mut state.held_vks, physical_key_is_down);
+    if state
+        .win_tap
+        .as_ref()
+        .is_some_and(|tap| !physical_key_is_down(tap.vk))
+    {
+        state.win_tap = None;
+    }
+}
+
 fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) -> bool {
     let required = required & HOTKEY_MODIFIER_MASK;
     // Keep modifier state from the same low-level stream as the trigger key. Reading
@@ -207,6 +230,11 @@ unsafe extern "system" fn low_level_hotkey_proc(
             LOW_LEVEL_HOTKEY_STATE.with(|slot| {
                 let Ok(mut guard) = slot.try_borrow_mut() else { return };
                 let Some(state) = guard.as_mut() else { return };
+                if is_win_vk(kb.vkCode) {
+                    // A desktop/UAC transition can drop a key-up. Reconcile stale
+                    // physical state before deciding whether this is a bare tap.
+                    reconcile_stale_win_state(state);
+                }
                 if can_start_win_tap(
                     &state.bindings,
                     &state.held_vks,
@@ -1646,6 +1674,13 @@ mod tests {
             ..tap
         };
         assert!(!is_bare_win_tap(&chord, Duration::from_millis(50), true));
+    }
+
+    #[test]
+    fn stale_held_keys_are_reconciled_before_a_new_tap() {
+        let mut held = HashSet::from([u32::from(VK_LWIN.0), u32::from(VK_SPACE.0)]);
+        reconcile_held_vks(&mut held, |vk| vk == u32::from(VK_LWIN.0));
+        assert_eq!(held, HashSet::from([u32::from(VK_LWIN.0)]));
     }
 
     #[test]
