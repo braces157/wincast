@@ -528,6 +528,12 @@ pub fn close_settings_view(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     win.set_settings_open(false);
     crate::app_state::sync_window_geometry_for_window(rt, win);
     rt.host.set_pause_blur_hide(false);
+    // Image completions are ignored while Settings covers the inspector.
+    crate::with_ui_ctx(|runtime, ui, _| {
+        if Arc::ptr_eq(rt, runtime) {
+            crate::app_state::sync_selection_ui(rt, ui, win);
+        }
+    });
     win.invoke_focus_input();
 }
 

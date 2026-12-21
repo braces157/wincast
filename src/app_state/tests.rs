@@ -310,3 +310,44 @@ fn collapsed_root_rejects_late_files_response() {
         assert!(!win.get_show_file_filter());
     });
 }
+
+#[test]
+fn closing_settings_restores_selected_preview_after_image_completion() {
+    with_window(|rt, ui, win| {
+        let path = std::env::temp_dir().join(format!("wincast-preview-{}.png", std::process::id()));
+        {
+            let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255, 0, 0, 255])
+                .unwrap();
+        }
+        let mut items = response(ViewMode::Clipboard).results;
+        items[1].provider_id = "clipboard";
+        items[1].preview = PreviewContent::ImagePath(path.clone());
+        {
+            let mut st = ui.borrow_mut();
+            st.mode = ViewMode::Clipboard;
+            st.selected_index = 1;
+            st.results = items;
+        }
+        win.set_settings_open(true);
+        win.set_preview_loading(true);
+        let (tx, rx) = mpsc::channel();
+        rt.icons.request_png_preview(
+            rt.icons.next_preview_gen(),
+            path.clone(),
+            physical_icon_px(380.0, effective_scale_factor(rt, win)),
+            Box::new(move |_, bmp| tx.send(bmp.is_some()).unwrap()),
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        close_settings_view(rt, win);
+        assert_eq!(win.get_preview_title(), "Item 1");
+        assert!(win.get_has_preview_image());
+        assert!(!win.get_preview_loading());
+        std::fs::remove_file(path).unwrap();
+    });
+}
