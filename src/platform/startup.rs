@@ -136,8 +136,16 @@ fn extract_command_executable(command: &str) -> Option<&str> {
         return (!path.is_empty()).then_some(path);
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(idx) = lower.find(".exe") {
-        let end = idx + ".exe".len();
+    if let Some(end) = lower
+        .match_indices(".exe")
+        .map(|(idx, _)| idx + ".exe".len())
+        .find(|&end| {
+            trimmed[end..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        })
+    {
         let path = trimmed[..end].trim();
         return (!path.is_empty()).then_some(path);
     }
@@ -293,5 +301,18 @@ mod tests {
         let command = r#""%SystemRoot%\Wincast.exe" --background"#;
         assert!(startup_value_matches_exe(command, REG_EXPAND_SZ, &exe));
         assert!(!startup_value_matches_exe(command, REG_SZ, &exe));
+    }
+
+    #[test]
+    fn unquoted_exe_requires_a_token_boundary() {
+        let exe = Path::new(r"C:\cache.exe\Wincast.exe");
+        assert!(startup_command_matches_exe(
+            r"C:\cache.exe\Wincast.exe --background",
+            exe
+        ));
+        assert!(!startup_command_matches_exe(
+            r"C:\wincast.exe.bak --background",
+            Path::new(r"C:\wincast.exe")
+        ));
     }
 }
