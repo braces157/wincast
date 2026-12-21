@@ -36,6 +36,7 @@ use crate::platform::paste::{
 use crate::platform::window_host::{WindowHost, set_dark_mode};
 use crate::providers::apps::AppsProvider;
 use crate::providers::files_search::shorten_home_path;
+use crate::providers::quicklinks::{decode_quicklink_item_id, encode_quicklink_item_id};
 use crate::providers::window_commands::execute_snap_by_id;
 use crate::providers::windows_open::OpenWindowsProvider;
 use crate::settings_ui::{
@@ -1119,6 +1120,11 @@ fn is_slow_command(provider_id: &str, item_id: &str) -> bool {
         )
 }
 
+// Older bindings stored only the database id. Never persist the query argument.
+pub(crate) fn quicklink_hotkey_id(id: &str) -> String {
+    encode_quicklink_item_id(decode_quicklink_item_id(id).unwrap_or(id))
+}
+
 pub fn execute_selected_action(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
@@ -1182,12 +1188,9 @@ pub fn execute_selected_action(
                 if let Some(sn) = item.id.strip_prefix("snippet:") {
                     ("snippet", sn)
                 } else {
-                    let ql = item
-                        .id
-                        .strip_prefix("quicklink:")
-                        .and_then(|r| r.split('\x1f').next())
-                        .unwrap_or(item.id.as_str());
-                    ("quicklink", ql)
+                    let id = quicklink_hotkey_id(&item.id);
+                    start_assign_hotkey_for_item(rt, &win, "quicklink", &id, &item.title);
+                    return;
                 }
             }
             _ => ("command", item.id.as_str()),
@@ -2019,7 +2022,12 @@ fn dispatch_custom_hotkey(
                 Storage::data_dir(),
             )
             .with_target_monitor(rt.host.current_target_monitor());
-            let _ = rt.engine.execute("quicklinks", &b.target_id, "open", &env);
+            let _ = rt.engine.execute(
+                "quicklinks",
+                &quicklink_hotkey_id(&b.target_id),
+                "open",
+                &env,
+            );
         }
         _ => {}
     }

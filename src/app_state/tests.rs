@@ -194,3 +194,38 @@ fn appearance_save_does_not_resume_timed_clipboard_pause() {
         assert_eq!(capture(), ClipboardCapture::Capturing);
     });
 }
+
+#[test]
+fn quicklink_hotkey_roundtrips_provider_item_id() {
+    with_window(|rt, ui, win| {
+        crate::settings_ui::wire_settings_callbacks(win, rt, ui);
+        let id = "ql:docs";
+        let encoded = encode_quicklink_item_id(id);
+        let mut item = response(ViewMode::Root).results.remove(0);
+        item.provider_id = "quicklinks";
+        item.id = format!("{encoded}private query");
+        ui.borrow_mut().results.push(item);
+        rt.storage
+            .lock()
+            .unwrap()
+            .upsert_hotkey(&crate::core::types::HotkeyBinding {
+                id: "117".into(),
+                target_type: "quicklink".into(),
+                target_id: id.into(),
+                modifiers: 1,
+                vk: 65,
+                display: "Alt+A".into(),
+            })
+            .unwrap();
+        execute_selected_action(rt, ui, &win.as_weak(), Some("assign_hotkey".into()));
+        let recording = win.get_recording_keybind();
+        assert_eq!(recording.as_str(), format!("global:quicklink:{encoded}"));
+        win.invoke_settings_record_keybind(recording, "Ctrl+Alt+Q".into());
+        let bindings = rt.storage.lock().unwrap().list_hotkeys().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].id, "117");
+        assert_eq!(bindings[0].target_id, encoded);
+        assert_eq!(quicklink_hotkey_id(id), encoded);
+        assert_eq!(quicklink_hotkey_id(&bindings[0].target_id), encoded);
+    });
+}

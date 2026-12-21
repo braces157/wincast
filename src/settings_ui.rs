@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, ModelRc, SharedString, TimerMode, VecModel, Weak};
 
-use crate::app_state::{SharedRuntime, UiState, show_toast};
+use crate::app_state::{SharedRuntime, UiState, quicklink_hotkey_id, show_toast};
 use crate::core::cleanup_files;
 use crate::core::settings::{
     AppSettings, MonitorPreference, SurfaceOpacity, ThemeMode, WindowSizePreset,
@@ -345,10 +345,7 @@ pub fn resolve_item_title_and_kind(rt: &Arc<SharedRuntime>, id: &str) -> (String
         return (t.to_string(), k.to_string());
     }
     if let Ok(storage) = rt.storage.lock() {
-        let ql_id = id
-            .strip_prefix("quicklink:")
-            .and_then(|r| r.split('\x1f').next())
-            .unwrap_or(id);
+        let ql_id = crate::providers::quicklinks::decode_quicklink_item_id(id).unwrap_or(id);
         if let Ok(list) = storage.list_quicklinks()
             && let Some(q) = list.into_iter().find(|q| q.id == ql_id)
         {
@@ -1101,12 +1098,22 @@ pub fn wire_settings_callbacks(
                     );
                     return;
                 };
+                let target_id = if target_type == "quicklink" {
+                    quicklink_hotkey_id(target_id)
+                } else {
+                    target_id.to_owned()
+                };
                 let (numeric_id, save_res) = {
                     let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
                     let existing = storage.list_hotkeys().unwrap_or_default();
                     let chosen_id: i32 = existing
                         .iter()
-                        .find(|b| b.target_type == target_type && b.target_id == target_id)
+                        .find(|b| {
+                            b.target_type == target_type
+                                && (b.target_id == target_id
+                                    || (target_type == "quicklink"
+                                        && quicklink_hotkey_id(&b.target_id) == target_id))
+                        })
                         .and_then(|b| b.id.parse::<i32>().ok())
                         .unwrap_or_else(|| {
                             existing
@@ -1120,7 +1127,7 @@ pub fn wire_settings_callbacks(
                     let binding = HotkeyBinding {
                         id: chosen_id.to_string(),
                         target_type: target_type.to_string(),
-                        target_id: target_id.to_string(),
+                        target_id,
                         modifiers: mods,
                         vk,
                         display: display.clone(),
