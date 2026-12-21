@@ -1,4 +1,8 @@
-use super::*;
+use super::hotkeys_library::RecordingTarget;
+use super::projection::{general_settings, hotkey_index_from_label};
+use super::provider_index_from_str;
+use crate::UiSettingsState;
+use crate::core::settings::{AppSettings, parse_global_hotkey};
 
 #[test]
 fn settings_roundtrip_preserves_custom_hotkey_and_provider_defaults() {
