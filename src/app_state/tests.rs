@@ -382,7 +382,7 @@ fn closing_settings_restores_selected_preview_after_image_completion() {
 #[test]
 fn ai_canvas_rejects_hidden_action_panel_shortcut() {
     with_window(|rt, ui, win| {
-        crate::wire_callbacks(win, rt, ui);
+        crate::callbacks::wire_callbacks(win, rt, ui);
         let toggle = || handle_dispatch_key_chord(rt, ui, &win.as_weak(), "Ctrl+K");
         win.set_ai_panel_active(true);
         assert!(toggle());

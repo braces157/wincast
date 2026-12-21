@@ -244,28 +244,6 @@ pub fn handle_copy_preview(ui: &Rc<RefCell<UiState>>, win_weak: &Weak<AppWindow>
     }
 }
 
-pub fn handle_trigger_action_shortcut(
-    rt: &Arc<SharedRuntime>,
-    ui: &Rc<RefCell<UiState>>,
-    win_weak: &Weak<AppWindow>,
-    chord: &str,
-) {
-    let want = normalize_keybind(chord);
-    if want.is_empty() {
-        return;
-    }
-    let matched_id = {
-        let st = ui.borrow();
-        st.all_actions
-            .iter()
-            .find(|a| normalize_keybind(&a.shortcut) == want)
-            .map(|a| a.id.clone())
-    };
-    if let Some(act_id) = matched_id {
-        execute_selected_action(rt, ui, win_weak, Some(act_id));
-    }
-}
-
 pub fn handle_dispatch_key_chord(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,

@@ -8,8 +8,8 @@ use crate::AppWindow;
 use crate::app_state::{
     SharedRuntime, UiState, enter_mode, execute_selected_action, filter_actions, handle_back,
     handle_copy_preview, handle_cycle_file_filter, handle_dispatch_key_chord, handle_escape,
-    handle_pop_folder_scope, handle_query_changed, handle_tab, handle_trigger_action_shortcut,
-    is_simple_collapsed, sync_selection_ui,
+    handle_pop_folder_scope, handle_query_changed, handle_tab, is_simple_collapsed,
+    sync_selection_ui,
 };
 use crate::core::types::ViewMode;
 use crate::settings_ui::open_settings_tab;
@@ -141,12 +141,6 @@ pub(super) fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<R
     }
     {
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
-        app.on_trigger_action_shortcut(move |chord| {
-            handle_trigger_action_shortcut(&rt, &ui, &w, chord.as_str());
-        });
-    }
-    {
-        let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_dispatch_key_chord(move |chord| {
             handle_dispatch_key_chord(&rt, &ui, &w, chord.as_str())
         });
@@ -228,14 +222,6 @@ pub(super) fn wire_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<R
         app.on_ai_clear_answer(move || {
             if let Some(win) = w.upgrade() {
                 handle_ai_clear_answer(&rt, &win);
-            }
-        });
-    }
-    {
-        let w = app.as_weak();
-        app.on_focus_search_input(move || {
-            if let Some(win) = w.upgrade() {
-                win.invoke_focus_input();
             }
         });
     }

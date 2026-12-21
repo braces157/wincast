@@ -41,7 +41,7 @@ pub(crate) use icons::{
 pub use navigation::{
     enter_mode, handle_back, handle_copy_preview, handle_cycle_file_filter,
     handle_dispatch_key_chord, handle_escape, handle_pop_folder_scope, handle_query_changed,
-    handle_tab, handle_trigger_action_shortcut, reset_to_root_state,
+    handle_tab, reset_to_root_state,
 };
 pub use platform_events::{handle_platform_event, maybe_refresh_clipboard_view};
 pub use query::{apply_query_response, filter_actions, submit_query, sync_selection_ui};

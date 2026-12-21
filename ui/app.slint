@@ -164,9 +164,7 @@ export component AppWindow inherits Window {
     callback customize_favorites();
     callback fallback_search_files();
     callback fallback_ask_ai();
-    callback trigger_action_shortcut(string);
     callback dispatch_key_chord(string) -> bool;
-    callback focus_search_input();
 
     // Full-canvas AI panel callbacks
     callback ai_copy_answer();

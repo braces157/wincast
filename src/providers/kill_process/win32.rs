@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use windows::Win32::Foundation::{
@@ -22,8 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
-
-use crate::platform::launch::{LaunchOptions, shell_execute_on_monitor};
 
 use super::identity::{ProcessInfo, is_critical_process};
 use super::snapshot::set_instance_counts;
@@ -394,17 +391,4 @@ fn collect_visible_window_titles() -> HashMap<u32, Vec<String>> {
 fn decode_wide_z(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
-}
-
-pub(super) fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
-    let arg = format!("/select,\"{}\"", path.display());
-    shell_execute_on_monitor(LaunchOptions {
-        verb: "open",
-        file: "explorer.exe",
-        args: Some(&arg),
-        dir: None,
-        target_monitor,
-        follow_new_window: true,
-    })
-    .with_context(|| path.display().to_string())
 }
