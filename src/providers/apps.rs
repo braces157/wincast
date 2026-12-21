@@ -1,7 +1,9 @@
 use std::collections::HashSet;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -53,22 +55,20 @@ pub struct AppsProvider {
 
 impl AppsProvider {
     pub fn new() -> Self {
-        let entries = Arc::new(RwLock::new(Vec::new()));
-        let refreshing = Arc::new(Mutex::new(()));
-        let bg_entries = Arc::clone(&entries);
-        let bg_refreshing = Arc::clone(&refreshing);
+        let provider = Self {
+            entries: Default::default(),
+            refreshing: Default::default(),
+        };
+        let refresh = provider.refresh_handle();
         let _ = std::thread::Builder::new()
             .name("wincast-apps-scan".into())
             .spawn(move || {
                 loop {
-                    let _ = refresh_entries(&bg_entries, &bg_refreshing);
+                    refresh();
                     std::thread::sleep(REFRESH_INTERVAL);
                 }
             });
-        Self {
-            entries,
-            refreshing,
-        }
+        provider
     }
 
     pub fn refresh_now(&self) -> usize {
@@ -130,11 +130,11 @@ fn refresh_entries(
     };
     let scanned = scan_all_apps();
     let len = scanned.len();
-    let old = match entries.write() {
-        Ok(mut guard) => std::mem::replace(&mut *guard, scanned),
-        Err(_) => return Some(len),
-    };
-    drop(old);
+    if let Ok(mut guard) = entries.write() {
+        let old = std::mem::replace(&mut *guard, scanned);
+        drop(guard);
+        drop(old);
+    }
     Some(len)
 }
 
@@ -162,14 +162,15 @@ impl Provider for AppsProvider {
         let Ok(guard) = self.entries.read() else {
             return Vec::new();
         };
-        let mut matches: Vec<_> = guard
-            .iter()
-            .take_while(|_| !ctx.is_cancelled())
-            .filter_map(|entry| {
-                let score = match_score(&q, &entry.name, &entry.keywords)?;
-                Some((score, entry))
-            })
-            .collect();
+        let mut matches = Vec::new();
+        for entry in guard.iter() {
+            if ctx.is_cancelled() {
+                return Vec::new();
+            }
+            if let Some(score) = match_score(&q, &entry.name, &entry.keywords) {
+                matches.push((score, entry));
+            }
+        }
         matches.sort_by_key(|b| std::cmp::Reverse(b.0));
         let mut results = Vec::with_capacity(matches.len().min(limit));
         for (score, entry) in matches.into_iter().take(limit) {
@@ -281,8 +282,6 @@ fn walk_start_menu(dir: &Path, out: &mut Vec<AppEntry>, seen: &mut HashSet<Strin
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             continue;
         }
