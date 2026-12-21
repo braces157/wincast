@@ -14,6 +14,18 @@ use crate::providers::Provider;
 const MAX_RESULTS_PER_PROVIDER: usize = 50;
 const MAX_PREVIEW_CHARS: usize = 4096;
 
+const ARG_SEPARATOR: char = '\x1f';
+
+pub(crate) fn encode_quicklink_item_id(id: &str) -> String {
+    format!("quicklink:{id}{ARG_SEPARATOR}")
+}
+
+pub(crate) fn decode_quicklink_item_id(item_id: &str) -> Option<&str> {
+    let payload = item_id.strip_prefix("quicklink:")?;
+    let id = payload.split(ARG_SEPARATOR).next()?;
+    (!id.is_empty()).then_some(id)
+}
+
 pub struct QuicklinksSnippetsProvider {
     storage: Arc<Mutex<Storage>>,
 }
@@ -152,8 +164,8 @@ impl Provider for QuicklinksSnippetsProvider {
         if item_id == "ql:manage" || item_id == "snip:manage" {
             return Ok(ExecOutcome::OpenSettingsTab(4));
         }
-        if let Some(rest) = item_id.strip_prefix("quicklink:") {
-            let (ql_id, arg) = rest.split_once('\x1f').unwrap_or((rest, ""));
+        if let Some(ql_id) = decode_quicklink_item_id(item_id) {
+            let arg = item_id.split_once(ARG_SEPARATOR).map_or("", |(_, arg)| arg);
             if action_id == "delete" {
                 let guard = env
                     .storage
@@ -244,7 +256,7 @@ fn match_quicklink(
         let arg = rest.trim();
         let expanded = expand_quicklink(&ql.template, arg);
         return Some(ResultItem {
-            id: format!("quicklink:{}\x1f{}", ql.id, arg),
+            id: encode_quicklink_item_id(&ql.id) + arg,
             provider_id,
             title: format!("{}: {}", ql.name, arg),
             subtitle: expanded.clone(),
@@ -277,7 +289,7 @@ fn match_quicklink(
     };
 
     Some(ResultItem {
-        id: format!("quicklink:{}\x1f", ql.id),
+        id: encode_quicklink_item_id(&ql.id),
         provider_id,
         title: ql.name.clone(),
         subtitle: format!("{} · {}", ql.keyword, ql.template),
@@ -490,5 +502,17 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].keyword, ";sig");
         assert_eq!(loaded[0].name, "Email Signature");
+    }
+
+    #[test]
+    fn canonical_quicklink_id_round_trips_without_query_arguments() {
+        let id = "search:日本語";
+        let encoded = encode_quicklink_item_id(id);
+        assert_eq!(encoded, "quicklink:search:日本語\x1f");
+        assert_eq!(decode_quicklink_item_id(&encoded), Some(id));
+        assert_eq!(decode_quicklink_item_id(&(encoded + "x\x1fy")), Some(id));
+        assert_eq!(decode_quicklink_item_id("quicklink:legacy"), Some("legacy"));
+        assert_eq!(decode_quicklink_item_id("snippet:other"), None);
+        assert_eq!(decode_quicklink_item_id("quicklink:\x1farg"), None);
     }
 }
