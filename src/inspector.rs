@@ -1,16 +1,42 @@
-use crate::core::storage::Storage;
-use crate::providers::apps::AppEntry;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::app_state::SharedRuntime;
 use crate::core::settings::AppSettings;
-use crate::core::storage::now_epoch_secs;
+use crate::core::storage::{Storage, now_epoch_secs};
 use crate::core::types::{
     ClipboardEntry, ClipboardFilter, IconSource, PreviewContent, PreviewMetaRow, ResultItem,
 };
-use crate::providers::apps::AppLaunchTarget;
+use crate::providers::apps::{AppEntry, AppLaunchTarget};
 use crate::providers::utilities::{parse_color, rgb_to_hsl};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChipAction {
+    Action(&'static str),
+    Query(&'static str),
+    Ai(&'static str),
+    Snap(&'static str),
+    Copy(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewChip {
+    pub label: String,
+    pub action: ChipAction,
+}
+
+impl PreviewChip {
+    fn new(label: impl Into<String>, action: ChipAction) -> Self {
+        Self {
+            label: label.into(),
+            action,
+        }
+    }
+
+    fn action(label: impl Into<String>, id: &'static str) -> Self {
+        Self::new(label, ChipAction::Action(id))
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct InspectorSnapshot {
@@ -27,7 +53,7 @@ pub struct InspectorSnapshot {
     pub swatch_rgb: Option<(u8, u8, u8)>,
     pub stats: Vec<(String, String)>,
     pub chips_title: String,
-    pub chips: Vec<(String, String, String)>,
+    pub chips: Vec<PreviewChip>,
     pub meta: Vec<PreviewMetaRow>,
     pub loading: bool,
     pub copyable: bool,
@@ -67,18 +93,6 @@ pub fn classify_clipboard_entry(entry: &ClipboardEntry) -> ClipboardFilter {
         return ClipboardFilter::Links;
     }
     ClipboardFilter::Text
-}
-
-pub fn clipboard_entry_color(entry: &ClipboardEntry) -> Option<(u8, u8, u8)> {
-    if entry.kind == "image" || entry.kind == "files" {
-        return None;
-    }
-    let body = entry
-        .text_content
-        .as_deref()
-        .unwrap_or(entry.preview_text.as_str())
-        .trim();
-    parse_color(body)
 }
 
 pub fn looks_like_url(s: &str) -> bool {
@@ -148,22 +162,12 @@ fn dock_candidates(
     find_app: impl Fn(&str) -> Option<AppEntry>,
 ) -> Vec<DockCandidate> {
     const MAX_DOCK: usize = 5;
-    let mut out: Vec<DockCandidate> = Vec::with_capacity(MAX_DOCK);
-    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<_> = favorites
+        .iter()
+        .filter_map(|id| resolve_dock_candidate(find_app(id), id))
+        .take(MAX_DOCK)
+        .collect();
 
-    for fav_id in favorites {
-        if out.len() >= MAX_DOCK {
-            break;
-        }
-        if let Some(mut cand) = resolve_dock_candidate(find_app(fav_id), fav_id) {
-            cand.title = truncate_dock_title(&cand.title);
-            cand.slot_hint = format!("Alt {}", out.len() + 1);
-            seen.push(cand.id.clone());
-            out.push(cand);
-        }
-    }
-
-    // Fill remaining slots with signature Wincast tools so Day-1 users have an immediately rich dock.
     let starters = [
         "mode:ai_chat",
         "mode:files",
@@ -175,17 +179,18 @@ fn dock_candidates(
         if out.len() >= MAX_DOCK {
             break;
         }
-        if seen.iter().any(|s| s == id) {
+        if out.iter().any(|c| c.id == id) {
             continue;
         }
-        if let Some(mut cand) = resolve_dock_candidate(find_app(id), id) {
-            cand.title = truncate_dock_title(&cand.title);
-            cand.slot_hint = format!("Alt {}", out.len() + 1);
-            seen.push(cand.id.clone());
-            out.push(cand);
+        if let Some(candidate) = resolve_dock_candidate(find_app(id), id) {
+            out.push(candidate);
         }
     }
 
+    for (index, candidate) in out.iter_mut().enumerate() {
+        candidate.title = truncate_dock_title(&candidate.title);
+        candidate.slot_hint = format!("Alt {}", index + 1);
+    }
     out
 }
 
@@ -281,8 +286,11 @@ fn build_calculator_inspector(storage: &Mutex<Storage>, item: &ResultItem) -> In
     {
         let target_code = parts[1].to_ascii_uppercase();
         snap.eyebrow = "Currency".into();
-        if let Ok(guard) = storage.lock()
-            && let Ok(rates) = guard.get_currency_rates()
+        let rates = storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_currency_rates();
+        if let Ok(rates) = rates
             && let Some(target_rate) = rates
                 .iter()
                 .find(|r| r.code.eq_ignore_ascii_case(&target_code))
@@ -317,16 +325,7 @@ fn build_calculator_inspector(storage: &Mutex<Storage>, item: &ResultItem) -> In
             snap.meta
                 .push(PreviewMetaRow::new("Source", "Cached FX rates"));
         }
-        snap.chips_title = "Quick actions".into();
-        snap.chips
-            .push(("Copy Result".into(), "action".into(), "copy".into()));
-        snap.chips
-            .push(("Paste Result".into(), "action".into(), "paste".into()));
-        return snap;
-    }
-
-    // Numeric breakdown (Hex / Binary / Scientific / Rounded)
-    if let Ok(num) = item.title.replace(',', "").parse::<f64>()
+    } else if let Ok(num) = item.title.replace(',', "").parse::<f64>()
         && num.is_finite()
     {
         if num >= 0.0 && num.fract() == 0.0 && num <= (u64::MAX as f64) {
@@ -348,10 +347,9 @@ fn build_calculator_inspector(storage: &Mutex<Storage>, item: &ResultItem) -> In
     }
 
     snap.chips_title = "Quick actions".into();
+    snap.chips.push(PreviewChip::action("Copy Result", "copy"));
     snap.chips
-        .push(("Copy Result".into(), "action".into(), "copy".into()));
-    snap.chips
-        .push(("Paste Result".into(), "action".into(), "paste".into()));
+        .push(PreviewChip::action("Paste Result", "paste"));
     snap
 }
 
@@ -385,7 +383,7 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
                 snap.meta
                     .push(PreviewMetaRow::new("Captured", item.subtitle.clone()));
                 snap.chips
-                    .push(("Open Image".into(), "action".into(), "open_image".into()));
+                    .push(PreviewChip::action("Open Image", "open_image"));
             } else {
                 snap.text = "Image file is no longer available on disk.".into();
                 snap.meta
@@ -419,20 +417,23 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
                     .push(PreviewMetaRow::new("HSL", format!("{h}°, {s}%, {l}%")));
                 snap.meta
                     .push(PreviewMetaRow::new("Info", item.subtitle.clone()));
-                snap.chips.push(("Copy HEX".into(), "copy".into(), hex));
-                snap.chips.push(("Copy RGB".into(), "copy".into(), rgb));
-                snap.chips.push(("Copy HSL".into(), "copy".into(), hsl));
+                snap.chips
+                    .push(PreviewChip::new("Copy HEX", ChipAction::Copy(hex)));
+                snap.chips
+                    .push(PreviewChip::new("Copy RGB", ChipAction::Copy(rgb)));
+                snap.chips
+                    .push(PreviewChip::new("Copy HSL", ChipAction::Copy(hsl)));
             } else {
                 let is_link = looks_like_url(trimmed);
+                snap.is_code = looks_like_code(full);
                 snap.eyebrow = if is_link {
                     "Copied Link".into()
-                } else if looks_like_code(full) {
+                } else if snap.is_code {
                     "Code Snippet".into()
                 } else {
                     "Clipboard Text".into()
                 };
                 snap.text = full.clone();
-                snap.is_code = looks_like_code(full);
                 snap.meta.push(PreviewMetaRow::new(
                     "Characters",
                     full.chars().count().to_string(),
@@ -445,18 +446,14 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
                     .push(PreviewMetaRow::new("Info", item.subtitle.clone()));
                 if is_link {
                     snap.chips
-                        .push(("Open Link".into(), "action".into(), "open_link".into()));
+                        .push(PreviewChip::action("Open Link", "open_link"));
                 } else {
-                    snap.chips.push((
-                        "Smart Paste / Translate".into(),
-                        "action".into(),
-                        "smart_paste".into(),
+                    snap.chips.push(PreviewChip::action(
+                        "Smart Paste / Translate",
+                        "smart_paste",
                     ));
-                    snap.chips.push((
-                        "Paste Plain".into(),
-                        "action".into(),
-                        "paste_trimmed".into(),
-                    ));
+                    snap.chips
+                        .push(PreviewChip::action("Paste Plain", "paste_trimmed"));
                 }
             }
         }
@@ -466,17 +463,12 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
     }
 
     snap.chips_title = "Quick actions".into();
-    snap.chips.push((
-        "Paste to Active App".into(),
-        "action".into(),
-        "paste".into(),
-    ));
     snap.chips
-        .push(("Copy to Clipboard".into(), "action".into(), "copy".into()));
+        .push(PreviewChip::action("Paste to Active App", "paste"));
     snap.chips
-        .push((pin_label.into(), "action".into(), "pin".into()));
-    snap.chips
-        .push(("Delete".into(), "action".into(), "delete".into()));
+        .push(PreviewChip::action("Copy to Clipboard", "copy"));
+    snap.chips.push(PreviewChip::action(pin_label, "pin"));
+    snap.chips.push(PreviewChip::action("Delete", "delete"));
     snap
 }
 
@@ -544,26 +536,24 @@ fn build_app_inspector(
     item: &ResultItem,
     settings: &AppSettings,
 ) -> InspectorSnapshot {
-    let (launches, last_opened, hotkey) = storage
-        .lock()
-        .ok()
-        .map(|s| {
-            let stats = s.frecency_stats(&item.id).ok().flatten();
-            let hk = s.get_hotkey_for_target("app", &item.id).ok().flatten();
-            match stats {
-                Some((l, ts)) => (
-                    format!("{l}×"),
-                    format_relative_age(now_epoch_secs() - ts),
-                    hk.unwrap_or_else(|| "—".into()),
-                ),
-                None => (
-                    "0×".into(),
-                    "Never".into(),
-                    hk.unwrap_or_else(|| "—".into()),
-                ),
-            }
-        })
-        .unwrap_or_else(|| ("0×".into(), "Never".into(), "—".into()));
+    let (stats, hotkey) = {
+        let storage = storage.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            storage.frecency_stats(&item.id).ok().flatten(),
+            storage
+                .get_hotkey_for_target("app", &item.id)
+                .ok()
+                .flatten(),
+        )
+    };
+    let (launches, last_opened) = match stats {
+        Some((count, ts)) => (
+            format!("{count}×"),
+            format_relative_age(now_epoch_secs() - ts),
+        ),
+        None => ("0×".into(), "Never".into()),
+    };
+    let hotkey = hotkey.unwrap_or_else(|| "—".into());
 
     let mut snap = InspectorSnapshot {
         title: item.title.clone(),
@@ -609,20 +599,14 @@ fn build_app_inspector(
 
     snap.chips_title = "Quick actions".into();
     snap.chips
-        .push(("Open Application".into(), "action".into(), "open".into()));
+        .push(PreviewChip::action("Open Application", "open"));
     if item.actions.iter().any(|a| a.id == "run_admin") {
-        snap.chips.push((
-            "Run as Administrator".into(),
-            "action".into(),
-            "run_admin".into(),
-        ));
+        snap.chips
+            .push(PreviewChip::action("Run as Administrator", "run_admin"));
     }
     if item.actions.iter().any(|a| a.id == "reveal") {
-        snap.chips.push((
-            "Reveal in Explorer".into(),
-            "action".into(),
-            "reveal".into(),
-        ));
+        snap.chips
+            .push(PreviewChip::action("Reveal in Explorer", "reveal"));
     }
     snap
 }
@@ -682,63 +666,60 @@ fn build_command_inspector(
             ];
             snap.chips_title = "Quick actions".into();
             snap.chips
-                .push(("Open Search Files".into(), "action".into(), "run".into()));
-            snap.chips.push((
-                "Prefix shortcut: f <query>".into(),
-                "query".into(),
-                "f ".into(),
+                .push(PreviewChip::action("Open Search Files", "run"));
+            snap.chips.push(PreviewChip::new(
+                "Prefix shortcut: f <query>",
+                ChipAction::Query("f "),
             ));
         }
         "mode:clipboard" => {
-            if let Ok(guard) = rt.storage.lock() {
-                let (total, pinned) = guard.clipboard_counts().unwrap_or((0, 0));
-                snap.stats = vec![
-                    (total.to_string(), "Saved".into()),
-                    (pinned.to_string(), "Pinned".into()),
-                    (settings.clipboard_max_items.to_string(), "Limit".into()),
-                ];
-                if let Ok(latest) = guard.list_clipboard_summaries(3) {
-                    for (i, c) in latest.iter().enumerate() {
-                        snap.meta.push(PreviewMetaRow::new(
-                            format!("Recent {}", i + 1),
-                            c.preview_text.clone(),
-                        ));
-                    }
-                }
+            let ((total, pinned), latest) = {
+                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    storage.clipboard_counts().unwrap_or_default(),
+                    storage.list_clipboard_summaries(3).unwrap_or_default(),
+                )
+            };
+            snap.stats = vec![
+                (total.to_string(), "Saved".into()),
+                (pinned.to_string(), "Pinned".into()),
+                (settings.clipboard_max_items.to_string(), "Limit".into()),
+            ];
+            for (i, c) in latest.into_iter().enumerate() {
+                snap.meta.push(PreviewMetaRow::new(
+                    format!("Recent {}", i + 1),
+                    c.preview_text,
+                ));
             }
             snap.chips_title = "Quick actions".into();
-            snap.chips.push((
-                "Open Clipboard History".into(),
-                "action".into(),
-                "run".into(),
-            ));
+            snap.chips
+                .push(PreviewChip::action("Open Clipboard History", "run"));
         }
         "mode:ai_chat" => {
-            let cfg = rt.ai_config.read().map(|c| c.clone()).ok();
-            if let Some(c) = cfg {
-                snap.subtitle = format!("{} · {}", c.backend.as_str(), c.model);
-            }
+            snap.subtitle = ai_model_label(rt);
             snap.chips_title = "Try asking".into();
-            snap.chips.push((
-                "Summarize my clipboard".into(),
-                "ai".into(),
-                "Summarize my clipboard concisely in bullet points.".into(),
+            snap.chips.push(PreviewChip::new(
+                "Summarize my clipboard",
+                ChipAction::Ai("Summarize my clipboard concisely in bullet points."),
             ));
-            snap.chips.push((
-                "Find what uses port 3000 on Windows".into(),
-                "ai".into(),
-                "What PowerShell command shows what process uses port 3000 on Windows?".into(),
+            snap.chips.push(PreviewChip::new(
+                "Find what uses port 3000 on Windows",
+                ChipAction::Ai(
+                    "What PowerShell command shows what process uses port 3000 on Windows?",
+                ),
             ));
-            snap.chips.push((
-                "Write a crisp git commit message".into(),
-                "ai".into(),
-                "Write a crisp conventional git commit message template.".into(),
+            snap.chips.push(PreviewChip::new(
+                "Write a crisp git commit message",
+                ChipAction::Ai("Write a crisp conventional git commit message template."),
             ));
         }
         "mode:quicklinks" => {
-            if let Ok(guard) = rt.storage.lock()
-                && let Ok(links) = guard.list_quicklinks()
-            {
+            let links = rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_quicklinks();
+            if let Ok(links) = links {
                 snap.subtitle = format!("{} quicklinks saved", links.len());
                 for ql in links.into_iter().take(4) {
                     snap.meta.push(PreviewMetaRow::new(ql.keyword, ql.name));
@@ -746,12 +727,15 @@ fn build_command_inspector(
             }
             snap.chips_title = "Quick actions".into();
             snap.chips
-                .push(("Browse Quicklinks".into(), "action".into(), "run".into()));
+                .push(PreviewChip::action("Browse Quicklinks", "run"));
         }
         "mode:snippets" => {
-            if let Ok(guard) = rt.storage.lock()
-                && let Ok(snips) = guard.list_snippets()
-            {
+            let snips = rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_snippets();
+            if let Ok(snips) = snips {
                 snap.subtitle = format!("{} snippets saved", snips.len());
                 for sn in snips.into_iter().take(4) {
                     snap.meta.push(PreviewMetaRow::new(sn.keyword, sn.name));
@@ -759,40 +743,42 @@ fn build_command_inspector(
             }
             snap.chips_title = "Quick actions".into();
             snap.chips
-                .push(("Browse Snippets".into(), "action".into(), "run".into()));
+                .push(PreviewChip::action("Browse Snippets", "run"));
         }
         "mode:window_mgr" => {
             snap.chips_title = "Instant layouts & desktops".into();
-            snap.chips
-                .push(("Left Half".into(), "snap".into(), "wm:left_half".into()));
-            snap.chips
-                .push(("Right Half".into(), "snap".into(), "wm:right_half".into()));
-            snap.chips
-                .push(("Center (70%)".into(), "snap".into(), "wm:center_70".into()));
-            snap.chips
-                .push(("Maximize".into(), "snap".into(), "wm:maximize".into()));
-            snap.chips.push((
-                "Prev Desktop".into(),
-                "snap".into(),
-                "wm:prev_desktop".into(),
+            snap.chips.push(PreviewChip::new(
+                "Left Half",
+                ChipAction::Snap("wm:left_half"),
             ));
-            snap.chips.push((
-                "Next Desktop".into(),
-                "snap".into(),
-                "wm:next_desktop".into(),
+            snap.chips.push(PreviewChip::new(
+                "Right Half",
+                ChipAction::Snap("wm:right_half"),
+            ));
+            snap.chips.push(PreviewChip::new(
+                "Center (70%)",
+                ChipAction::Snap("wm:center_70"),
+            ));
+            snap.chips.push(PreviewChip::new(
+                "Maximize",
+                ChipAction::Snap("wm:maximize"),
+            ));
+            snap.chips.push(PreviewChip::new(
+                "Prev Desktop",
+                ChipAction::Snap("wm:prev_desktop"),
+            ));
+            snap.chips.push(PreviewChip::new(
+                "Next Desktop",
+                ChipAction::Snap("wm:next_desktop"),
             ));
         }
         "mode:kill_process" => {
             snap.chips_title = "Quick actions".into();
-            snap.chips.push((
-                "Open Running Processes".into(),
-                "action".into(),
-                "run".into(),
-            ));
-            snap.chips.push((
-                "Prefix shortcut: kill <name>".into(),
-                "query".into(),
-                "kill ".into(),
+            snap.chips
+                .push(PreviewChip::action("Open Running Processes", "run"));
+            snap.chips.push(PreviewChip::new(
+                "Prefix shortcut: kill <name>",
+                ChipAction::Query("kill "),
             ));
         }
         "sys:settings" => {
@@ -803,8 +789,7 @@ fn build_command_inspector(
             snap.meta
                 .push(PreviewMetaRow::new("Hotkey", settings.hotkey_label.clone()));
             snap.chips_title = "Open".into();
-            snap.chips
-                .push(("Open Settings".into(), "action".into(), "run".into()));
+            snap.chips.push(PreviewChip::action("Open Settings", "run"));
         }
         _ => {
             if let Some(al) = settings.aliases.get(&item.id) {
@@ -835,25 +820,14 @@ fn build_utility_inspector(item: &ResultItem) -> InspectorSnapshot {
             ],
             chips_title: "Copy".into(),
             chips: vec![
-                ("Copy HEX".into(), "action".into(), "copy".into()),
-                ("Paste Value".into(), "action".into(), "paste".into()),
+                PreviewChip::action("Copy HEX", "copy"),
+                PreviewChip::action("Paste Value", "paste"),
             ],
             ..Default::default()
         };
     }
 
-    InspectorSnapshot {
-        title: item.title.clone(),
-        subtitle: item.badge.clone(),
-        eyebrow: item.badge.clone(),
-        text: item.subtitle.clone(),
-        icon_source: item.icon.clone(),
-        icon_key: match &item.icon {
-            IconSource::Symbol(s) => s.clone(),
-            _ => "script".into(),
-        },
-        ..Default::default()
-    }
+    build_generic_inspector(item)
 }
 
 fn build_quicklink_snippet_inspector(item: &ResultItem) -> InspectorSnapshot {
@@ -892,8 +866,8 @@ fn build_open_window_inspector(item: &ResultItem) -> InspectorSnapshot {
         icon_key: "open_window".into(),
         chips_title: "Window actions".into(),
         chips: vec![
-            ("Focus Window".into(), "action".into(), "focus".into()),
-            ("Close Window".into(), "action".into(), "close".into()),
+            PreviewChip::action("Focus Window", "focus"),
+            PreviewChip::action("Close Window", "close"),
         ],
         ..Default::default()
     }
@@ -925,24 +899,19 @@ fn build_process_inspector(item: &ResultItem) -> InspectorSnapshot {
         .first()
         .map(|a| a.title.clone())
         .unwrap_or_else(|| "Kill Process".into());
-    let mut chips = vec![(primary_label, "action".into(), "kill".into())];
+    let mut chips = vec![PreviewChip::action(primary_label, "kill")];
     if let Some(kill_all) = item.actions.iter().find(|a| a.id == "kill_all") {
-        chips.push((kill_all.title.clone(), "action".into(), "kill_all".into()));
+        chips.push(PreviewChip::action(kill_all.title.clone(), "kill_all"));
     }
     if let Some(kill_single) = item.actions.iter().find(|a| a.id == "kill_single") {
-        chips.push((
+        chips.push(PreviewChip::action(
             kill_single.title.clone(),
-            "action".into(),
-            "kill_single".into(),
+            "kill_single",
         ));
     }
-    chips.push(("Copy PID".into(), "action".into(), "copy_pid".into()));
+    chips.push(PreviewChip::action("Copy PID", "copy_pid"));
     if item.actions.iter().any(|a| a.id == "reveal") {
-        chips.push((
-            "Reveal in Explorer".into(),
-            "action".into(),
-            "reveal".into(),
-        ));
+        chips.push(PreviewChip::action("Reveal in Explorer", "reveal"));
     }
 
     InspectorSnapshot {
@@ -961,20 +930,15 @@ fn build_process_inspector(item: &ResultItem) -> InspectorSnapshot {
 }
 
 fn build_smart_paste_inspector(item: &ResultItem) -> InspectorSnapshot {
-    let mut text = String::new();
-    let mut meta = Vec::new();
-    if let PreviewContent::Rich {
-        text: body,
-        meta: rows,
-        ..
-    } = &item.preview
-    {
-        text = body.clone();
-        meta = rows.clone();
-    }
-    let loading = meta
-        .iter()
-        .any(|r| r.label == "Status" && r.value.contains("Translating"));
+    // The provider owns preview limits. For pending translations this is the worker's full input.
+    let (text, meta) = match &item.preview {
+        PreviewContent::Rich { text, meta, .. } => (text.clone(), meta.clone()),
+        _ => (String::new(), Vec::new()),
+    };
+    let loading = item.id == crate::providers::smart_paste::ITEM_TRANSLATE_FAST
+        && meta
+            .iter()
+            .any(|r| r.label == "Status" && r.value.contains("Translating"));
     let eyebrow = match item.badge.as_str() {
         "Fast" => "Smart Paste · Translate",
         "Offline" => "Smart Paste · Offline",
@@ -994,16 +958,8 @@ fn build_smart_paste_inspector(item: &ResultItem) -> InspectorSnapshot {
         meta,
         chips_title: "Quick actions".into(),
         chips: vec![
-            (
-                "Paste to Active App".into(),
-                "action".into(),
-                "paste".into(),
-            ),
-            (
-                "Copy Transformed Text".into(),
-                "action".into(),
-                "copy".into(),
-            ),
+            PreviewChip::action("Paste to Active App", "paste"),
+            PreviewChip::action("Copy Transformed Text", "copy"),
         ],
         ..Default::default()
     }
@@ -1034,38 +990,41 @@ fn build_window_command_inspector(item: &ResultItem) -> InspectorSnapshot {
         } else {
             "Apply".into()
         },
-        chips: vec![(
+        chips: vec![PreviewChip::action(
             if is_desktop {
                 item.title.clone()
             } else {
                 format!("Snap: {}", item.title)
             },
-            "action".into(),
-            "snap".into(),
+            "snap",
         )],
         ..Default::default()
     }
 }
 
+fn ai_model_label(rt: &SharedRuntime) -> String {
+    let (backend, model) = {
+        let config = rt.ai_config.read().unwrap_or_else(|e| e.into_inner());
+        (config.backend.as_str(), config.model.clone())
+    };
+    format!("{backend} · {model}")
+}
+
 fn build_ai_command_inspector(rt: &SharedRuntime, item: &ResultItem) -> InspectorSnapshot {
-    let model = rt
-        .ai_config
-        .read()
-        .map(|c| format!("{} · {}", c.backend.as_str(), c.model))
-        .unwrap_or_else(|_| "AI".into());
     InspectorSnapshot {
         title: item.title.clone(),
-        subtitle: model,
+        subtitle: ai_model_label(rt),
         eyebrow: "Wincast AI".into(),
         text: item.subtitle.clone(),
         icon_key: "ai".into(),
         chips_title: "Try asking".into(),
         chips: vec![
-            ("Run this command".into(), "action".into(), "ask".into()),
-            (
-                "Port 3000 process on Windows?".into(),
-                "ai".into(),
-                "What PowerShell command shows what process uses port 3000 on Windows?".into(),
+            PreviewChip::action("Run this command", "ask"),
+            PreviewChip::new(
+                "Port 3000 process on Windows?",
+                ChipAction::Ai(
+                    "What PowerShell command shows what process uses port 3000 on Windows?",
+                ),
             ),
         ],
         ..Default::default()
@@ -1165,15 +1124,7 @@ pub fn parse_ai_markdown_blocks(input: &str) -> Vec<(String, bool)> {
 }
 
 fn format_count_compact(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
+    format_number_commas(&n.to_string())
 }
 
 #[cfg(test)]
@@ -1226,9 +1177,9 @@ mod tests {
     fn actions(snap: &InspectorSnapshot) -> Vec<&str> {
         snap.chips
             .iter()
-            .map(|(_, kind, payload)| {
-                assert_eq!(kind, "action");
-                payload.as_str()
+            .map(|chip| match chip.action {
+                ChipAction::Action(id) => id,
+                _ => panic!("unexpected chip {chip:?}"),
             })
             .collect()
     }
@@ -1316,6 +1267,26 @@ mod tests {
             ]
         );
         assert_eq!(actions(&snap), ["open", "reveal"]);
+    }
+
+    #[test]
+    fn poisoned_storage_still_provides_launch_stats_and_rates() {
+        let storage = Mutex::new(Storage::open_in_memory().unwrap());
+        let app = item("apps", "Example", PreviewContent::None);
+        let _ = std::panic::catch_unwind(|| {
+            let db = storage.lock().unwrap();
+            db.record_launch(&app.id).unwrap();
+            db.upsert_currency_rates_batch(&[("EUR", 0.5)], 0).unwrap();
+            panic!("poison the test mutex");
+        });
+        assert!(storage.is_poisoned());
+        let snap = build_app_inspector(&storage, None, &app, &AppSettings::default());
+        assert_eq!(snap.stats[0].0, "1×");
+        let calc = item("calculator", "1 EUR", PreviewContent::None);
+        assert_eq!(
+            build_calculator_inspector(&storage, &calc).meta[0].value,
+            "2.00"
+        );
     }
 
     #[test]
@@ -1508,18 +1479,12 @@ mod tests {
         assert_eq!(link.text, "https://example.com");
         assert!(
             link.chips
-                .iter()
-                .any(|c| c == &("Open Link".into(), "action".into(), "open_link".into()))
+                .contains(&PreviewChip::action("Open Link", "open_link"))
         );
+        assert!(link.chips.contains(&PreviewChip::action("Pin", "pin")));
         assert!(
             link.chips
-                .iter()
-                .any(|c| c == &("Pin".into(), "action".into(), "pin".into()))
-        );
-        assert!(
-            link.chips
-                .iter()
-                .any(|c| c == &("Delete".into(), "action".into(), "delete".into()))
+                .contains(&PreviewChip::action("Delete", "delete"))
         );
 
         let color = build_clipboard_inspector(&mk_item(
@@ -1530,30 +1495,17 @@ mod tests {
         ));
         assert_eq!(color.swatch_rgb, Some((96, 205, 255)));
         assert_eq!(color.text, "#60CDFF");
-        assert!(
-            color
-                .chips
-                .iter()
-                .any(|c| c.0 == "Copy HEX" && c.1 == "copy" && c.2 == "#60CDFF")
+        assert_eq!(
+            color.chips[0],
+            PreviewChip::new("Copy HEX", ChipAction::Copy("#60CDFF".into()))
         );
-        assert!(
-            color
-                .chips
-                .iter()
-                .any(|c| c.0 == "Copy RGB" && c.1 == "copy")
+        assert_eq!(
+            color.chips[1],
+            PreviewChip::new("Copy RGB", ChipAction::Copy("rgb(96, 205, 255)".into()))
         );
-        assert!(
-            color
-                .chips
-                .iter()
-                .any(|c| c.0 == "Copy HSL" && c.1 == "copy")
-        );
-        assert!(
-            color
-                .chips
-                .iter()
-                .any(|c| c == &("Unpin".into(), "action".into(), "pin".into()))
-        );
+        assert_eq!(color.chips[2].label, "Copy HSL");
+        assert!(matches!(&color.chips[2].action, ChipAction::Copy(hsl) if hsl.starts_with("hsl(")));
+        assert!(color.chips.contains(&PreviewChip::action("Unpin", "pin")));
 
         let img = build_clipboard_inspector(&mk_item(
             PreviewContent::ImagePath(PathBuf::from("a.png")),
@@ -1573,8 +1525,7 @@ mod tests {
         assert!(!actions(&missing).contains(&"open_image"));
         assert!(
             img.chips
-                .iter()
-                .any(|c| c == &("Open Image".into(), "action".into(), "open_image".into()))
+                .contains(&PreviewChip::action("Open Image", "open_image"))
         );
 
         let text = build_clipboard_inspector(&mk_item(
@@ -1583,21 +1534,14 @@ mod tests {
             "Text",
             false,
         ));
-        assert!(text.chips.iter().any(|c| c
-            == &(
-                "Paste Plain".into(),
-                "action".into(),
-                "paste_trimmed".into()
-            )));
+        assert!(
+            text.chips
+                .contains(&PreviewChip::action("Paste Plain", "paste_trimmed"))
+        );
     }
 
     #[test]
-    fn extracts_clipboard_color_and_detects_code() {
-        assert_eq!(
-            clipboard_entry_color(&clip("text", "#6E8BFF")),
-            Some((0x6E, 0x8B, 0xFF))
-        );
-        assert_eq!(clipboard_entry_color(&clip("image", "#6E8BFF")), None);
+    fn detects_code() {
         assert!(looks_like_code("cargo build --release"));
         assert!(!looks_like_code("Meeting moved to 3pm"));
     }

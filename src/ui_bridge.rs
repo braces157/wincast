@@ -15,7 +15,9 @@ use crate::core::types::{
     ClipboardFilter, ExecEnv, IconSource, PreviewContent, ResultItem, ViewMode,
 };
 use crate::extensions::ai_chat::{AiStreamEvent, start_stream};
-use crate::inspector::{InspectorSnapshot, build_favorites_dock, parse_ai_markdown_blocks};
+use crate::inspector::{
+    ChipAction, InspectorSnapshot, PreviewChip, build_favorites_dock, parse_ai_markdown_blocks,
+};
 use crate::platform::paste::copy_text_to_clipboard;
 use crate::providers::utilities::parse_color;
 use crate::providers::window_commands::execute_snap_by_id;
@@ -82,6 +84,23 @@ pub fn clear_inspector_ui(win: &AppWindow) {
     win.set_preview_meta(ModelRc::default());
 }
 
+impl From<&PreviewChip> for UiPreviewChip {
+    fn from(chip: &PreviewChip) -> Self {
+        let (kind, payload) = match &chip.action {
+            ChipAction::Action(id) => ("action", *id),
+            ChipAction::Query(prefix) => ("query", *prefix),
+            ChipAction::Ai(prompt) => ("ai", *prompt),
+            ChipAction::Snap(id) => ("snap", *id),
+            ChipAction::Copy(text) => ("copy", text.as_str()),
+        };
+        Self {
+            label: chip.label.as_str().into(),
+            kind: kind.into(),
+            payload: payload.into(),
+        }
+    }
+}
+
 pub fn apply_inspector_snapshot(
     rt: &Arc<SharedRuntime>,
     win: &AppWindow,
@@ -95,7 +114,6 @@ pub fn apply_inspector_snapshot(
     win.set_preview_is_code(snap.is_code);
     win.set_preview_is_hero_text(snap.is_hero_text);
     win.set_preview_copyable(snap.copyable);
-    win.set_preview_loading(snap.loading);
 
     if let Some((r, g, b)) = snap.swatch_rgb {
         win.set_preview_has_swatch(true);
@@ -177,15 +195,7 @@ pub fn apply_inspector_snapshot(
     win.set_preview_stats(ModelRc::new(VecModel::from(stats)));
 
     win.set_preview_chips_title(SharedString::from(snap.chips_title.as_str()));
-    let chips: Vec<UiPreviewChip> = snap
-        .chips
-        .iter()
-        .map(|(label, kind, payload)| UiPreviewChip {
-            label: SharedString::from(label.as_str()),
-            kind: SharedString::from(kind.as_str()),
-            payload: SharedString::from(payload.as_str()),
-        })
-        .collect();
+    let chips: Vec<_> = snap.chips.iter().map(UiPreviewChip::from).collect();
     win.set_preview_chips(ModelRc::new(VecModel::from(chips)));
 
     let meta_rows: Vec<UiMetaRow> = snap
@@ -425,6 +435,9 @@ struct AiFlush {
 
 impl AiStreamAcc {
     fn push(&mut self, event: AiStreamEvent) -> bool {
+        if self.done {
+            return false;
+        }
         match event {
             AiStreamEvent::Delta(chunk) => self.text.push_str(&chunk),
             AiStreamEvent::Done => self.done = true,
@@ -605,6 +618,25 @@ mod tests {
     use AiStreamEvent::*;
 
     #[test]
+    fn preview_chip_wire_values_match_click_handlers() {
+        for (action, kind, payload) in [
+            (ChipAction::Action("copy"), "action", "copy"),
+            (ChipAction::Query("f "), "query", "f "),
+            (ChipAction::Ai("Explain"), "ai", "Explain"),
+            (ChipAction::Snap("wm:left_half"), "snap", "wm:left_half"),
+            (ChipAction::Copy("#60CDFF".into()), "copy", "#60CDFF"),
+        ] {
+            let chip = UiPreviewChip::from(&PreviewChip {
+                label: "Label".into(),
+                action,
+            });
+            assert_eq!(chip.label.as_str(), "Label");
+            assert_eq!(chip.kind.as_str(), kind);
+            assert_eq!(chip.payload.as_str(), payload);
+        }
+    }
+
+    #[test]
     fn ai_stream_coalesces_deltas_and_rejects_cancelled_generation() {
         let mut old = AiStreamAcc::default();
         assert!(old.push(Delta("Start\n```rs\n  let ".into())));
@@ -644,6 +676,7 @@ mod tests {
         assert!(!failed.push(Error("offline".into())));
         let failure = failed.flush(4, 4).unwrap();
         assert!(failure.done);
+        assert!(!failed.push(Delta("late".into())));
         assert_eq!(failure.text.as_deref(), Some("Partial\n\n[Error: offline]"));
     }
 }
