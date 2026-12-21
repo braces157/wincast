@@ -98,6 +98,7 @@ impl Storage {
         self.conn.execute(
             "DELETE FROM frecency WHERE item_key GLOB 'util:copy:*'
              OR item_key GLOB 'util:secret:*' OR item_key GLOB 'script:*::arg=*'
+             OR item_key GLOB ('quicklink:*' || char(31) || '*')
              OR (item_key GLOB 'ai:*' AND item_key NOT IN
                  ('ai:ask', 'ai:fix_grammar', 'ai:summarize_clipboard', 'ai:explain_code'))",
             [],

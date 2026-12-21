@@ -32,9 +32,15 @@ pub fn scan_all_ntfs_volumes(stop: &Arc<AtomicBool>) -> Result<(FileArena, Vec<c
             break;
         }
         let vol_id = idx.min(254) as u8;
-        if let Ok(cursor) = scan_single_ntfs_volume(letter, vol_id, &mut arena, stop) {
-            arena.cursors.push(cursor);
-            indexed_vols.push(letter);
+        let checkpoint = arena.ntfs_checkpoint();
+        match scan_single_ntfs_volume(letter, vol_id, &mut arena, stop) {
+            Ok(cursor) => {
+                arena.cursors.push(cursor);
+                indexed_vols.push(letter);
+            }
+            Err(_) => {
+                arena.rollback_ntfs_volume(vol_id, checkpoint);
+            }
         }
     }
 

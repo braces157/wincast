@@ -467,3 +467,44 @@ fn auto_vacuum_incremental_and_reclaim_space() {
     drop(upgraded);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn quicklink_arguments_are_excluded_from_frecency_and_scrubbed_on_init() {
+    let s = Storage::open_in_memory().unwrap();
+    s.record_launch("quicklink:gh\x1fsecret query").unwrap();
+    assert_eq!(
+        s.frecency_stats("quicklink:gh").unwrap().map(|(n, _)| n),
+        Some(1)
+    );
+    assert_eq!(
+        s.frecency_stats("quicklink:gh\x1fsecret query").unwrap(),
+        None
+    );
+
+    s.conn
+        .execute(
+            "INSERT INTO frecency (item_key, launches, last_used_epoch) VALUES (?1, 3, 100)",
+            params!["quicklink:legacy\x1fprivate"],
+        )
+        .unwrap();
+    s.init().unwrap();
+    assert_eq!(
+        s.frecency_stats("quicklink:legacy\x1fprivate").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn clipboard_upsert_reconciles_kind_on_hash_collision() {
+    let s = Storage::open_in_memory().unwrap();
+    let text = "files:\nc:\\foo";
+    let (id1, _) = s.upsert_clipboard_text_with_source(text, None, 10).unwrap();
+    let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+    let (id2, _) = s
+        .upsert_clipboard_files_with_source(&hash, &[PathBuf::from(r"C:\foo")], None, 10)
+        .unwrap();
+    assert_eq!(id1, id2);
+    let row = s.get_clipboard(id1).unwrap().unwrap();
+    assert_eq!(row.kind, "files");
+    assert_eq!(row.preview_text, "foo");
+}

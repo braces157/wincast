@@ -182,6 +182,12 @@ impl FrnStore {
         }
     }
 
+    pub(super) fn clear_volume(&mut self, volume_id: u8) {
+        if let Some(table) = self.volumes.get_mut(volume_id as usize) {
+            *table = VolumeFrnTable::default();
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.volumes.iter().all(VolumeFrnTable::is_empty)
     }

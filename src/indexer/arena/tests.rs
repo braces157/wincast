@@ -440,3 +440,26 @@ fn cancellation_can_reenter_fuzzy_search() {
     });
     assert_eq!(hits[0].name, "alpha");
 }
+
+#[test]
+fn ntfs_volume_rollback_discards_partial_nodes() {
+    let mut arena = FileArena::with_capacity(16);
+    arena.begin_ntfs_bulk_load();
+    let c_root = arena.add_root(r"C:\", 0, Some(5));
+    arena.add_ntfs_node(c_root, "keep.txt", false, 1, 0, 10);
+
+    let checkpoint = arena.ntfs_checkpoint();
+    let d_root = arena.add_root(r"D:\", 1, Some(5));
+    let d_dir = arena.add_ntfs_node(d_root, "partial_dir", true, 1, 1, 20);
+    arena.add_ntfs_node(d_dir, "partial.txt", false, 2, 1, 21);
+
+    arena.rollback_ntfs_volume(1, checkpoint);
+    arena.finalize_ntfs();
+
+    assert_eq!(arena.alive_count(), 2);
+    assert!(arena.contains_frn(0, 5));
+    assert!(!arena.contains_frn(1, 5));
+    assert!(!arena.contains_frn(1, 20));
+    assert!(arena.search("partial", 10, || false).is_empty());
+    assert_eq!(arena.search("keep", 10, || false).len(), 1);
+}

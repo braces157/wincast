@@ -73,9 +73,12 @@ impl Provider for ClipboardProvider {
             let limit = if active_filter == ClipboardFilter::All {
                 UNFILTERED_QUERY_LIMIT
             } else {
-                // Retention applies only to unpinned entries. Include the pins sorted ahead of them.
-                let pinned = storage.clipboard_counts().map_or(0, |(_, pinned)| pinned);
-                storage.clipboard_limit().saturating_add(pinned)
+                // Include all currently retained rows so recently unpinned entries
+                // remain visible under category filters until pruned.
+                storage
+                    .clipboard_counts()
+                    .map_or(storage.clipboard_limit(), |(total, _)| total)
+                    .max(storage.clipboard_limit())
             };
             storage
                 .search_clipboard_summaries(&search_term, limit)
@@ -620,5 +623,26 @@ mod tests {
             provider.query(&mk_ctx("", ClipboardFilter::All)).len(),
             MAX_RESULTS
         );
+    }
+
+    #[test]
+    fn unpinned_image_remains_visible_in_filtered_clipboard_until_pruned() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let limit = 50;
+        storage.set_clipboard_limit(limit).unwrap();
+        let (image, _) = storage
+            .upsert_clipboard_image("img-pin", "img.png", "image")
+            .unwrap();
+        storage.toggle_clipboard_pin(image).unwrap();
+        for i in 0..limit {
+            storage
+                .upsert_clipboard_text(&format!("text entry {i}"))
+                .unwrap();
+        }
+        assert!(!storage.toggle_clipboard_pin(image).unwrap());
+        let provider = ClipboardProvider::new(Arc::new(Mutex::new(storage)));
+        let items = provider.query(&mk_ctx("", ClipboardFilter::Images));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, format!("clip:{image}"));
     }
 }
