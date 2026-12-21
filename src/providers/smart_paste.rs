@@ -93,12 +93,10 @@ fn translation_cache_key(text: &str, target_lang: &str) -> Option<TranslationCac
     if trimmed.is_empty() {
         return None;
     }
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 4];
-    for ch in trimmed.chars().take(MAX_TRANSLATE_CHARS) {
-        hasher.update(ch.encode_utf8(&mut buf).as_bytes());
+    if exceeds_translate_limit(trimmed) {
+        return None;
     }
-    let hash = hasher.finalize();
+    let hash = blake3::hash(trimmed.as_bytes());
     Some((*hash.as_bytes(), target_lang.to_ascii_lowercase()))
 }
 
@@ -157,11 +155,7 @@ pub fn translate_to_english_cached(text: &str) -> Result<TranslationResult> {
     if trimmed.is_empty() {
         return Err(anyhow!("Nothing to translate"));
     }
-    if exceeds_translate_limit(trimmed) {
-        return Err(anyhow!(
-            "Text exceeds the {MAX_TRANSLATE_CHARS}-character fast translation limit; shorten it or use AI translate"
-        ));
-    }
+    validate_translate_length(trimmed)?;
     if let Some(hit) = lookup_cached_translation(trimmed, "en") {
         return Ok(hit);
     }
@@ -170,12 +164,16 @@ pub fn translate_to_english_cached(text: &str) -> Result<TranslationResult> {
     Ok(res)
 }
 
-fn translate_via_gtx(text: &str, target_lang: &str) -> Result<TranslationResult> {
+fn validate_translate_length(text: &str) -> Result<()> {
     if exceeds_translate_limit(text) {
         return Err(anyhow!(
             "Text exceeds the {MAX_TRANSLATE_CHARS}-character fast translation limit; shorten it or use AI translate"
         ));
     }
+    Ok(())
+}
+
+fn translate_via_gtx(text: &str, target_lang: &str) -> Result<TranslationResult> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
@@ -713,7 +711,7 @@ impl SmartPasteProvider {
             }
         } else if let Some(hit) = cached_tr {
             let translated_chars = hit.translated.chars().count();
-            let translated_preview = preview_text(&hit.translated);
+            let translated_preview = hit.translated;
             let detected_lang_name = hit.detected_lang_name;
             PreviewContent::Rich {
                 title: "Translate → English".into(),
@@ -732,7 +730,12 @@ impl SmartPasteProvider {
         } else {
             PreviewContent::Rich {
                 title: "Translate → English".into(),
-                text: source_preview.clone(),
+                // The inspector passes this text directly to the translation worker.
+                text: if !from_clipboard && !translate_too_long {
+                    source.to_owned()
+                } else {
+                    source_preview.clone()
+                },
                 is_code: false,
                 image_path: None,
                 meta: vec![
@@ -939,49 +942,12 @@ impl Provider for SmartPasteProvider {
             SourceSnapshot::Ready { text } => text,
         };
 
-        let transformed = match item_id {
-            ITEM_TRANSLATE_FAST => match translate_to_english_cached(&source) {
-                Ok(res) => res.translated,
-                Err(gtx_err) => {
-                    // Graceful fallback to configured AI backend if available
-                    let cfg = self.current_ai_config();
-                    run_ai_transform_blocking(
-                        &cfg,
-                        "Translate the user's text into natural English. Return ONLY the translated text with no explanation or quotes.",
-                        &source,
-                    )
-                    .map_err(|_| gtx_err)?
-                }
-            },
-            ITEM_TRANSLATE_AI => {
-                let cfg = self.current_ai_config();
-                run_ai_transform_blocking(
-                    &cfg,
-                    "Translate the user's text into natural, idiomatic English. Preserve meaning and tone. Return ONLY the translated text with no preamble, quotes, or explanation.",
-                    &source,
-                )?
-            }
-            ITEM_CLEAN_TEXT => clean_plain_text(&source),
-            ITEM_SINGLE_LINE => join_single_line(&source),
-            ITEM_CLEAN_URL => strip_tracking_params(&source).unwrap_or_else(|| source.to_string()),
-            ITEM_FIX_GRAMMAR => {
-                let cfg = self.current_ai_config();
-                run_ai_transform_blocking(
-                    &cfg,
-                    "Fix grammar, spelling, and clarity while preserving the author's meaning. Return ONLY the improved text with no preamble or explanation.",
-                    &source,
-                )?
-            }
-            ITEM_SUMMARIZE => {
-                let cfg = self.current_ai_config();
-                run_ai_transform_blocking(
-                    &cfg,
-                    "Summarize the user's text into concise bullet points in English. Return ONLY the bullet points with no preamble.",
-                    &source,
-                )?
-            }
-            other => return Err(anyhow!("unknown Smart Paste transform: {other}")),
-        };
+        let transformed = transform(
+            item_id,
+            &source,
+            translate_to_english_cached,
+            |prompt, text| run_ai_transform_blocking(&self.current_ai_config(), prompt, text),
+        )?;
 
         if action_id == "copy" {
             return Ok(ExecOutcome::CopyAndToast {
@@ -991,6 +957,43 @@ impl Provider for SmartPasteProvider {
         }
         Ok(ExecOutcome::PasteText(transformed))
     }
+}
+
+fn transform(
+    item_id: &str,
+    source: &str,
+    translate: impl FnOnce(&str) -> Result<TranslationResult>,
+    ai: impl FnOnce(&str, &str) -> Result<String>,
+) -> Result<String> {
+    let prompt = match item_id {
+        ITEM_CLEAN_TEXT => return Ok(clean_plain_text(source)),
+        ITEM_SINGLE_LINE => return Ok(join_single_line(source)),
+        ITEM_CLEAN_URL => {
+            return Ok(strip_tracking_params(source).unwrap_or_else(|| source.to_owned()));
+        }
+        ITEM_TRANSLATE_FAST => {
+            // A local validation error must never trigger a second network provider.
+            validate_translate_length(source)?;
+            return match translate(source) {
+                Ok(res) => Ok(res.translated),
+                Err(gtx_err) => ai(
+                    "Translate the user's text into natural English. Return ONLY the translated text with no explanation or quotes.",
+                    source,
+                ).map_err(|_| gtx_err),
+            };
+        }
+        ITEM_TRANSLATE_AI => {
+            "Translate the user's text into natural, idiomatic English. Preserve meaning and tone. Return ONLY the translated text with no preamble, quotes, or explanation."
+        }
+        ITEM_FIX_GRAMMAR => {
+            "Fix grammar, spelling, and clarity while preserving the author's meaning. Return ONLY the improved text with no preamble or explanation."
+        }
+        ITEM_SUMMARIZE => {
+            "Summarize the user's text into concise bullet points in English. Return ONLY the bullet points with no preamble."
+        }
+        other => return Err(anyhow!("unknown Smart Paste transform: {other}")),
+    };
+    ai(prompt, source)
 }
 
 fn make_sp_item(
@@ -1333,5 +1336,70 @@ mod tests {
             matches!(provider.execute(ITEM_CLEAN_TEXT, "paste", &environment()).unwrap(),
             ExecOutcome::PasteText(text) if text == "latest")
         );
+    }
+
+    #[test]
+    fn translation_worker_and_ai_receive_original_input_across_preview_boundary() {
+        let text = "長".repeat(2049);
+        let items = provider().query(&context(&text, 1));
+        let (worker_input, meta) = fast_preview(&items);
+        assert!(meta.iter().any(|r| r.value.contains("Translating")));
+        assert_eq!(worker_input, text);
+        for id in [ITEM_TRANSLATE_AI, ITEM_FIX_GRAMMAR, ITEM_SUMMARIZE] {
+            let out = transform(
+                id,
+                &text,
+                |_| panic!("unexpected fast translation"),
+                |_, body| Ok(body.to_owned()),
+            )
+            .unwrap();
+            assert_eq!(out, text);
+        }
+        let translated = "x".repeat(2049);
+        store_cached_translation(
+            &text,
+            "en",
+            &TranslationResult {
+                translated: translated.clone(),
+                detected_lang_code: "ja".into(),
+                detected_lang_name: "Japanese".into(),
+            },
+        );
+        let cached = provider().query(&context(&text, 1));
+        assert_eq!(fast_preview(&cached).0, translated);
+    }
+
+    #[test]
+    fn fast_limit_never_sends_to_either_backend_or_reuses_prefix_cache() {
+        let text = "あ".repeat(8001);
+        assert!(translation_cache_key(&text, "en").is_none());
+        assert!(
+            transform(
+                ITEM_TRANSLATE_FAST,
+                &text,
+                |_| panic!("unexpected network request"),
+                |_, _| panic!("unexpected fallback")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn network_failure_falls_back_with_full_input_or_reports_original_error() {
+        let text = "é".repeat(2049);
+        let offline = |body: &str| {
+            assert_eq!(body, text);
+            Err(anyhow!("network unavailable"))
+        };
+        let fallback = transform(ITEM_TRANSLATE_FAST, &text, offline, |_, body| {
+            Ok(body.to_owned())
+        })
+        .unwrap();
+        assert_eq!(fallback, text);
+        let error = transform(ITEM_TRANSLATE_FAST, &text, offline, |_, _| {
+            Err(anyhow!("AI unavailable"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "network unavailable");
     }
 }
