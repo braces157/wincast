@@ -6,23 +6,26 @@ use windows::Win32::Security::Credentials::{
 };
 use windows::core::{HRESULT, PCWSTR, PWSTR};
 
-struct CredentialGuard(*mut CREDENTIALW);
+struct CredentialGuard(std::ptr::NonNull<CREDENTIALW>);
+
+impl CredentialGuard {
+    fn blob(&mut self) -> &mut [u8] {
+        // SAFETY: CredReadW owns the allocation until this guard calls CredFree.
+        // The slice cannot outlive the guard's exclusive borrow.
+        let cred = unsafe { self.0.as_mut() };
+        if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+            return &mut [];
+        }
+        unsafe {
+            std::slice::from_raw_parts_mut(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+        }
+    }
+}
 
 impl Drop for CredentialGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let cred = &mut *self.0;
-                if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
-                    let blob = std::slice::from_raw_parts_mut(
-                        cred.CredentialBlob,
-                        cred.CredentialBlobSize as usize,
-                    );
-                    zeroize_bytes(blob);
-                }
-                CredFree(self.0.cast());
-            }
-        }
+        zeroize_bytes(self.blob());
+        unsafe { CredFree(self.0.as_ptr().cast()) };
     }
 }
 
@@ -80,27 +83,13 @@ pub fn read_secret(target_name: &str) -> Result<Option<String>> {
         return Err(anyhow!("CredReadW failed for '{target_name}': {err}"));
     }
 
-    let _guard = CredentialGuard(raw_cred);
-    if raw_cred.is_null() {
+    let Some(raw_cred) = std::ptr::NonNull::new(raw_cred) else {
         return Ok(None);
-    }
-
-    let mut bytes = unsafe {
-        let cred = &*raw_cred;
-        if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
-                .to_vec()
-        }
     };
-
-    let result = match std::str::from_utf8(&bytes) {
-        Ok(text) => Ok(Some(text.to_owned())),
-        Err(_) => Err(anyhow!("credential '{target_name}' is not valid UTF-8")),
-    };
-    zeroize_bytes(&mut bytes);
-    result
+    let mut credential = CredentialGuard(raw_cred);
+    let text = std::str::from_utf8(credential.blob())
+        .map_err(|_| anyhow!("credential '{target_name}' is not valid UTF-8"))?;
+    Ok(Some(text.to_owned()))
 }
 
 pub fn delete_secret(target_name: &str) -> Result<()> {
