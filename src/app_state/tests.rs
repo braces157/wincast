@@ -1,4 +1,31 @@
-use super::*;
+use super::actions::PasteTarget;
+use super::clipboard_persist::{ClipboardCapture, persist_job, set_clipboard_pause};
+use super::{
+    ClipboardPersistJob, ClipboardRuntime, SharedRuntime, UiState, apply_query_response,
+    effective_scale_factor, execute_selected_action, handle_back, handle_dispatch_key_chord,
+    handle_escape, hide_and_release_ui, hide_immediately, is_simple_collapsed, physical_icon_px,
+    quicklink_hotkey_id, spawn_clipboard_persist_worker, wake_launcher,
+};
+use crate::AppWindow;
+use crate::core::engine::{QueryResponse, SearchEngine};
+use crate::core::settings::AppSettings;
+use crate::core::storage::Storage;
+use crate::core::types::{ActionItem, IconSource, PreviewContent, ResultItem, ViewMode};
+use crate::extensions::host::ExtensionHost;
+use crate::indexer::FileIndexManager;
+use crate::platform::icons::IconLoader;
+use crate::platform::window_host::WindowHost;
+use crate::providers::apps::AppsProvider;
+use crate::providers::quicklinks::encode_quicklink_item_id;
+use crate::providers::windows_open::OpenWindowsProvider;
+use crate::settings_ui::close_settings_view;
+use slint::{ComponentHandle, Model};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 
