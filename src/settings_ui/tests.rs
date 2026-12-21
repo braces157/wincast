@@ -52,3 +52,30 @@ fn appearance_roundtrip_keeps_saved_ai_and_index_values_separate_from_drafts() {
     assert_eq!(next.accent_preset, 5);
     assert_eq!(next.hotkey_label, "Ctrl+Space");
 }
+
+#[test]
+fn general_settings_save_preserves_unmanaged_disabled_providers() {
+    let prev = AppSettings {
+        disabled_providers: vec!["scripts".into(), "calculator".into(), "extension".into()],
+        ..Default::default()
+    };
+    let incoming = UiSettingsState {
+        prov_calculator: true,
+        prov_clipboard: false,
+        prov_window_commands: true,
+        prov_quicklinks: true,
+        prov_snippets: true,
+        prov_system_commands: true,
+        prov_open_windows: true,
+        ..Default::default()
+    };
+    let (next, _) = general_settings(&prev, &incoming);
+    assert_eq!(
+        next.disabled_providers,
+        ["scripts", "extension", "clipboard"]
+    );
+    assert_eq!(
+        general_settings(&next, &incoming).0.disabled_providers,
+        next.disabled_providers
+    );
+}

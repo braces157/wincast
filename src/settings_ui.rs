@@ -630,29 +630,23 @@ fn general_settings(prev: &AppSettings, incoming: &UiSettingsState) -> (AppSetti
     next.root_max_files = (incoming.root_max_files.clamp(1, 25)) as usize;
     next.enable_live_currency_rates = incoming.live_currency_enabled;
 
-    let mut disabled = Vec::new();
-    if !incoming.prov_calculator {
-        disabled.push("calculator".into());
-    }
-    if !incoming.prov_clipboard {
-        disabled.push("clipboard".into());
-    }
-    if !incoming.prov_window_commands {
-        disabled.push("window_commands".into());
-    }
-    if !incoming.prov_quicklinks {
-        disabled.push("quicklinks".into());
-    }
-    if !incoming.prov_snippets {
-        disabled.push("snippets".into());
-    }
-    if !incoming.prov_system_commands {
-        disabled.push("system_commands".into());
-    }
-    if !incoming.prov_open_windows {
-        disabled.push("windows_open".into());
-    }
-    next.disabled_providers = disabled;
+    let toggles = [
+        ("calculator", incoming.prov_calculator),
+        ("clipboard", incoming.prov_clipboard),
+        ("window_commands", incoming.prov_window_commands),
+        ("quicklinks", incoming.prov_quicklinks),
+        ("snippets", incoming.prov_snippets),
+        ("system_commands", incoming.prov_system_commands),
+        ("windows_open", incoming.prov_open_windows),
+    ];
+    next.disabled_providers
+        .retain(|id| !toggles.iter().any(|(managed, _)| id == managed));
+    next.disabled_providers.extend(
+        toggles
+            .into_iter()
+            .filter(|(_, enabled)| !*enabled)
+            .map(|(id, _)| id.to_owned()),
+    );
 
     let new_provider = provider_str_from_index(incoming.ai_provider);
     let prev_provider = provider_str_from_index(provider_index_from_str(&prev.ai_backend));
