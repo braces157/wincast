@@ -585,6 +585,86 @@ fn open_folder_in_explorer(path: &std::path::Path, target_monitor: isize) -> any
         .map_err(|_| anyhow::anyhow!("Could not open {}", path.display()))
 }
 
+fn general_settings(prev: &AppSettings, incoming: &UiSettingsState) -> (AppSettings, bool) {
+    let mut next = prev.clone();
+    if incoming.hotkey_preset >= 0 {
+        let hk_label = hotkey_label_from_index(incoming.hotkey_preset);
+        next.apply_hotkey_preset(hk_label);
+    }
+
+    next.monitor_preference = match incoming.preferred_monitor {
+        1 => MonitorPreference::MouseCursor,
+        2 => MonitorPreference::Primary,
+        _ => MonitorPreference::FocusedWindow,
+    };
+    next.reset_on_hide = incoming.reset_query_on_hide;
+    next.clipboard_enabled = incoming.clipboard_enabled;
+    next.clipboard_max_items = (incoming.clipboard_max_items.max(10)) as usize;
+
+    next.theme_mode = match incoming.theme_mode {
+        1 => ThemeMode::Dark,
+        2 => ThemeMode::Light,
+        _ => ThemeMode::System,
+    };
+    next.window_size = match incoming.window_size_preset {
+        0 => WindowSizePreset::Compact,
+        2 => WindowSizePreset::Large,
+        _ => WindowSizePreset::Default,
+    };
+    next.surface_opacity = match incoming.surface_opacity_mode {
+        0 => SurfaceOpacity::Frosted,
+        2 => SurfaceOpacity::Solid,
+        _ => SurfaceOpacity::Balanced,
+    };
+    next.accent_preset = (incoming.accent_preset.clamp(0, 5)) as u8;
+    next.compact_density = incoming.compact_density;
+    next.simple_mode = incoming.simple_mode;
+    next.show_root_preview = incoming.show_root_preview;
+    next.show_favorites_dock = incoming.show_favorites_dock;
+    next.show_quick_ai_hint = incoming.show_quick_ai_hint;
+
+    next.root_include_files = incoming.root_include_files;
+    next.root_max_files = (incoming.root_max_files.clamp(1, 25)) as usize;
+    next.enable_live_currency_rates = incoming.live_currency_enabled;
+
+    let mut disabled = Vec::new();
+    if !incoming.prov_calculator {
+        disabled.push("calculator".into());
+    }
+    if !incoming.prov_clipboard {
+        disabled.push("clipboard".into());
+    }
+    if !incoming.prov_window_commands {
+        disabled.push("window_commands".into());
+    }
+    if !incoming.prov_quicklinks {
+        disabled.push("quicklinks".into());
+    }
+    if !incoming.prov_snippets {
+        disabled.push("snippets".into());
+    }
+    if !incoming.prov_system_commands {
+        disabled.push("system_commands".into());
+    }
+    if !incoming.prov_open_windows {
+        disabled.push("windows_open".into());
+    }
+    next.disabled_providers = disabled;
+
+    let new_provider = provider_str_from_index(incoming.ai_provider);
+    let prev_provider = provider_str_from_index(provider_index_from_str(&prev.ai_backend));
+    let provider_changed = new_provider != prev_provider;
+    if provider_changed {
+        let (default_model, default_endpoint) =
+            default_model_and_endpoint_for_provider(new_provider);
+        next.ai_backend = new_provider.into();
+        next.ai_model = default_model.into();
+        next.ai_base_url = default_endpoint.into();
+    }
+
+    (next, provider_changed)
+}
+
 pub fn wire_settings_callbacks(
     app: &AppWindow,
     rt: &Arc<SharedRuntime>,
@@ -619,12 +699,7 @@ pub fn wire_settings_callbacks(
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let mut next = prev.clone();
-
-            if incoming.hotkey_preset >= 0 {
-                let hk_label = hotkey_label_from_index(incoming.hotkey_preset);
-                next.apply_hotkey_preset(hk_label);
-            }
+            let (mut next, provider_changed) = general_settings(&prev, &incoming);
 
             let current_startup = is_launch_at_startup_enabled();
             if incoming.launch_at_startup != current_startup {
@@ -636,76 +711,6 @@ pub fn wire_settings_callbacks(
                 }
             } else {
                 next.launch_at_startup = current_startup;
-            }
-
-            next.monitor_preference = match incoming.preferred_monitor {
-                1 => MonitorPreference::MouseCursor,
-                2 => MonitorPreference::Primary,
-                _ => MonitorPreference::FocusedWindow,
-            };
-            next.reset_on_hide = incoming.reset_query_on_hide;
-            next.clipboard_enabled = incoming.clipboard_enabled;
-            next.clipboard_max_items = (incoming.clipboard_max_items.max(10)) as usize;
-
-            next.theme_mode = match incoming.theme_mode {
-                1 => ThemeMode::Dark,
-                2 => ThemeMode::Light,
-                _ => ThemeMode::System,
-            };
-            next.window_size = match incoming.window_size_preset {
-                0 => WindowSizePreset::Compact,
-                2 => WindowSizePreset::Large,
-                _ => WindowSizePreset::Default,
-            };
-            next.surface_opacity = match incoming.surface_opacity_mode {
-                0 => SurfaceOpacity::Frosted,
-                2 => SurfaceOpacity::Solid,
-                _ => SurfaceOpacity::Balanced,
-            };
-            next.accent_preset = (incoming.accent_preset.clamp(0, 5)) as u8;
-            next.compact_density = incoming.compact_density;
-            next.simple_mode = incoming.simple_mode;
-            next.show_root_preview = incoming.show_root_preview;
-            next.show_favorites_dock = incoming.show_favorites_dock;
-            next.show_quick_ai_hint = incoming.show_quick_ai_hint;
-
-            next.root_include_files = incoming.root_include_files;
-            next.root_max_files = (incoming.root_max_files.clamp(1, 25)) as usize;
-            next.enable_live_currency_rates = incoming.live_currency_enabled;
-
-            let mut disabled = Vec::new();
-            if !incoming.prov_calculator {
-                disabled.push("calculator".into());
-            }
-            if !incoming.prov_clipboard {
-                disabled.push("clipboard".into());
-            }
-            if !incoming.prov_window_commands {
-                disabled.push("window_commands".into());
-            }
-            if !incoming.prov_quicklinks {
-                disabled.push("quicklinks".into());
-            }
-            if !incoming.prov_snippets {
-                disabled.push("snippets".into());
-            }
-            if !incoming.prov_system_commands {
-                disabled.push("system_commands".into());
-            }
-            if !incoming.prov_open_windows {
-                disabled.push("windows_open".into());
-            }
-            next.disabled_providers = disabled;
-
-            let new_provider = provider_str_from_index(incoming.ai_provider);
-            let prev_provider = provider_str_from_index(provider_index_from_str(&prev.ai_backend));
-            let provider_changed = new_provider != prev_provider;
-            if provider_changed {
-                let (default_model, default_endpoint) =
-                    default_model_and_endpoint_for_provider(new_provider);
-                next.ai_backend = new_provider.into();
-                next.ai_model = default_model.into();
-                next.ai_base_url = default_endpoint.into();
             }
 
             if let Err(err) = persist_settings(&rt, &next) {
@@ -1386,3 +1391,6 @@ pub fn wire_settings_callbacks(
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2018,3 +2018,6 @@ pub(crate) fn cancel_ai_stream(rt: &Arc<SharedRuntime>) -> bool {
         })
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,152 @@
+use super::*;
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Platform, WindowAdapter};
+
+struct TestPlatform;
+impl Platform for TestPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+}
+
+fn with_window(run: impl FnOnce(&Arc<SharedRuntime>, &Rc<RefCell<UiState>>, &AppWindow)) {
+    thread_local! {
+        static PLATFORM: () = slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    }
+    PLATFORM.with(|_| ());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "wincast-ui-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+    let settings = AppSettings {
+        simple_mode: false,
+        ..Default::default()
+    };
+    let rt = Arc::new(SharedRuntime {
+        engine: Arc::new(SearchEngine::new(vec![], storage.clone())),
+        host: Arc::new(WindowHost::new(0)),
+        icons: Arc::new(IconLoader::start(dir.join("icons"))),
+        apps: Arc::new(AppsProvider::new()),
+        open_windows: Arc::new(OpenWindowsProvider::new()),
+        file_index: Arc::new(FileIndexManager::start_for_roots(dir.join("index"), vec![])),
+        ext_host: Arc::new(ExtensionHost::default()),
+        ai_config: Arc::new(RwLock::new(crate::settings_ui::ai_config_from_settings(
+            &settings,
+        ))),
+        ai_stream: Mutex::new(None),
+        ai_stream_gen: AtomicU64::new(0),
+        clip_tx: spawn_clipboard_persist_worker(storage.clone(), dir.clone()),
+        msg_loop: Mutex::new(None),
+        worker: Mutex::new(None),
+        storage,
+        settings: RwLock::new(settings),
+    });
+    let ui = Rc::new(RefCell::new(UiState::new()));
+    let win = AppWindow::new().unwrap();
+    win.set_is_open(true);
+    rt.host.set_logical_open(true);
+    crate::UI_CTX.with(|ctx| ctx.replace(Some((rt.clone(), ui.clone(), win.as_weak()))));
+    run(&rt, &ui, &win);
+    crate::UI_CTX.with(|ctx| ctx.take());
+    drop(win);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn response(mode: ViewMode) -> QueryResponse {
+    QueryResponse {
+        generation: 1,
+        mode,
+        routed_query: None,
+        is_empty_query: false,
+        favorite_count: 1,
+        suggestion_count: 1,
+        results: ["apps", "apps", "apps", "apps", "files"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, provider_id)| ResultItem {
+                id: format!("row{idx}"),
+                provider_id,
+                title: format!("Item {idx}"),
+                subtitle: String::new(),
+                badge: String::new(),
+                icon: IconSource::Symbol("files".into()),
+                score: 0,
+                preview: PreviewContent::None,
+                actions: vec![ActionItem::new("open", "Open item", "Enter")],
+                keywords: vec![],
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn escape_preserves_priority_and_reset_policy() {
+    with_window(|rt, ui, win| {
+        ui.borrow_mut().mode = ViewMode::Files;
+        rt.engine
+            .update_prefs(|prefs| prefs.folder_scope = Some("scope".into()));
+        win.set_query("query".into());
+        win.set_settings_open(true);
+        win.set_action_panel_open(true);
+        win.set_ai_panel_active(true);
+        let escape = || handle_escape(rt, ui, win);
+        escape();
+        assert!(!win.get_settings_open() && win.get_action_panel_open());
+        escape();
+        assert!(!win.get_action_panel_open() && win.get_ai_panel_active());
+        escape();
+        assert!(!win.get_ai_panel_active());
+        assert_eq!(win.get_query(), "query");
+        escape();
+        assert!(win.get_query().is_empty() && rt.engine.prefs().folder_scope.is_some());
+        escape();
+        assert!(rt.engine.prefs().folder_scope.is_none());
+        assert_eq!(ui.borrow().mode, ViewMode::Files);
+        escape();
+        assert!(ui.borrow().mode.is_root() && win.get_is_open());
+        rt.settings.write().unwrap().reset_on_hide = false;
+        ui.borrow_mut().results = response(ViewMode::Root).results;
+        escape();
+        assert!(!win.get_is_open() && !ui.borrow().results.is_empty());
+        rt.settings.write().unwrap().reset_on_hide = true;
+        hide_and_release_ui(rt, ui, win);
+        assert!(ui.borrow().results.is_empty());
+        assert!(!ui.borrow().accept_responses);
+    });
+}
+
+#[test]
+fn query_projection_preserves_sections_selection_and_icons() {
+    with_window(|rt, ui, win| {
+        ui.borrow_mut().selected_index = 3;
+        rt.settings.write().unwrap().favorites.push("row0".into());
+        apply_query_response(rt, ui, &win.as_weak(), response(ViewMode::Root));
+        let rows = win.get_results();
+        assert_eq!(rows.row_count(), 5);
+        let sections: Vec<_> = rows
+            .iter()
+            .map(|r| (r.section.to_string(), r.section_count_before))
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                ("Favorites".into(), 0),
+                ("Suggestions".into(), 1),
+                ("Results".into(), 2),
+                ("".into(), 3),
+                ("Files".into(), 3)
+            ]
+        );
+        let row = rows.row_data(0).unwrap();
+        assert!(row.is_favorite && !row.has_icon);
+        assert_eq!(row.icon_text, "files");
+        assert_eq!(win.get_selected_index(), 0);
+        assert_eq!(ui.borrow().selected_index, 0);
+        assert_eq!(win.get_primary_action_label(), "Open item");
+    });
+}
