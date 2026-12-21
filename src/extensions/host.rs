@@ -250,17 +250,8 @@ impl ExtensionHost {
 
         let resp: RpcResponse = decode_ndjson_line(&raw_line)
             .with_context(|| format!("Invalid JSON-RPC response from {}", spec.id))?;
-        if resp.id != req_id {
-            return Err(anyhow!(
-                "Mismatched JSON-RPC id (expected {req_id}, got {})",
-                resp.id
-            ));
-        }
-        if let Some(err) = resp.error {
-            return Err(anyhow!("Extension error ({}): {}", err.code, err.message));
-        }
-        resp.result
-            .ok_or_else(|| anyhow!("Extension response omitted both result and error"))
+        resp.validate(req_id)?
+            .map_err(|err| anyhow!("Extension error ({}): {}", err.code, err.message))
     }
 
     fn worker_for(&self, spec: &ExtensionSpec) -> Result<Arc<Mutex<WorkerProcess>>> {
