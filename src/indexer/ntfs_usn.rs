@@ -585,13 +585,17 @@ fn apply_paired_rename(
         }
         return;
     }
-    if !arena.rename_file_by_parent_frn(
-        volume_id,
-        old_parent_frn,
-        old_name,
-        new_parent_frn,
-        new_name,
-    ) {
+    // Only bulk-loaded files lack an FRN mapping. A directory entering the
+    // indexed tree needs a mapping even if its old parent was never indexed.
+    if is_dir
+        || !arena.rename_file_by_parent_frn(
+            volume_id,
+            old_parent_frn,
+            old_name,
+            new_parent_frn,
+            new_name,
+        )
+    {
         arena.upsert_by_frn(volume_id, frn, new_parent_frn, new_name, is_dir);
     }
 }
@@ -834,5 +838,27 @@ mod tests {
         ));
         apply_usn_record(&mut arena, 0, &del[0]);
         assert!(arena.search("app.rs", 10, || false).is_empty());
+    }
+
+    #[test]
+    fn directory_move_from_excluded_parent_preserves_kind_and_frn() {
+        let mut arena = FileArena::new();
+        arena.add_root(r"C:\", 0, Some(5));
+        apply_paired_rename(
+            &mut arena,
+            0,
+            17,
+            999,
+            "old",
+            5,
+            "moved",
+            FILE_ATTRIBUTE_DIRECTORY.0,
+            true,
+        );
+        let id = arena.get_frn(0, 17).unwrap();
+        assert_eq!(arena.reconstruct_path(id), r"C:\moved");
+        assert!(arena.search("folder:moved", 1, || false)[0].is_dir);
+        let child = arena.upsert_by_frn(0, 18, 17, "child", false);
+        assert_eq!(arena.reconstruct_path(child), r"C:\moved\child");
     }
 }
