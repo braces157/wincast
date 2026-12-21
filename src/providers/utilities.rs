@@ -24,6 +24,13 @@ pub struct UtilitiesProvider {
     secrets: Mutex<VecDeque<(String, String)>>,
 }
 
+enum CopyKind {
+    Color,
+    Password,
+    Uuid,
+    Timestamp,
+}
+
 impl UtilitiesProvider {
     pub fn new() -> Self {
         Self::default()
@@ -37,6 +44,41 @@ impl UtilitiesProvider {
         }
         secrets.push_back((id.clone(), password.to_owned()));
         id
+    }
+    fn copy_item(
+        &self,
+        kind: CopyKind,
+        label: &str,
+        title: String,
+        subtitle: String,
+        score: i64,
+        keywords: &[&str],
+    ) -> ResultItem {
+        let (badge, icon) = match kind {
+            CopyKind::Color => ("Color", "theme"),
+            CopyKind::Password => ("Utility", "lock"),
+            CopyKind::Uuid => ("Utility", "snippets"),
+            CopyKind::Timestamp => ("Utility", "calculator"),
+        };
+        let id = match kind {
+            CopyKind::Password => self.remember_password(&title),
+            _ => format!("util:copy:{title}"),
+        };
+        ResultItem {
+            id,
+            provider_id: self.id(),
+            title,
+            subtitle,
+            badge: badge.into(),
+            icon: IconSource::Symbol(icon.into()),
+            score,
+            preview: PreviewContent::None,
+            actions: vec![
+                ActionItem::new("copy", format!("Copy {label}"), "Enter"),
+                ActionItem::new("paste", format!("Paste {label}"), "Ctrl+Enter"),
+            ],
+            keywords: keywords.iter().map(|s| (*s).into()).collect(),
+        }
     }
 }
 
@@ -104,97 +146,58 @@ impl Provider for UtilitiesProvider {
             let rgb = format!("rgb({r}, {g}, {b})");
             let (h, s, l) = rgb_to_hsl(r, g, b);
             let hsl = format!("hsl({h}, {s}%, {l}%)");
-            results.push(ResultItem {
-                id: format!("util:copy:{hex}"),
-                provider_id: self.id(),
-                title: hex.clone(),
-                subtitle: format!("{rgb}  ·  {hsl}"),
-                badge: "Color".into(),
-                icon: IconSource::Symbol("theme".into()),
-                score: 26_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy HEX", "Enter"),
-                    ActionItem::new("paste", "Paste HEX", "Ctrl+Enter"),
-                    ActionItem::new("copy_rgb", format!("Copy {rgb}"), "Ctrl+Shift+C"),
-                ],
-                keywords: vec!["color".into(), "hex".into(), "rgb".into(), "hsl".into()],
-            });
-            results.push(ResultItem {
-                id: format!("util:copy:{rgb}"),
-                provider_id: self.id(),
-                title: rgb,
-                subtitle: format!("RGB conversion of {hex}"),
-                badge: "Color".into(),
-                icon: IconSource::Symbol("theme".into()),
-                score: 24_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy RGB", "Enter"),
-                    ActionItem::new("paste", "Paste RGB", "Ctrl+Enter"),
-                ],
-                keywords: vec!["rgb".into(), "color".into()],
-            });
-            results.push(ResultItem {
-                id: format!("util:copy:{hsl}"),
-                provider_id: self.id(),
-                title: hsl,
-                subtitle: format!("HSL conversion of {hex}"),
-                badge: "Color".into(),
-                icon: IconSource::Symbol("theme".into()),
-                score: 23_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy HSL", "Enter"),
-                    ActionItem::new("paste", "Paste HSL", "Ctrl+Enter"),
-                ],
-                keywords: vec!["hsl".into(), "color".into()],
-            });
+            let mut color = self.copy_item(
+                CopyKind::Color,
+                "HEX",
+                hex.clone(),
+                format!("{rgb}  ·  {hsl}"),
+                26_000,
+                &["color", "hex", "rgb", "hsl"],
+            );
+            color.actions.push(ActionItem::new(
+                "copy_rgb",
+                format!("Copy {rgb}"),
+                "Ctrl+Shift+C",
+            ));
+            results.push(color);
+            results.push(self.copy_item(
+                CopyKind::Color,
+                "RGB",
+                rgb,
+                format!("RGB conversion of {hex}"),
+                24_000,
+                &["rgb", "color"],
+            ));
+            results.push(self.copy_item(
+                CopyKind::Color,
+                "HSL",
+                hsl,
+                format!("HSL conversion of {hex}"),
+                23_000,
+                &["hsl", "color"],
+            ));
         }
 
-        if matches!(lower.as_str(), "uuid" | "guid" | "uuid4" | "uuidv4")
-            || "uuid".starts_with(&lower) && lower.len() >= 3
-        {
-            let generated = generate_uuid_v4();
-            results.push(ResultItem {
-                id: format!("util:copy:{generated}"),
-                provider_id: self.id(),
-                title: generated,
-                subtitle: "Generate random UUID v4 · Enter to copy".into(),
-                badge: "Utility".into(),
-                icon: IconSource::Symbol("snippets".into()),
-                score: 16_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy UUID", "Enter"),
-                    ActionItem::new("paste", "Paste UUID", "Ctrl+Enter"),
-                ],
-                keywords: vec!["uuid".into(), "guid".into(), "random".into()],
-            });
+        if matches!(lower.as_str(), "uuid" | "guid" | "uuid4" | "uuidv4" | "uui") {
+            results.push(self.copy_item(
+                CopyKind::Uuid,
+                "UUID",
+                generate_uuid_v4(),
+                "Generate random UUID v4 · Enter to copy".into(),
+                16_000,
+                &["uuid", "guid", "random"],
+            ));
         }
 
         if let Some(len) = parse_password_query(&lower) {
-            let pwd = generate_password(len);
-            results.push(ResultItem {
-                id: self.remember_password(&pwd),
-                provider_id: self.id(),
-                title: pwd,
-                subtitle: format!("Strong {len}-char password · Enter to copy"),
-                badge: "Utility".into(),
-                icon: IconSource::Symbol("lock".into()),
-                score: 16_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy Password", "Enter"),
-                    ActionItem::new("paste", "Paste Password", "Ctrl+Enter"),
-                ],
-                keywords: vec![
-                    "password".into(),
-                    "pass".into(),
-                    "secret".into(),
-                    "random".into(),
-                ],
-            });
+            results.push(self.copy_item(
+                CopyKind::Password,
+                "Password",
+                generate_password(len),
+                format!("Strong {len}-char password · Enter to copy"),
+                16_000,
+                &["password", "pass", "secret", "random"],
+            ));
         }
 
         if matches!(lower.as_str(), "timestamp" | "epoch" | "unix" | "now")
@@ -202,86 +205,48 @@ impl Provider for UtilitiesProvider {
         {
             let secs = now_unix_secs();
             let iso = format_unix_utc(secs);
-            results.push(ResultItem {
-                id: format!("util:copy:{secs}"),
-                provider_id: self.id(),
-                title: secs.to_string(),
-                subtitle: format!("Current Unix timestamp · {iso}"),
-                badge: "Utility".into(),
-                icon: IconSource::Symbol("calculator".into()),
-                score: 15_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy Unix Timestamp", "Enter"),
-                    ActionItem::new("paste", "Paste Unix Timestamp", "Ctrl+Enter"),
-                ],
-                keywords: vec![
-                    "timestamp".into(),
-                    "unix".into(),
-                    "epoch".into(),
-                    "time".into(),
-                ],
-            });
-            results.push(ResultItem {
-                id: format!("util:copy:{iso}"),
-                provider_id: self.id(),
-                title: iso,
-                subtitle: "Current ISO-8601 UTC timestamp".into(),
-                badge: "Utility".into(),
-                icon: IconSource::Symbol("calculator".into()),
-                score: 14_500,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy ISO-8601", "Enter"),
-                    ActionItem::new("paste", "Paste ISO-8601", "Ctrl+Enter"),
-                ],
-                keywords: vec!["iso".into(), "timestamp".into(), "utc".into()],
-            });
+            results.push(self.copy_item(
+                CopyKind::Timestamp,
+                "Unix Timestamp",
+                secs.to_string(),
+                format!("Current Unix timestamp · {iso}"),
+                15_000,
+                &["timestamp", "unix", "epoch", "time"],
+            ));
+            results.push(self.copy_item(
+                CopyKind::Timestamp,
+                "ISO-8601",
+                iso,
+                "Current ISO-8601 UTC timestamp".into(),
+                14_500,
+                &["iso", "timestamp", "utc"],
+            ));
         } else if let Some(iso) = parse_unix_timestamp_input(raw) {
-            results.push(ResultItem {
-                id: format!("util:copy:{iso}"),
-                provider_id: self.id(),
-                title: iso,
-                subtitle: format!("UTC date for Unix timestamp {raw}"),
-                badge: "Utility".into(),
-                icon: IconSource::Symbol("calculator".into()),
-                score: 19_000,
-                preview: PreviewContent::None,
-                actions: vec![
-                    ActionItem::new("copy", "Copy UTC Date", "Enter"),
-                    ActionItem::new("paste", "Paste UTC Date", "Ctrl+Enter"),
-                ],
-                keywords: vec!["timestamp".into(), "date".into(), "unix".into()],
-            });
+            results.push(self.copy_item(
+                CopyKind::Timestamp,
+                "UTC Date",
+                iso,
+                format!("UTC date for Unix timestamp {raw}"),
+                19_000,
+                &["timestamp", "date", "unix"],
+            ));
         }
 
         results
     }
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
-        if let Some(url) = item_id.strip_prefix("util:url:") {
-            return match action_id {
-                "copy" => Ok(ExecOutcome::CopyAndToast {
-                    text: url.to_string(),
-                    toast: "Copied URL".into(),
-                }),
-                _ => {
-                    open_on_monitor(url, env.target_monitor)?;
-                    Ok(ExecOutcome::Hide)
+        for (prefix, toast) in [("util:url:", "Copied URL"), ("util:path:", "Copied path")] {
+            if let Some(target) = item_id.strip_prefix(prefix) {
+                if action_id == "copy" {
+                    return Ok(ExecOutcome::CopyAndToast {
+                        text: target.to_owned(),
+                        toast: toast.into(),
+                    });
                 }
-            };
-        }
-        if let Some(path) = item_id.strip_prefix("util:path:") {
-            return match action_id {
-                "copy" => Ok(ExecOutcome::CopyAndToast {
-                    text: path.to_string(),
-                    toast: "Copied path".into(),
-                }),
-                _ => {
-                    open_on_monitor(path, env.target_monitor)?;
-                    Ok(ExecOutcome::Hide)
-                }
-            };
+                open_on_monitor(target, env.target_monitor)?;
+                return Ok(ExecOutcome::Hide);
+            }
         }
         if item_id.starts_with("util:secret:") {
             let text = self
