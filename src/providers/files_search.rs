@@ -763,6 +763,16 @@ fn move_to_recycle_bin(path: &Path) -> Result<()> {
         ..Default::default()
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
+    check_trash_result(path, rc, op.fAnyOperationsAborted.as_bool())
+}
+
+fn check_trash_result(path: &Path, rc: i32, aborted: bool) -> Result<()> {
+    if aborted {
+        return Err(anyhow!(
+            "Move to Recycle Bin cancelled for {}",
+            path.display()
+        ));
+    }
     if rc != 0 {
         return Err(anyhow!("SHFileOperationW failed with code {rc}"))
             .with_context(|| format!("trash {}", path.display()));
@@ -958,5 +968,18 @@ mod tests {
         assert!(matches!(resolve_file_preview(&items[1].id),
             PreviewContent::Rich { text, is_code: false, .. } if text.is_empty()));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn aborted_shell_operation_is_not_a_successful_trash() {
+        let path = Path::new("example.txt");
+        assert!(check_trash_result(path, 0, false).is_ok());
+        assert!(
+            check_trash_result(path, 0, true)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        assert!(check_trash_result(path, 5, false).is_err());
     }
 }
