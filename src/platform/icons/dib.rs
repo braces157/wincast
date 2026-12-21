@@ -81,7 +81,7 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         let start = offset + src_row * stride;
         let src = &dib[start..start + w * step];
         let dst = &mut rgba[row * w * 4..(row + 1) * w * 4];
-        for (pixel, out) in src.chunks_exact(step).zip(dst.chunks_exact_mut(4)) {
+        for (pixel, out) in src.chunks_exact(step).zip(dst.as_chunks_mut::<4>().0) {
             let color = if bpp == 24 {
                 [pixel[2], pixel[1], pixel[0], 255]
             } else {
@@ -97,7 +97,7 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
                     },
                 ]
             };
-            out.copy_from_slice(&color);
+            *out = color;
         }
     }
     let mut out = Vec::new();
