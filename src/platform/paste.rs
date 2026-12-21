@@ -27,8 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
-    ShowWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BOOL, HRESULT, w};
 
@@ -46,8 +46,7 @@ pub enum PasteResult {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Result<Self> {
-        let owner = crate::platform::message_loop::clipboard_owner_hwnd();
+    fn open(owner: Option<HWND>) -> Result<Self> {
         for attempt in 0..5 {
             if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Self);
@@ -77,50 +76,49 @@ impl Drop for HandleGuard {
 }
 
 pub fn copy_text_to_clipboard(text: &str, ignore_monitor: bool) -> Result<()> {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
-    let _clip = ClipboardGuard::open()?;
-    unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
-    set_clipboard_bytes(CF_UNICODETEXT.0 as u32, bytes)?;
-    if ignore_monitor {
-        set_wincast_ignore_marker()?;
+    let bytes = clipboard_text_bytes(text)?;
+    write_clipboard(
+        vec![ClipboardPayload::prepare(CF_UNICODETEXT.0.into(), &bytes)?],
+        ignore_monitor,
+    )
+}
+
+fn clipboard_text_bytes(text: &str) -> Result<Vec<u8>> {
+    // Count the terminating NUL in the same limit used by the reader.
+    let units = text
+        .encode_utf16()
+        .take(MAX_CLIPBOARD_TEXT_BYTES / 2)
+        .count();
+    if units >= MAX_CLIPBOARD_TEXT_BYTES / 2 {
+        return Err(anyhow!("UTF-16 clipboard text exceeds 2 MiB"));
     }
-    Ok(())
+    Ok(text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect())
 }
 
 pub fn copy_image_to_clipboard(png_path: &Path, ignore_monitor: bool) -> Result<()> {
     let png_bytes =
         std::fs::read(png_path).with_context(|| format!("read image {}", png_path.display()))?;
-    let dib_bytes = png_bytes_to_dibv5(&png_bytes).ok();
-
-    let _clip = ClipboardGuard::open()?;
-    unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
-
+    let mut formats = Vec::new();
     let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     if png_fmt != 0 {
-        set_clipboard_bytes(png_fmt, &png_bytes)?;
+        formats.push(ClipboardPayload::prepare(png_fmt, &png_bytes)?);
     }
-    if let Some(dib) = dib_bytes {
-        let _ = set_clipboard_bytes(CF_DIBV5.0 as u32, &dib);
+    if let Ok(dib) = png_bytes_to_dibv5(&png_bytes) {
+        formats.push(ClipboardPayload::prepare(CF_DIBV5.0.into(), &dib)?);
     }
-    if ignore_monitor {
-        set_wincast_ignore_marker()?;
-    }
-    Ok(())
+    write_clipboard(formats, ignore_monitor)
 }
 
 pub fn copy_files_to_clipboard(paths: &[PathBuf], ignore_monitor: bool) -> Result<()> {
     if paths.is_empty() {
         return Err(anyhow!("no files to copy to clipboard"));
     }
-    let payload = build_hdrop_payload(paths);
-    let _clip = ClipboardGuard::open()?;
-    unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
-    set_clipboard_bytes(CF_HDROP.0 as u32, &payload)?;
-    if ignore_monitor {
-        set_wincast_ignore_marker()?;
-    }
-    Ok(())
+    let payload = ClipboardPayload::prepare(CF_HDROP.0.into(), &build_hdrop_payload(paths))?;
+    write_clipboard(vec![payload], ignore_monitor)
 }
 
 pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
@@ -131,14 +129,17 @@ pub fn read_clipboard_text() -> Option<String> {
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
         return None;
     }
-    let _clip = ClipboardGuard::open().ok()?;
+    let _clip = ClipboardGuard::open(crate::platform::message_loop::clipboard_owner_hwnd()).ok()?;
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.ok()?;
     let hglobal = HGLOBAL(handle.0);
+    let byte_len = unsafe { GlobalSize(hglobal) };
+    if !(2..=MAX_CLIPBOARD_TEXT_BYTES).contains(&byte_len) {
+        return None;
+    }
     let ptr = unsafe { GlobalLock(hglobal) };
     if ptr.is_null() {
         return None;
     }
-    let byte_len = unsafe { GlobalSize(hglobal) }.min(MAX_CLIPBOARD_TEXT_BYTES);
     let u16_len = byte_len / size_of::<u16>();
     let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), u16_len) };
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
@@ -288,31 +289,76 @@ fn token_is_elevated(token: HANDLE) -> bool {
     ok.is_ok() && elevation.TokenIsElevated != 0
 }
 
-fn set_wincast_ignore_marker() -> Result<()> {
-    let fmt = unsafe { RegisterClipboardFormatW(w!("WincastIgnore")) };
-    if fmt != 0 {
-        set_clipboard_bytes(fmt, &[1u8])?;
-    }
-    Ok(())
+struct ClipboardPayload {
+    format: u32,
+    memory: HGLOBAL,
 }
 
-fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
-    let hglobal =
-        unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len().max(1)) }.context("GlobalAlloc failed")?;
-    let ptr = unsafe { GlobalLock(hglobal) };
-    if ptr.is_null() {
-        let _ = unsafe { GlobalFree(Some(hglobal)) };
-        return Err(anyhow!("GlobalLock returned null"));
+impl ClipboardPayload {
+    fn prepare(format: u32, data: &[u8]) -> Result<Self> {
+        if format == 0 || data.is_empty() {
+            return Err(anyhow!("invalid clipboard format or empty payload"));
+        }
+        let memory =
+            unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len()) }.context("GlobalAlloc failed")?;
+        let payload = Self { format, memory };
+        let ptr = unsafe { GlobalLock(memory) };
+        if ptr.is_null() {
+            return Err(anyhow!("GlobalLock returned null"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+            let _ = GlobalUnlock(memory);
+        }
+        Ok(payload)
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
-        let _ = GlobalUnlock(hglobal);
+
+    fn publish(self) -> Result<()> {
+        unsafe { SetClipboardData(self.format, Some(HANDLE(self.memory.0))) }
+            .with_context(|| format!("SetClipboardData({}) failed", self.format))?;
+        // Ownership transfers to the system only on success.
+        std::mem::forget(self);
+        Ok(())
     }
-    if let Err(err) = unsafe { SetClipboardData(format, Some(HANDLE(hglobal.0))) } {
-        let _ = unsafe { GlobalFree(Some(hglobal)) };
-        return Err(anyhow!("SetClipboardData({format}) failed: {err}"));
+}
+
+impl Drop for ClipboardPayload {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalFree(Some(self.memory)) };
     }
-    Ok(())
+}
+
+fn write_clipboard(formats: Vec<ClipboardPayload>, ignore_monitor: bool) -> Result<()> {
+    if formats.is_empty() {
+        return Err(anyhow!("no clipboard format available"));
+    }
+    let marker = if ignore_monitor {
+        let format = unsafe { RegisterClipboardFormatW(w!("WincastIgnore")) };
+        Some(ClipboardPayload::prepare(format, &[1])?)
+    } else {
+        None
+    };
+    let owner = crate::platform::message_loop::clipboard_owner_hwnd()
+        .ok_or_else(|| anyhow!("clipboard owner unavailable"))?;
+    let _clip = ClipboardGuard::open(Some(owner))?;
+    if crate::platform::message_loop::clipboard_owner_hwnd() != Some(owner)
+        || !unsafe { IsWindow(Some(owner)) }.as_bool()
+    {
+        return Err(anyhow!("clipboard owner closed"));
+    }
+    unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
+    // Never publish private content if its exclusion marker failed.
+    if let Some(marker) = marker {
+        marker.publish()?;
+    }
+    publish_formats(formats.into_iter().map(ClipboardPayload::publish))
+}
+
+fn publish_formats(results: impl Iterator<Item = Result<()>>) -> Result<()> {
+    // Try every representation. A consumer may only support the second one.
+    results
+        .reduce(|a, b| a.or(b))
+        .unwrap_or_else(|| Err(anyhow!("no clipboard format available")))
 }
 
 fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
@@ -536,5 +582,26 @@ mod tests {
             &dib[size_of::<BITMAPV5HEADER>()..],
             &[0x12, 0x12, 0x12, 255, 0x56, 0x56, 0x56, 255]
         );
+    }
+
+    #[test]
+    fn clipboard_publication_requires_content() {
+        let failed = || Err(anyhow!("failed"));
+        assert!(publish_formats(std::iter::empty()).is_err());
+        assert!(publish_formats([failed(), failed()].into_iter()).is_err());
+        assert!(publish_formats([failed(), Ok(())].into_iter()).is_ok());
+        assert!(publish_formats([Ok(()), failed()].into_iter()).is_ok());
+        assert!(write_clipboard(vec![], true).is_err());
+    }
+
+    #[test]
+    fn clipboard_text_limit_includes_terminator() {
+        let mut text = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES / 2 - 1);
+        assert_eq!(
+            clipboard_text_bytes(&text).unwrap().len(),
+            MAX_CLIPBOARD_TEXT_BYTES
+        );
+        text.push('🚀');
+        assert!(clipboard_text_bytes(&text).is_err());
     }
 }
