@@ -73,6 +73,16 @@ pub(super) fn frecency_identity(id: &str) -> Option<&str> {
     Some(id)
 }
 
+struct ClipboardWrite<'a> {
+    hash: &'a str,
+    kind: &'static str,
+    text: Option<&'a str>,
+    image_path: Option<&'a str>,
+    preview: &'a str,
+    source_app: Option<&'a str>,
+    now: i64,
+}
+
 pub struct Storage {
     conn: Connection,
     clipboard_limit: usize,
@@ -345,23 +355,18 @@ impl Storage {
         let capped = truncate_clipboard_text(text);
         let hash = blake3::hash(capped.as_bytes()).to_hex().to_string();
         let preview = make_preview(capped);
-        let tx = self.immediate_transaction()?;
-        tx.execute(
-            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app)
-             VALUES (?1, 'text', ?2, NULL, ?3, 0, ?4, ?4, ?5)
-             ON CONFLICT(hash) DO UPDATE SET
-                 last_copied_at = MAX(excluded.last_copied_at, COALESCE((SELECT MAX(last_copied_at) FROM clipboard_history), 0) + 1),
-                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
-            params![hash, capped, preview, now, source_app],
-        )?;
-        let id: i64 = tx.query_row(
-            "SELECT id FROM clipboard_history WHERE hash = ?1",
-            params![hash],
-            |r| r.get(0),
-        )?;
-        let removed = prune_unpinned_clipboard_conn(&tx, max_unpinned.max(1))?;
-        tx.commit()?;
-        Ok((id, removed))
+        self.upsert_clipboard(
+            ClipboardWrite {
+                hash: &hash,
+                kind: "text",
+                text: Some(capped),
+                image_path: None,
+                preview: &preview,
+                source_app,
+                now,
+            },
+            max_unpinned,
+        )
     }
 
     pub fn upsert_clipboard_image(
@@ -391,25 +396,18 @@ impl Storage {
         source_app: Option<&str>,
         max_unpinned: usize,
     ) -> Result<(i64, Vec<String>)> {
-        let now = now_epoch_secs();
-        let tx = self.immediate_transaction()?;
-        tx.execute(
-            "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app)
-             VALUES (?1, 'image', NULL, ?2, ?3, 0, ?4, ?4, ?5)
-             ON CONFLICT(hash) DO UPDATE SET
-                 last_copied_at = MAX(excluded.last_copied_at, COALESCE((SELECT MAX(last_copied_at) FROM clipboard_history), 0) + 1),
-                 image_path = excluded.image_path,
-                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
-            params![hash, image_path, preview_text, now, source_app],
-        )?;
-        let id: i64 = tx.query_row(
-            "SELECT id FROM clipboard_history WHERE hash = ?1",
-            params![hash],
-            |r| r.get(0),
-        )?;
-        let removed = prune_unpinned_clipboard_conn(&tx, max_unpinned.max(1))?;
-        tx.commit()?;
-        Ok((id, removed))
+        self.upsert_clipboard(
+            ClipboardWrite {
+                hash,
+                kind: "image",
+                text: None,
+                image_path: Some(image_path),
+                preview: preview_text,
+                source_app,
+                now: now_epoch_secs(),
+            },
+            max_unpinned,
+        )
     }
 
     pub fn upsert_clipboard_files_with_source(
@@ -438,20 +436,40 @@ impl Storage {
         } else {
             first_name
         };
+        self.upsert_clipboard(
+            ClipboardWrite {
+                hash,
+                kind: "files",
+                text: Some(&text_content),
+                image_path: None,
+                preview: &preview_text,
+                source_app,
+                now,
+            },
+            max_unpinned,
+        )
+    }
+
+    fn upsert_clipboard(
+        &self,
+        entry: ClipboardWrite<'_>,
+        max_unpinned: usize,
+    ) -> Result<(i64, Vec<String>)> {
         let tx = self.immediate_transaction()?;
-        tx.execute(
+        // New IDs win timestamp ties. Recopies keep their old ID, so only
+        // those need to advance past the latest timestamp.
+        let id = tx.query_row(
             "INSERT INTO clipboard_history (hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app)
-             VALUES (?1, 'files', ?2, NULL, ?3, 0, ?4, ?4, ?5)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6,
+                 MAX(?6, COALESCE((SELECT MAX(last_copied_at) FROM clipboard_history), ?6)), ?7)
              ON CONFLICT(hash) DO UPDATE SET
-                 last_copied_at = MAX(excluded.last_copied_at, COALESCE((SELECT MAX(last_copied_at) FROM clipboard_history), 0) + 1),
+                 last_copied_at = MAX(?6, (SELECT MAX(last_copied_at) FROM clipboard_history) + 1),
+                 image_path = excluded.image_path,
                  text_content = excluded.text_content,
-                 preview_text = excluded.preview_text,
-                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
-            params![hash, text_content, preview_text, now, source_app],
-        )?;
-        let id: i64 = tx.query_row(
-            "SELECT id FROM clipboard_history WHERE hash = ?1",
-            params![hash],
+                 preview_text = CASE WHEN excluded.kind = 'files' THEN excluded.preview_text ELSE clipboard_history.preview_text END,
+                 source_app = COALESCE(excluded.source_app, clipboard_history.source_app)
+             RETURNING id",
+            params![entry.hash, entry.kind, entry.text, entry.image_path, entry.preview, entry.now, entry.source_app],
             |r| r.get(0),
         )?;
         let removed = prune_unpinned_clipboard_conn(&tx, max_unpinned.max(1))?;
@@ -1107,6 +1125,40 @@ mod tests {
         for key in ["app:keep", "ai:ask", "script:x"] {
             assert_eq!(scores[key], 1.0);
         }
+    }
+
+    #[test]
+    fn same_second_recopy_then_new_item_retains_newest() {
+        let s = Storage::open_in_memory().unwrap();
+        let now = now_epoch_secs() + 60;
+        let text = |value| {
+            s.upsert_clipboard_text_at_with_limit(value, now, 1)
+                .unwrap()
+                .0
+        };
+        let first = text("a");
+        assert_eq!(text("a"), first);
+        let newest = text("b");
+        assert_eq!(s.list_clipboard(1).unwrap()[0].id, newest);
+        assert!(s.get_clipboard(first).unwrap().is_none());
+        assert_eq!(text("b"), newest);
+        let image = || {
+            s.upsert_clipboard_image_with_limit("img", "img.png", "preview", 1)
+                .unwrap()
+                .0
+        };
+        let image_id = image();
+        assert_eq!(s.list_clipboard(1).unwrap()[0].id, image_id);
+        assert_eq!(image(), image_id);
+        let files = || {
+            s.upsert_clipboard_files_with_source("paths", &[PathBuf::from("a")], None, 1)
+                .unwrap()
+        };
+        let (file_id, removed) = files();
+        assert_eq!(removed, ["img.png"]);
+        assert_eq!(files().0, file_id);
+        let last = text("c");
+        assert_eq!(s.list_clipboard(1).unwrap()[0].id, last);
     }
 
     #[test]
