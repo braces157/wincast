@@ -53,6 +53,12 @@ fn with_window(run: impl FnOnce(&Arc<SharedRuntime>, &Rc<RefCell<UiState>>, &App
     run(&rt, &ui, &win);
     crate::UI_CTX.with(|ctx| ctx.take());
     drop(win);
+    drop(ui);
+    assert_eq!(
+        Arc::strong_count(&rt),
+        1,
+        "timers must not retain background workers"
+    );
     drop(rt);
     let _ = std::fs::remove_dir_all(dir);
 }

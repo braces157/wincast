@@ -496,9 +496,9 @@ pub fn wake_launcher(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &A
     }
     rt.host.show_launcher();
     win.window().request_redraw();
-    let rt_fallback = Arc::clone(rt);
+    let host = Arc::clone(&rt.host);
     Timer::single_shot(Duration::from_millis(250), move || {
-        rt_fallback.host.uncloak_if_open();
+        host.uncloak_if_open();
     });
     if !win.get_settings_open() {
         win.invoke_focus_and_select_all();
@@ -1300,10 +1300,11 @@ fn set_clipboard_pause(
             show_toast(ui, weak, win, "Clipboard history resumed", false)
         }
         ClipboardCapture::PausedUntil(_) => {
-            let rt = Arc::clone(rt);
+            let runtime = Arc::downgrade(rt);
             ui.borrow()
                 .clipboard_resume_timer
                 .start(TimerMode::SingleShot, duration, move || {
+                    let Some(rt) = runtime.upgrade() else { return };
                     let mut resumed = false;
                     rt.update_capture(|current| {
                         if current == ClipboardCapture::PausedUntil(deadline) {
