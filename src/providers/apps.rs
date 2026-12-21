@@ -39,6 +39,15 @@ pub enum AppLaunchTarget {
     AppsFolderAumid(String),
 }
 
+impl AppLaunchTarget {
+    fn shell_path(&self) -> String {
+        match self {
+            Self::FilePath(path) => path.to_string_lossy().into_owned(),
+            Self::AppsFolderAumid(id) => format!(r"shell:AppsFolder\{id}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppEntry {
     pub id: String,
@@ -202,12 +211,8 @@ impl Provider for AppsProvider {
             .find_entry_by_id(item_id)
             .ok_or_else(|| anyhow!("Application entry not found"))?;
         match action_id {
-            "" | "open" => {
-                launch_target(&entry.target, false, env.target_monitor)?;
-                Ok(ExecOutcome::Hide)
-            }
-            "run_admin" => {
-                launch_target(&entry.target, true, env.target_monitor)?;
+            "" | "open" | "run_admin" => {
+                launch_target(&entry.target, action_id == "run_admin", env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
             "reveal" => match &entry.target {
@@ -219,16 +224,10 @@ impl Provider for AppsProvider {
                     "Store apps cannot be revealed in Explorer".into(),
                 )),
             },
-            "copy_path" => {
-                let text = match &entry.target {
-                    AppLaunchTarget::FilePath(p) => p.to_string_lossy().into_owned(),
-                    AppLaunchTarget::AppsFolderAumid(a) => format!("shell:AppsFolder\\{a}"),
-                };
-                Ok(ExecOutcome::CopyAndToast {
-                    text,
-                    toast: format!("Copied path for {}", entry.name),
-                })
-            }
+            "copy_path" => Ok(ExecOutcome::CopyAndToast {
+                text: entry.target.shell_path(),
+                toast: format!("Copied path for {}", entry.name),
+            }),
             other => Err(anyhow!("Unknown apps action: {other}")),
         }
     }
@@ -236,18 +235,14 @@ impl Provider for AppsProvider {
 
 fn entry_icon_and_actions(target: &AppLaunchTarget) -> (IconSource, Vec<ActionItem>) {
     let mut actions = vec![ActionItem::new("open", "Open Application", "Enter")];
-    let path = match target {
-        AppLaunchTarget::FilePath(p) => {
-            actions.extend([
-                ActionItem::new("run_admin", "Run as Administrator", "Ctrl+Shift+Enter"),
-                ActionItem::new("reveal", "Reveal in Explorer", "Ctrl+E"),
-            ]);
-            p.to_string_lossy().into_owned()
-        }
-        AppLaunchTarget::AppsFolderAumid(aumid) => format!("shell:AppsFolder\\{aumid}"),
-    };
+    if matches!(target, AppLaunchTarget::FilePath(_)) {
+        actions.extend([
+            ActionItem::new("run_admin", "Run as Administrator", "Ctrl+Shift+Enter"),
+            ActionItem::new("reveal", "Reveal in Explorer", "Ctrl+E"),
+        ]);
+    }
     actions.push(ActionItem::new("copy_path", "Copy Path", "Ctrl+C"));
-    (IconSource::ShellPath(path), actions)
+    (IconSource::ShellPath(target.shell_path()), actions)
 }
 
 fn scan_all_apps() -> Vec<AppEntry> {
@@ -256,9 +251,7 @@ fn scan_all_apps() -> Vec<AppEntry> {
     for var in ["ProgramData", "APPDATA"] {
         if let Ok(base) = std::env::var(var) {
             let root = PathBuf::from(base).join("Microsoft\\Windows\\Start Menu\\Programs");
-            if root.is_dir() {
-                walk_start_menu(&root, &mut apps, &mut seen, 0);
-            }
+            walk_start_menu(&root, &mut apps, &mut seen, 0);
         }
     }
     for uwp in enumerate_apps_folder() {
@@ -355,21 +348,18 @@ fn enumerate_apps_folder() -> Vec<AppEntry> {
                 let Some(name) = shell_display_name(&item, SIGDN_NORMALDISPLAY) else {
                     continue;
                 };
-                if name.is_empty() || is_skipped_shortcut(&name) {
+                if is_skipped_shortcut(&name) {
                     continue;
                 }
                 let Some(aumid) = shell_display_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
                     continue;
                 };
-                if aumid.is_empty() {
-                    continue;
-                }
                 apps.push(AppEntry {
                     id: format!("app:uwp:{}", blake3::hash(aumid.as_bytes()).to_hex()),
-                    name: name.clone(),
-                    subtitle: String::new(),
-                    target: AppLaunchTarget::AppsFolderAumid(aumid.clone()),
                     keywords: vec![name.to_lowercase(), aumid.to_lowercase()],
+                    name,
+                    subtitle: String::new(),
+                    target: AppLaunchTarget::AppsFolderAumid(aumid),
                 });
             }
         }
@@ -385,7 +375,7 @@ unsafe fn shell_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> 
     let pwstr = unsafe { item.GetDisplayName(sigdn) }.ok()?;
     let text = unsafe { pwstr.to_string() }.ok();
     unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
-    text.map(|s| s.trim().to_string())
+    text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn launch_target(
@@ -394,16 +384,13 @@ fn launch_target(
     target_monitor: isize,
 ) -> Result<()> {
     let verb = if run_as_admin { "runas" } else { "open" };
-    let (file, dir) = match target {
-        AppLaunchTarget::FilePath(p) => (
-            p.to_string_lossy().into_owned(),
-            p.parent().map(|d| d.to_string_lossy().into_owned()),
-        ),
-        AppLaunchTarget::AppsFolderAumid(a) => (format!("shell:AppsFolder\\{a}"), None),
+    let dir = match target {
+        AppLaunchTarget::FilePath(path) => path.parent().map(|p| p.to_string_lossy()),
+        AppLaunchTarget::AppsFolderAumid(_) => None,
     };
     shell_execute_on_monitor(LaunchOptions {
         verb,
-        file: &file,
+        file: &target.shell_path(),
         args: None,
         dir: dir.as_deref(),
         target_monitor,
