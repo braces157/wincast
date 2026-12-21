@@ -23,9 +23,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
-    VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    UnregisterHotKey, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
@@ -37,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
     SetWindowsHookExW, SetWindowLongPtrW, TranslateMessage, UnhookWindowsHookEx, WINDOW_EX_STYLE,
     WINDOW_STYLE,
-    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, WH_KEYBOARD_LL,
+    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, WH_KEYBOARD_LL,
     WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -91,7 +90,6 @@ struct WinTapState {
     vk: u32,
     started_at: Instant,
     interrupted: bool,
-    replayed_down: bool,
 }
 
 thread_local! {
@@ -121,22 +119,20 @@ fn is_win_vk(vk: u32) -> bool {
     vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0)
 }
 
-fn inject_win_key(vk: u32, keyup: bool) {
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk as u16),
-                dwFlags: if keyup { KEYEVENTF_KEYUP } else { Default::default() },
-                ..Default::default()
-            },
-        },
-    };
-    // SAFETY: `input` is a fully initialized keyboard input record and the slice remains
-    // alive for the duration of the synchronous SendInput call.
-    unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-    }
+fn can_start_win_tap(
+    bindings: &HashMap<i32, (u32, u32)>,
+    held_vks: &HashSet<u32>,
+    win_tap: Option<&WinTapState>,
+    vk: u32,
+) -> bool {
+    is_win_vk(vk)
+        && win_tap.is_none()
+        && held_vks.is_empty()
+        && bindings.contains_key(&WIN_TAP_HOTKEY_ID)
+}
+
+fn is_bare_win_tap(tap: &WinTapState, elapsed: Duration, has_binding: bool) -> bool {
+    !tap.interrupted && elapsed <= WIN_TAP_MAX_DURATION && has_binding
 }
 
 fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) -> bool {
@@ -160,10 +156,14 @@ unsafe extern "system" fn low_level_hotkey_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let mut suppress_current = false;
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+            // Do not let Wincast's own SendInput calls or other injected input alter
+            // the physical-key state tracked by this hook.
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         let msg = wparam.0 as u32;
         if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
             LOW_LEVEL_HOTKEY_STATE.with(|slot| {
@@ -173,13 +173,14 @@ unsafe extern "system" fn low_level_hotkey_proc(
                     if is_win_vk(kb.vkCode) && state.win_tap.as_ref().is_some_and(|tap| tap.vk == kb.vkCode) {
                         let tap = state.win_tap.take().expect("win tap state was checked");
                         state.held_vks.remove(&kb.vkCode);
-                        if tap.interrupted {
-                            if tap.replayed_down {
-                                inject_win_key(kb.vkCode, true);
-                            }
-                        } else if tap.started_at.elapsed() <= WIN_TAP_MAX_DURATION
-                            && state.bindings.contains_key(&WIN_TAP_HOTKEY_ID)
-                        {
+                        let bare_tap = is_bare_win_tap(
+                            &tap,
+                            tap.started_at.elapsed(),
+                            state.bindings.contains_key(&WIN_TAP_HOTKEY_ID),
+                        );
+                        // Keep the physical Win release in the hook chain. A bare tap
+                        // still toggles Wincast, while every key state remains balanced.
+                        if bare_tap {
                             let now = Instant::now();
                             let recent = state
                                 .last_delivery
@@ -197,7 +198,6 @@ unsafe extern "system" fn low_level_hotkey_proc(
                                 };
                             }
                         }
-                        suppress_current = true;
                     } else {
                         state.held_vks.remove(&kb.vkCode);
                     }
@@ -207,27 +207,23 @@ unsafe extern "system" fn low_level_hotkey_proc(
             LOW_LEVEL_HOTKEY_STATE.with(|slot| {
                 let Ok(mut guard) = slot.try_borrow_mut() else { return };
                 let Some(state) = guard.as_mut() else { return };
-                if is_win_vk(kb.vkCode)
-                    && state.bindings.contains_key(&WIN_TAP_HOTKEY_ID)
-                    && state.held_vks.insert(kb.vkCode)
+                if can_start_win_tap(
+                    &state.bindings,
+                    &state.held_vks,
+                    state.win_tap.as_ref(),
+                    kb.vkCode,
+                ) && state.held_vks.insert(kb.vkCode)
                 {
                     state.win_tap = Some(WinTapState {
                         vk: kb.vkCode,
                         started_at: Instant::now(),
                         interrupted: false,
-                        replayed_down: false,
                     });
-                    suppress_current = true;
-                    return;
                 }
                 if let Some(tap) = state.win_tap.as_mut()
                     && kb.vkCode != tap.vk
                 {
                     tap.interrupted = true;
-                    if !tap.replayed_down {
-                        inject_win_key(tap.vk, false);
-                        tap.replayed_down = true;
-                    }
                 }
                 if !state.held_vks.insert(kb.vkCode) {
                     return;
@@ -258,9 +254,6 @@ unsafe extern "system" fn low_level_hotkey_proc(
                 }
             });
         }
-    }
-    if suppress_current {
-        return LRESULT(1);
     }
     // SAFETY: Preserve the system-wide keyboard hook chain.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -1610,6 +1603,49 @@ mod tests {
             LLKHF_ALTDOWN.0,
             &held,
         ));
+        let win_held = HashSet::from([u32::from(VK_LWIN.0)]);
+        assert!(fallback_modifiers_match(MOD_WIN.0, 0, &win_held));
+        assert!(!fallback_modifiers_match(MOD_WIN.0 | MOD_CONTROL.0, 0, &win_held));
+    }
+
+    #[test]
+    fn win_tap_capture_does_not_claim_an_existing_chord() {
+        let bindings = HashMap::from([(WIN_TAP_HOTKEY_ID, (MOD_NOREPEAT.0, u32::from(VK_F24.0)))]);
+        assert!(can_start_win_tap(
+            &bindings,
+            &HashSet::new(),
+            None,
+            u32::from(VK_LWIN.0),
+        ));
+        assert!(!can_start_win_tap(
+            &bindings,
+            &HashSet::from([u32::from(VK_LCONTROL.0)]),
+            None,
+            u32::from(VK_LWIN.0),
+        ));
+        assert!(!can_start_win_tap(
+            &bindings,
+            &HashSet::new(),
+            None,
+            u32::from(VK_SPACE.0),
+        ));
+    }
+
+    #[test]
+    fn win_tap_only_consumes_a_short_uninterrupted_release() {
+        let tap = WinTapState {
+            vk: u32::from(VK_LWIN.0),
+            started_at: Instant::now(),
+            interrupted: false,
+        };
+        assert!(is_bare_win_tap(&tap, Duration::from_millis(50), true));
+        assert!(!is_bare_win_tap(&tap, Duration::from_millis(501), true));
+
+        let chord = WinTapState {
+            interrupted: true,
+            ..tap
+        };
+        assert!(!is_bare_win_tap(&chord, Duration::from_millis(50), true));
     }
 
     #[test]
