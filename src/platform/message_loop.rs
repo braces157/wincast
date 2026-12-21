@@ -832,15 +832,12 @@ fn run_loop(
     }
     let win_tap_mods = MOD_NOREPEAT.0;
     let win_tap_vk = u32::from(VK_F24.0);
-    if unsafe {
-        RegisterHotKey(Some(hwnd), WIN_TAP_HOTKEY_ID, MOD_NOREPEAT, win_tap_vk)
-    }
-    .is_ok()
-    {
-        state
-            .registered_hotkeys
-            .insert(WIN_TAP_HOTKEY_ID, (win_tap_mods, win_tap_vk));
-    }
+    // F24 is only a sentinel for the low-level bare-Win detector. Keep that
+    // detector enabled even when another process already owns F24.
+    let _ = unsafe { RegisterHotKey(Some(hwnd), WIN_TAP_HOTKEY_ID, MOD_NOREPEAT, win_tap_vk) };
+    state
+        .registered_hotkeys
+        .insert(WIN_TAP_HOTKEY_ID, (win_tap_mods, win_tap_vk));
     let low_level_hotkey_hook = {
         LOW_LEVEL_HOTKEY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(LowLevelHotkeyState {
