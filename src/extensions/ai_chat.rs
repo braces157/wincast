@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -14,8 +14,8 @@ use crate::core::types::{
 use crate::platform::credentials::{delete_secret, read_secret, store_secret};
 use crate::providers::Provider;
 
-const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
-const MAX_STREAM_RESPONSE_BYTES: usize = 512 * 1024;
+mod stream;
+pub use stream::parse_stream_line;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,13 +141,8 @@ pub fn start_stream(
         cancel: Arc::clone(&cancel),
     };
     thread::spawn(move || {
-        if let Err(err) = run_stream_blocking(&config, &prompt, &cancel, &on_chunk) {
-            if cancel.load(Ordering::SeqCst) {
-                on_chunk(AiStreamEvent::Cancelled);
-            } else {
-                on_chunk(AiStreamEvent::Error(err.to_string()));
-            }
-        }
+        let result = run_stream_blocking(&config, &prompt, &cancel, &on_chunk);
+        on_chunk(stream::terminal_event(result, &cancel));
     });
     handle
 }
@@ -201,7 +196,6 @@ fn run_stream_blocking(
     on_chunk: &dyn Fn(AiStreamEvent),
 ) -> Result<()> {
     if cancel.load(Ordering::SeqCst) {
-        on_chunk(AiStreamEvent::Cancelled);
         return Ok(());
     }
     let allow_keyless_local = matches!(config.backend, AiBackend::OpenAiCompatible)
@@ -299,125 +293,12 @@ fn run_stream_blocking(
         }
     };
 
-    let mut reader = BufReader::new(response.into_body().into_reader());
-    let mut finished = false;
-    let mut total_bytes = 0usize;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            on_chunk(AiStreamEvent::Cancelled);
-            return Ok(());
-        }
-        let Some(line) = read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES)? else {
-            break;
-        };
-        total_bytes = total_bytes.saturating_add(line.len() + 1);
-        if total_bytes > MAX_STREAM_RESPONSE_BYTES {
-            return Err(anyhow!(
-                "AI response exceeded {} KiB limit",
-                MAX_STREAM_RESPONSE_BYTES / 1024
-            ));
-        }
-        if let Some(ev) = parse_stream_line(config.backend, &line) {
-            let is_done = matches!(ev, AiStreamEvent::Done);
-            on_chunk(ev);
-            if is_done {
-                finished = true;
-                break;
-            }
-        }
-    }
-    if !finished && !cancel.load(Ordering::SeqCst) {
-        on_chunk(AiStreamEvent::Done);
-    }
-    Ok(())
-}
-
-fn read_bounded_line(
-    reader: &mut impl BufRead,
-    max_bytes: usize,
-) -> std::io::Result<Option<String>> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut saw_data = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if !saw_data {
-                return Ok(None);
-            }
-            break;
-        }
-        saw_data = true;
-        let newline = available.iter().position(|&b| b == b'\n');
-        let content_len = newline.unwrap_or(available.len());
-        if buf.len() + content_len > max_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("AI stream line exceeded {max_bytes} bytes"),
-            ));
-        }
-        buf.extend_from_slice(&available[..content_len]);
-        let consumed = newline.map_or(available.len(), |pos| pos + 1);
-        reader.consume(consumed);
-        if newline.is_some() {
-            break;
-        }
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-}
-
-pub fn parse_stream_line(backend: AiBackend, line: &str) -> Option<AiStreamEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
-        return None;
-    }
-    let payload = match backend {
-        AiBackend::Ollama => trimmed,
-        _ => trimmed.strip_prefix("data:")?.trim(),
-    };
-    if payload == "[DONE]" {
-        return Some(AiStreamEvent::Done);
-    }
-    let json: serde_json::Value = serde_json::from_str(payload).ok()?;
-    match backend {
-        AiBackend::OpenAiCompatible => json
-            .pointer("/choices/0/delta/content")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| AiStreamEvent::Delta(s.to_string())),
-        AiBackend::Anthropic => match json.get("type").and_then(|v| v.as_str()) {
-            Some("content_block_delta") => json
-                .pointer("/delta/text")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| AiStreamEvent::Delta(s.to_string())),
-            Some("message_stop") => Some(AiStreamEvent::Done),
-            _ => None,
-        },
-        AiBackend::Gemini => {
-            if let Some(t) = json
-                .pointer("/candidates/0/content/parts/0/text")
-                .and_then(|v| v.as_str())
-                && !t.is_empty()
-            {
-                return Some(AiStreamEvent::Delta(t.to_string()));
-            }
-            json.pointer("/candidates/0/finishReason")
-                .and_then(|v| v.as_str())
-                .map(|_| AiStreamEvent::Done)
-        }
-        AiBackend::Ollama => {
-            if let Some(t) = json.pointer("/message/content").and_then(|v| v.as_str())
-                && !t.is_empty()
-            {
-                return Some(AiStreamEvent::Delta(t.to_string()));
-            }
-            (json.get("done").and_then(|v| v.as_bool()) == Some(true))
-                .then_some(AiStreamEvent::Done)
-        }
-    }
+    stream::read_stream(
+        BufReader::new(response.into_body().into_reader()),
+        config.backend,
+        cancel,
+        on_chunk,
+    )
 }
 
 pub struct AiChatProvider {
