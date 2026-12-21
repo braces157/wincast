@@ -6,6 +6,7 @@ use super::{LoopState, PlatformEvent};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HGLOBAL, HWND, SetLastError,
 };
@@ -188,6 +189,7 @@ pub(super) fn handle_debounced_clipboard(hwnd: HWND, state: &LoopState) {
     if !state.monitor.get().should_read(seq) {
         return;
     }
+    let capture_epoch = state.clear_epoch.load(Ordering::Acquire);
     let snapshot = snapshot_clipboard(hwnd, &state.formats);
     let mut monitor = state.monitor.get();
     if !monitor.should_read(seq) {
@@ -197,8 +199,15 @@ pub(super) fn handle_debounced_clipboard(hwnd: HWND, state: &LoopState) {
         Ok(raw_opt) => {
             monitor.success(seq);
             state.monitor.set(monitor);
-            if let Some(raw) = raw_opt {
-                dispatch_clipboard_data(raw, Arc::clone(&state.on_event), &state.image_encoder);
+            if let Some(raw) = raw_opt
+                && capture_epoch == state.clear_epoch.load(Ordering::Acquire)
+            {
+                dispatch_clipboard_data(
+                    raw,
+                    capture_epoch,
+                    Arc::clone(&state.on_event),
+                    &state.image_encoder,
+                );
             }
         }
         Err(ClipboardReadError::Busy) => {
@@ -303,25 +312,34 @@ fn snapshot_clipboard(
 
 fn dispatch_clipboard_data(
     raw: RawClipboardData,
+    capture_epoch: u64,
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     image_encoder: &ImageEncoder,
 ) {
     match raw {
         RawClipboardData::Files { bytes, source_app } => {
-            if let Some(ev) = decode_dropfiles_clipboard(&bytes, source_app) {
+            if let Some(ev) = decode_dropfiles_clipboard(&bytes, source_app, capture_epoch) {
                 on_event(ev);
             }
         }
         RawClipboardData::Utf16Text { bytes, source_app } => {
-            if let Some(ev) = decode_utf16_clipboard_text(&bytes, source_app) {
+            if let Some(ev) = decode_utf16_clipboard_text(&bytes, source_app, capture_epoch) {
                 on_event(ev);
             }
         }
         RawClipboardData::Png { bytes, source_app } => {
-            image_encoder.submit(ClipboardImageJob::Png { bytes, source_app });
+            image_encoder.submit(ClipboardImageJob::Png {
+                bytes,
+                source_app,
+                capture_epoch,
+            });
         }
         RawClipboardData::Dib { bytes, source_app } => {
-            image_encoder.submit(ClipboardImageJob::Dib { bytes, source_app });
+            image_encoder.submit(ClipboardImageJob::Dib {
+                bytes,
+                source_app,
+                capture_epoch,
+            });
         }
     }
 }

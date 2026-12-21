@@ -33,6 +33,7 @@ pub(super) fn decode_utf16_string(raw: &[u8]) -> String {
 pub(super) fn decode_utf16_clipboard_text(
     raw: &[u8],
     source_app: Option<String>,
+    capture_epoch: u64,
 ) -> Option<PlatformEvent> {
     let text = decode_utf16_string(raw);
     if text.trim().is_empty() {
@@ -43,6 +44,7 @@ pub(super) fn decode_utf16_clipboard_text(
         hash,
         text,
         source_app,
+        capture_epoch,
     })
 }
 
@@ -113,7 +115,8 @@ fn decode_ansi_path(part: &[u8]) -> Option<OsString> {
 
 fn hash_file_paths(paths: &[PathBuf]) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"files:\n");
+    // NUL cannot appear in CF_UNICODETEXT payloads, preventing cross-kind hash collisions.
+    hasher.update(b"files:\0");
     for (i, path) in paths.iter().enumerate() {
         if i > 0 {
             hasher.update(b"\n");
@@ -127,6 +130,7 @@ fn hash_file_paths(paths: &[PathBuf]) -> String {
 pub(super) fn decode_dropfiles_clipboard(
     raw: &[u8],
     source_app: Option<String>,
+    capture_epoch: u64,
 ) -> Option<PlatformEvent> {
     let paths = parse_dropfiles_payload(raw);
     if paths.is_empty() {
@@ -137,5 +141,6 @@ pub(super) fn decode_dropfiles_clipboard(
         hash,
         paths,
         source_app,
+        capture_epoch,
     })
 }

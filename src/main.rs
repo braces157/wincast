@@ -152,11 +152,12 @@ fn main() -> anyhow::Result<()> {
     wire_settings_callbacks(&app, &rt, &ui);
     window::wire_window_events(&app, &rt, &ui);
 
-    let msg_handle = MessageLoopHandle::start(move |evt| {
-        let _ = slint::invoke_from_event_loop(move || {
-            with_ui_ctx(|rt, ui, weak| handle_platform_event(rt, ui, weak, evt));
-        });
-    })?;
+    let msg_handle =
+        MessageLoopHandle::start_with_clear_epoch(rt.clip_tx.clear_epoch(), move |evt| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui_ctx(|rt, ui, weak| handle_platform_event(rt, ui, weak, evt));
+            });
+        })?;
     apply_initial_loop_settings(&initial_settings, &rt, &msg_handle);
     *rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg_handle);
 

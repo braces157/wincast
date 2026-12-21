@@ -443,7 +443,7 @@ fn choose_clipboard_format_priorities() {
 fn decodes_null_terminated_utf16_and_rejects_whitespace_only() {
     let wide: Vec<u16> = "hello\0ignored".encode_utf16().collect();
     let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
-    match decode_utf16_clipboard_text(&bytes, Some("Code".into())) {
+    match decode_utf16_clipboard_text(&bytes, Some("Code".into()), 0) {
         Some(PlatformEvent::ClipboardText {
             text, source_app, ..
         }) => {
@@ -452,13 +452,13 @@ fn decodes_null_terminated_utf16_and_rejects_whitespace_only() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
-    assert!(decode_utf16_clipboard_text(&[0, 0], None).is_none());
+    assert!(decode_utf16_clipboard_text(&[0, 0], None, 0).is_none());
 
     let ws: Vec<u8> = "  \t\r\n  \0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    assert!(decode_utf16_clipboard_text(&ws, None).is_none());
+    assert!(decode_utf16_clipboard_text(&ws, None, 0).is_none());
 }
 
 #[test]
@@ -475,11 +475,12 @@ fn decodes_utf16_and_ansi_dropfiles_and_skips_empty() {
     {
         wide_raw.extend_from_slice(&unit.to_le_bytes());
     }
-    match decode_dropfiles_clipboard(&wide_raw, Some("explorer".into())) {
+    match decode_dropfiles_clipboard(&wide_raw, Some("explorer".into()), 0) {
         Some(PlatformEvent::ClipboardFiles {
             hash,
             paths,
             source_app,
+            ..
         }) => {
             assert!(!hash.is_empty());
             assert_eq!(
@@ -503,7 +504,7 @@ fn decodes_utf16_and_ansi_dropfiles_and_skips_empty() {
     empty_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
     empty_raw[16..20].copy_from_slice(&1i32.to_le_bytes());
     empty_raw.extend_from_slice(&[0, 0]);
-    assert!(decode_dropfiles_clipboard(&empty_raw, None).is_none());
+    assert!(decode_dropfiles_clipboard(&empty_raw, None, 0).is_none());
 }
 
 #[test]
@@ -629,6 +630,7 @@ fn png_job() -> ClipboardImageJob {
     ClipboardImageJob::Png {
         bytes: vec![],
         source_app: None,
+        capture_epoch: 0,
     }
 }
 
@@ -761,4 +763,28 @@ fn dropfiles_preserves_unpaired_surrogates() {
         parse_dropfiles_payload(&raw),
         [PathBuf::from(OsString::from_wide(&units))]
     );
+}
+
+#[test]
+fn dropfiles_hash_cannot_collide_with_plain_text() {
+    let path = r"C:\folder\file.txt";
+    let raw_files = wide_dropfiles(path.encode_utf16().chain([0, 0]));
+    let raw_text: Vec<u8> = format!("files:\n{}", path.to_lowercase())
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let Some(PlatformEvent::ClipboardFiles {
+        hash: files_hash, ..
+    }) = decode_dropfiles_clipboard(&raw_files, None, 7)
+    else {
+        panic!("expected files event");
+    };
+    let Some(PlatformEvent::ClipboardText {
+        hash: text_hash, ..
+    }) = decode_utf16_clipboard_text(&raw_text, None, 7)
+    else {
+        panic!("expected text event");
+    };
+    assert_ne!(files_hash, text_hash);
 }

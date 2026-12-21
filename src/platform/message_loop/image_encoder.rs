@@ -2,17 +2,28 @@ use super::{PlatformEvent, wake_loop};
 use crate::platform::icons::dib_to_png;
 use anyhow::Result;
 use std::os::windows::io::OwnedHandle;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(super) enum ClipboardImageJob {
     Png {
         bytes: Vec<u8>,
         source_app: Option<String>,
+        capture_epoch: u64,
     },
     Dib {
         bytes: Vec<u8>,
         source_app: Option<String>,
+        capture_epoch: u64,
     },
+}
+
+impl ClipboardImageJob {
+    fn capture_epoch(&self) -> u64 {
+        match self {
+            Self::Png { capture_epoch, .. } | Self::Dib { capture_epoch, .. } => *capture_epoch,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -30,12 +41,12 @@ pub(super) struct ImageEncoder {
 }
 
 impl ImageEncoder {
-    pub(super) fn spawn(wake: Arc<OwnedHandle>) -> Result<Self> {
+    pub(super) fn spawn(wake: Arc<OwnedHandle>, clear_epoch: Arc<AtomicU64>) -> Result<Self> {
         let queue = Arc::new((Mutex::new(ImageEncodeQueue::default()), Condvar::new()));
         let thread_queue = Arc::clone(&queue);
         let join = std::thread::Builder::new()
             .name("wincast-clip-image".into())
-            .spawn(move || run_image_encoder(thread_queue, wake))?;
+            .spawn(move || run_image_encoder(thread_queue, wake, clear_epoch))?;
         Ok(Self {
             queue,
             join: Some(join),
@@ -97,7 +108,11 @@ impl Drop for ImageEncoder {
     }
 }
 
-fn run_image_encoder(queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>, wake: Arc<OwnedHandle>) {
+fn run_image_encoder(
+    queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
+    wake: Arc<OwnedHandle>,
+    clear_epoch: Arc<AtomicU64>,
+) {
     let (lock, cvar) = &*queue;
     loop {
         let (seq, job) = {
@@ -112,12 +127,18 @@ fn run_image_encoder(queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>, wake: Arc<O
                 queue_guard = cvar.wait(queue_guard).unwrap_or_else(|e| e.into_inner());
             }
         };
-        if !image_job_is_current(&queue, seq) {
+        let capture_epoch = job.capture_epoch();
+        if !image_job_is_current(&queue, seq)
+            || capture_epoch != clear_epoch.load(Ordering::Acquire)
+        {
             continue;
         }
         let Some(event) = encode_clipboard_image(job) else {
             continue;
         };
+        if capture_epoch != clear_epoch.load(Ordering::Acquire) {
+            continue;
+        }
         if complete_image(&queue, seq, event) {
             wake_loop(&wake);
         }
@@ -147,14 +168,22 @@ pub(super) fn image_job_is_current(
 }
 
 fn encode_clipboard_image(job: ClipboardImageJob) -> Option<PlatformEvent> {
-    let (png_bytes, width, height, source_app) = match job {
-        ClipboardImageJob::Png { bytes, source_app } => {
+    let (png_bytes, width, height, source_app, capture_epoch) = match job {
+        ClipboardImageJob::Png {
+            bytes,
+            source_app,
+            capture_epoch,
+        } => {
             let (width, height) = probe_png_dimensions(&bytes)?;
-            (bytes, width, height, source_app)
+            (bytes, width, height, source_app, capture_epoch)
         }
-        ClipboardImageJob::Dib { bytes, source_app } => {
+        ClipboardImageJob::Dib {
+            bytes,
+            source_app,
+            capture_epoch,
+        } => {
             let (png, width, height) = dib_to_png(&bytes)?;
-            (png, width, height, source_app)
+            (png, width, height, source_app, capture_epoch)
         }
     };
     let hash = blake3::hash(&png_bytes).to_hex().to_string();
@@ -164,6 +193,7 @@ fn encode_clipboard_image(job: ClipboardImageJob) -> Option<PlatformEvent> {
         width,
         height,
         source_app,
+        capture_epoch,
     })
 }
 

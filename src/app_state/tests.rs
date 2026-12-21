@@ -483,3 +483,37 @@ fn settings_lists_resolve_library_names_for_hotkeys_aliases_and_favorites() {
         );
     });
 }
+
+#[test]
+fn stale_capture_epoch_event_is_dropped_after_clear() {
+    with_window(|rt, ui, win| {
+        let before_clear_epoch = rt
+            .clip_tx
+            .clear_epoch()
+            .load(std::sync::atomic::Ordering::Acquire);
+        rt.clip_tx.clear(&rt.storage, false).unwrap();
+
+        let weak = win.as_weak();
+        super::handle_platform_event(
+            rt,
+            ui,
+            &weak,
+            crate::platform::message_loop::PlatformEvent::ClipboardText {
+                hash: "late-hash".into(),
+                text: "late-capture".into(),
+                source_app: Some("notepad".into()),
+                capture_epoch: before_clear_epoch,
+            },
+        );
+        // Drain persist worker by performing a quick sync check via storage after sleep/barrier.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            rt.storage
+                .lock()
+                .unwrap()
+                .list_clipboard(10)
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
