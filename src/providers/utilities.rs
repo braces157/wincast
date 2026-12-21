@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,17 +17,26 @@ use crate::providers::Provider;
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-pub struct UtilitiesProvider;
+const SECRET_CAPACITY: usize = 16;
+
+#[derive(Default)]
+pub struct UtilitiesProvider {
+    secrets: Mutex<VecDeque<(String, String)>>,
+}
 
 impl UtilitiesProvider {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
-}
 
-impl Default for UtilitiesProvider {
-    fn default() -> Self {
-        Self::new()
+    fn remember_password(&self, password: &str) -> String {
+        let id = format!("util:secret:{}", generate_uuid_v4());
+        let mut secrets = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+        if secrets.len() == SECRET_CAPACITY {
+            secrets.pop_front();
+        }
+        secrets.push_back((id.clone(), password.to_owned()));
+        id
     }
 }
 
@@ -165,7 +176,7 @@ impl Provider for UtilitiesProvider {
         if let Some(len) = parse_password_query(&lower) {
             let pwd = generate_password(len);
             results.push(ResultItem {
-                id: format!("util:copy:{pwd}"),
+                id: self.remember_password(&pwd),
                 provider_id: self.id(),
                 title: pwd,
                 subtitle: format!("Strong {len}-char password · Enter to copy"),
@@ -271,6 +282,24 @@ impl Provider for UtilitiesProvider {
                     Ok(ExecOutcome::Hide)
                 }
             };
+        }
+        if item_id.starts_with("util:secret:") {
+            let text = self
+                .secrets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(id, _)| id == item_id)
+                .map(|(_, password)| password.clone())
+                .ok_or_else(|| anyhow!("Password expired. Generate a new one."))?;
+            return Ok(if action_id == "paste" {
+                ExecOutcome::PasteText(text)
+            } else {
+                ExecOutcome::CopyAndToast {
+                    text,
+                    toast: "Copied password".into(),
+                }
+            });
         }
         if let Some(val) = item_id.strip_prefix("util:copy:") {
             if action_id == "copy_rgb"
@@ -573,5 +602,37 @@ mod tests {
             parse_unix_timestamp_input("1700000000").as_deref(),
             Some("2023-11-14 22:13:20 UTC")
         );
+    }
+
+    #[test]
+    fn password_ids_are_opaque_bounded_and_resolve_the_selected_secret() {
+        use crate::core::storage::Storage;
+        use std::sync::Arc;
+        let provider = UtilitiesProvider::new();
+        let ctx = QueryContext {
+            query: "pw 32".into(),
+            raw_query: "pw 32".into(),
+            mode: ViewMode::Root,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: Default::default(),
+        };
+        let env = ExecEnv::new(
+            0,
+            Arc::new(Mutex::new(Storage::open_in_memory().unwrap())),
+            std::env::temp_dir(),
+        );
+        let item = provider.query(&ctx).remove(0);
+        assert!(item.id.starts_with("util:secret:"));
+        assert!(!item.id.contains(&item.title));
+        for _ in 1..SECRET_CAPACITY {
+            assert_ne!(provider.query(&ctx)[0].id, item.id);
+        }
+        assert!(matches!(provider.execute(&item.id, "copy", &env).unwrap(),
+            ExecOutcome::CopyAndToast { text, toast } if text == item.title && !toast.contains(&text)));
+        assert!(matches!(provider.execute(&item.id, "paste", &env).unwrap(),
+            ExecOutcome::PasteText(text) if text == item.title));
+        provider.query(&ctx);
+        assert!(provider.execute(&item.id, "copy", &env).is_err());
     }
 }
