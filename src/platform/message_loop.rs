@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::platform::icons::{dib_to_png, dibv5_to_png};
+use crate::platform::icons::dib_to_png;
 use crate::platform::window_host::system_uses_dark_mode;
 
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
@@ -522,6 +522,12 @@ pub struct MessageLoopHandle {
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+fn wake_loop(wake: &OwnedHandle) {
+    if let Err(err) = unsafe { SetEvent(HANDLE(wake.as_raw_handle())) } {
+        eprintln!("Win32 wake failed, relying on bounded wait: {err}");
+    }
+}
+
 impl MessageLoopHandle {
     pub fn start(on_event: impl Fn(PlatformEvent) + Send + Sync + 'static) -> Result<Self> {
         let on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync> = Arc::new(on_event);
@@ -530,7 +536,7 @@ impl MessageLoopHandle {
         let event = unsafe { CreateEventW(None, false, false, None)? };
         // SAFETY: CreateEventW returned a fresh handle and transfers ownership to us.
         let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
-        let image_encoder = ImageEncoder::spawn(Arc::clone(&on_event))?;
+        let image_encoder = ImageEncoder::spawn(Arc::clone(&wake))?;
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
         let th_commands = Arc::clone(&commands);
         let th_wake = Arc::clone(&wake);
@@ -558,9 +564,7 @@ impl MessageLoopHandle {
 
     pub fn send(&self, cmd: LoopCommand) {
         self.commands.push(cmd);
-        if let Err(err) = unsafe { SetEvent(HANDLE(self.wake.as_raw_handle())) } {
-            eprintln!("Win32 wake failed, relying on bounded wait: {err}");
-        }
+        wake_loop(&self.wake);
     }
 
     pub fn shutdown(&self) {
@@ -675,10 +679,6 @@ enum ClipboardImageJob {
         bytes: Vec<u8>,
         source_app: Option<String>,
     },
-    DibV5 {
-        bytes: Vec<u8>,
-        source_app: Option<String>,
-    },
     Dib {
         bytes: Vec<u8>,
         source_app: Option<String>,
@@ -688,6 +688,7 @@ enum ClipboardImageJob {
 #[derive(Default)]
 struct ImageEncodeQueue {
     pending: Option<(u32, ClipboardImageJob)>,
+    completed: Option<PlatformEvent>,
     latest_seq: u32,
     next_seq: u32,
     shutdown: bool,
@@ -699,20 +700,12 @@ struct ImageEncoder {
 }
 
 impl ImageEncoder {
-    fn spawn(on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>) -> Result<Self> {
-        let queue = Arc::new((
-            Mutex::new(ImageEncodeQueue {
-                pending: None,
-                latest_seq: 0,
-                next_seq: 0,
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
+    fn spawn(wake: Arc<OwnedHandle>) -> Result<Self> {
+        let queue = Arc::new((Mutex::new(ImageEncodeQueue::default()), Condvar::new()));
         let thread_queue = Arc::clone(&queue);
         let join = std::thread::Builder::new()
             .name("wincast-clip-image".into())
-            .spawn(move || run_image_encoder(thread_queue, on_event))?;
+            .spawn(move || run_image_encoder(thread_queue, wake))?;
         Ok(Self {
             queue,
             join: Some(join),
@@ -731,9 +724,26 @@ impl ImageEncoder {
         }
         let seq = queue.next_seq;
         queue.latest_seq = seq;
+        queue.completed = None;
         queue.pending = Some((seq, job));
         drop(queue);
         cvar.notify_one();
+    }
+
+    fn cancel(&self) {
+        let mut queue = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        queue.latest_seq = 0;
+        queue.pending = None;
+        queue.completed = None;
+    }
+
+    fn take_completed(&self) -> Option<PlatformEvent> {
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .completed
+            .take()
     }
 
     fn shutdown(&mut self) {
@@ -741,6 +751,7 @@ impl ImageEncoder {
         {
             let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
             queue.shutdown = true;
+            queue.completed = None;
             queue.pending = None;
         }
         cvar.notify_all();
@@ -756,10 +767,7 @@ impl Drop for ImageEncoder {
     }
 }
 
-fn run_image_encoder(
-    queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
-    on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
-) {
+fn run_image_encoder(queue: Arc<(Mutex<ImageEncodeQueue>, Condvar)>, wake: Arc<OwnedHandle>) {
     let (lock, cvar) = &*queue;
     loop {
         let (seq, job) = {
@@ -780,11 +788,23 @@ fn run_image_encoder(
         let Some(event) = encode_clipboard_image(job) else {
             continue;
         };
-        if !image_job_is_current(&queue, seq) {
-            continue;
+        if complete_image(&queue, seq, event) {
+            wake_loop(&wake);
         }
-        on_event(event);
     }
+}
+
+fn complete_image(
+    queue: &Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
+    seq: u32,
+    event: PlatformEvent,
+) -> bool {
+    let mut queue = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.shutdown || queue.latest_seq != seq {
+        return false;
+    }
+    queue.completed = Some(event);
+    true
 }
 
 fn image_job_is_current(queue: &Arc<(Mutex<ImageEncodeQueue>, Condvar)>, seq: u32) -> bool {
@@ -801,17 +821,6 @@ fn encode_clipboard_image(job: ClipboardImageJob) -> Option<PlatformEvent> {
             Some(PlatformEvent::ClipboardImage {
                 hash,
                 png_bytes: bytes,
-                width,
-                height,
-                source_app,
-            })
-        }
-        ClipboardImageJob::DibV5 { bytes, source_app } => {
-            let (png_bytes, width, height) = dibv5_to_png(&bytes)?;
-            let hash = blake3::hash(&png_bytes).to_hex().to_string();
-            Some(PlatformEvent::ClipboardImage {
-                hash,
-                png_bytes,
                 width,
                 height,
                 source_app,
@@ -1056,6 +1065,12 @@ fn run_loop(
         }
         if result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT {
             handle_commands(hwnd, &state, &mut bindings, commands.take());
+            // Deliver on this thread so pause and callbacks are serialized.
+            if !commands.stopped.load(Ordering::Acquire)
+                && let Some(event) = state.image_encoder.take_completed()
+            {
+                (state.on_event)(event);
+            }
         }
         let mut msg = MSG::default();
         if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1366,6 +1381,7 @@ fn handle_commands(
                 monitor.paused = paused;
                 state.monitor.set(monitor);
                 if paused {
+                    state.image_encoder.cancel();
                     let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
                 }
             }
@@ -1389,10 +1405,6 @@ enum RawClipboardData {
         source_app: Option<String>,
     },
     Png {
-        bytes: Vec<u8>,
-        source_app: Option<String>,
-    },
-    DibV5 {
         bytes: Vec<u8>,
         source_app: Option<String>,
     },
@@ -1571,7 +1583,7 @@ fn snapshot_clipboard(
         Some(ClipboardFormatChoice::DibV5) => {
             if let Some(bytes) = read_clipboard_bytes(CF_DIBV5.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
             {
-                return Ok(Some(RawClipboardData::DibV5 { bytes, source_app }));
+                return Ok(Some(RawClipboardData::Dib { bytes, source_app }));
             }
             if has_dib
                 && let Some(bytes) =
@@ -1608,9 +1620,6 @@ fn dispatch_clipboard_data(
         }
         RawClipboardData::Png { bytes, source_app } => {
             image_encoder.submit(ClipboardImageJob::Png { bytes, source_app });
-        }
-        RawClipboardData::DibV5 { bytes, source_app } => {
-            image_encoder.submit(ClipboardImageJob::DibV5 { bytes, source_app });
         }
         RawClipboardData::Dib { bytes, source_app } => {
             image_encoder.submit(ClipboardImageJob::Dib { bytes, source_app });
@@ -2559,5 +2568,22 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn pause_discards_pending_in_flight_and_completed_images() {
+        let encoder = idle_encoder();
+        encoder.submit(png_job());
+        encoder.cancel();
+        assert!(encoder.queue.0.lock().unwrap().pending.is_none());
+        assert!(!complete_image(&encoder.queue, 1, PlatformEvent::TrayOpen));
+        encoder.submit(png_job());
+        assert!(complete_image(&encoder.queue, 2, PlatformEvent::TrayOpen));
+        encoder.cancel();
+        assert!(encoder.take_completed().is_none());
+        encoder.submit(png_job());
+        assert!(!complete_image(&encoder.queue, 1, PlatformEvent::TrayOpen));
+        assert!(complete_image(&encoder.queue, 3, PlatformEvent::TrayOpen));
+        assert!(encoder.take_completed().is_some());
     }
 }
