@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use super::{AiBackend, AiStreamEvent};
+use crate::extensions::bounded_line::{BoundedLine, read_bounded_line};
 
 const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
 const MAX_STREAM_RESPONSE_BYTES: usize = 512 * 1024;
@@ -30,8 +31,11 @@ pub(super) fn read_stream(
 ) -> Result<()> {
     let mut total_bytes = 0;
     while !cancel.load(Ordering::SeqCst) {
-        let (line, bytes) = read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES)?
-            .context("AI stream ended before completion")?;
+        let (line, bytes) = match read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES)? {
+            BoundedLine::Eof => bail!("AI stream ended before completion"),
+            BoundedLine::TooLong => bail!("AI stream line exceeded {MAX_STREAM_LINE_BYTES} bytes"),
+            BoundedLine::Line { bytes, wire_len } => (String::from_utf8(bytes)?, wire_len),
+        };
         if cancel.load(Ordering::SeqCst) {
             break;
         }
@@ -50,44 +54,6 @@ pub(super) fn read_stream(
         }
     }
     Ok(())
-}
-
-fn read_bounded_line(
-    reader: &mut impl BufRead,
-    max_bytes: usize,
-) -> std::io::Result<Option<(String, usize)>> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut bytes = 0;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if bytes == 0 {
-                return Ok(None);
-            }
-            break;
-        }
-        let newline = available.iter().position(|&b| b == b'\n');
-        let content_len = newline.unwrap_or(available.len());
-        if buf.len() + content_len > max_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("AI stream line exceeded {max_bytes} bytes"),
-            ));
-        }
-        buf.extend_from_slice(&available[..content_len]);
-        let consumed = newline.map_or(available.len(), |pos| pos + 1);
-        bytes += consumed;
-        reader.consume(consumed);
-        if newline.is_some() {
-            break;
-        }
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    let text = String::from_utf8(buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(Some((text, bytes)))
 }
 
 #[derive(Default)]

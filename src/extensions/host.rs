@@ -85,17 +85,12 @@ impl WorkerProcess {
             let mut reader = BufReader::new(stdout);
             loop {
                 match read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES) {
-                    Ok(BoundedLine::Line(text)) => {
-                        if tx.send(WorkerOutput::Line(text)).is_err() {
-                            break;
+                    Ok(WorkerOutput::Eof) | Err(_) => break,
+                    Ok(output) => {
+                        if tx.send(output).is_err() {
+                            return;
                         }
                     }
-                    Ok(BoundedLine::TooLong) => {
-                        if tx.send(WorkerOutput::LineTooLong).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(BoundedLine::Eof) | Err(_) => break,
                 }
             }
             let _ = tx.send(WorkerOutput::Eof);
@@ -114,50 +109,18 @@ impl WorkerProcess {
     }
 }
 
-enum BoundedLine {
-    Line(String),
-    TooLong,
-    Eof,
-}
-
-fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<BoundedLine> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut saw_data = false;
-    let mut too_long = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if !saw_data {
-                return Ok(BoundedLine::Eof);
-            }
-            break;
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<WorkerOutput> {
+    use super::bounded_line::{self, BoundedLine};
+    Ok(match bounded_line::read_bounded_line(reader, max_bytes)? {
+        BoundedLine::Line { bytes, .. } => {
+            WorkerOutput::Line(String::from_utf8_lossy(&bytes).into_owned())
         }
-        saw_data = true;
-        let newline = available.iter().position(|&b| b == b'\n');
-        let content_len = newline.unwrap_or(available.len());
-        if !too_long {
-            if buf.len() + content_len > max_bytes {
-                too_long = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(&available[..content_len]);
-            }
+        BoundedLine::TooLong => {
+            reader.skip_until(b'\n')?;
+            WorkerOutput::LineTooLong
         }
-        let consumed = newline.map_or(available.len(), |pos| pos + 1);
-        reader.consume(consumed);
-        if newline.is_some() {
-            break;
-        }
-    }
-    if too_long {
-        return Ok(BoundedLine::TooLong);
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    Ok(BoundedLine::Line(
-        String::from_utf8_lossy(&buf).into_owned(),
-    ))
+        BoundedLine::Eof => WorkerOutput::Eof,
+    })
 }
 
 type Worker = Arc<Mutex<WorkerProcess>>;
@@ -449,14 +412,14 @@ mod tests {
         let mut input = BufReader::with_capacity(2, &b"12345\nok\r\n"[..]);
         assert!(matches!(
             read_bounded_line(&mut input, 4).unwrap(),
-            BoundedLine::TooLong
+            WorkerOutput::LineTooLong
         ));
         assert!(
-            matches!(read_bounded_line(&mut input, 4).unwrap(), BoundedLine::Line(s) if s == "ok")
+            matches!(read_bounded_line(&mut input, 4).unwrap(), WorkerOutput::Line(s) if s == "ok")
         );
         assert!(matches!(
             read_bounded_line(&mut input, 4).unwrap(),
-            BoundedLine::Eof
+            WorkerOutput::Eof
         ));
     }
 
