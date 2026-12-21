@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::snapshot::set_instance_counts;
-use super::terminate::{collect_followup_seeds, count_surviving_targets, kill_group_with};
+use super::terminate::{
+    collect_followup_seeds, count_surviving_targets, kill_group_with, kill_single_with,
+};
 use super::win32::{TerminateOutcome, current_pid, terminate_pid};
 use super::*;
 
@@ -643,4 +645,34 @@ fn end_to_end_grouped_app_kill_terminates_isolated_multi_instance_fixtures() {
 
     assert!(!p1.wait().expect("wait p1").success());
     assert!(!p2.wait().expect("wait p2").success());
+}
+
+#[test]
+fn single_tree_kill_catches_late_spawned_descendant_without_name_grouping() {
+    let first = vec![
+        mk_proc(100, 1, "worker.exe", None, Some(500), 1024, None),
+        mk_proc(200, 1, "worker.exe", None, Some(501), 1024, None),
+    ];
+    let second = vec![
+        mk_proc(101, 100, "helper.exe", None, Some(510), 512, None),
+        mk_proc(200, 1, "worker.exe", None, Some(501), 1024, None),
+    ];
+    let mut snaps = vec![first, second].into_iter();
+    let mut killed = Vec::new();
+    let outcome = kill_single_with(
+        100,
+        Some(500),
+        "worker.exe",
+        true,
+        || Ok(snaps.next().unwrap_or_default()),
+        |pid, _ct, _wait| {
+            killed.push(pid);
+            TerminateOutcome::Terminated
+        },
+    )
+    .unwrap();
+    assert_eq!(killed, vec![100, 101]);
+    assert!(
+        matches!(outcome, ExecOutcome::RefreshAndToast(ref msg) if msg.contains("2 processes"))
+    );
 }
