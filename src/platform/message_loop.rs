@@ -23,10 +23,10 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
-    VIRTUAL_KEY, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SPACE,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
     SetWindowsHookExW, SetWindowLongPtrW, TranslateMessage, UnhookWindowsHookEx, WINDOW_EX_STYLE,
     WINDOW_STYLE,
-    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, WH_KEYBOARD_LL,
+    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, WH_KEYBOARD_LL,
     WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -77,7 +77,11 @@ static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 const HOTKEY_MODIFIER_MASK: u32 =
     MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
 const HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(120);
-const WIN_TAP_MAX_DURATION: Duration = Duration::from_millis(500);
+// Unassigned VK used to cancel Windows Start menu activation on bare Win-up
+// without triggering application menu bars.
+const WIN_START_MASK_VK: u16 = 0xE8;
+// Distinct from 0 and MotionWM's MASK_TAG / RELEASE_TAG so hooks ignore only their own injections.
+const WINCAST_INJECTED_TAG: usize = 0x5749_4E43;
 
 struct LowLevelHotkeyState {
     hwnd: HWND,
@@ -89,9 +93,21 @@ struct LowLevelHotkeyState {
 
 struct WinTapState {
     vk: u32,
-    started_at: Instant,
     interrupted: bool,
-    replayed_down: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HookAction {
+    Pass,
+    BareWinTap {
+        hwnd: HWND,
+        vk: u32,
+        should_deliver: bool,
+    },
+    PostFallbacks {
+        hwnd: HWND,
+        ids: Vec<i32>,
+    },
 }
 
 thread_local! {
@@ -121,22 +137,40 @@ fn is_win_vk(vk: u32) -> bool {
     vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0)
 }
 
-fn inject_win_key(vk: u32, keyup: bool) {
-    let input = INPUT {
+fn is_key_physically_down(vk: u32) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+fn build_start_menu_mask_inputs(vk: u32) -> [INPUT; 3] {
+    let key = |w_vk: u16, w_scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk as u16),
-                dwFlags: if keyup { KEYEVENTF_KEYUP } else { Default::default() },
-                ..Default::default()
+                wVk: VIRTUAL_KEY(w_vk),
+                wScan: w_scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: WINCAST_INJECTED_TAG,
             },
         },
     };
-    // SAFETY: `input` is a fully initialized keyboard input record and the slice remains
-    // alive for the duration of the synchronous SendInput call.
-    unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    let win_vk = vk as u16;
+    [
+        key(WIN_START_MASK_VK, 0, KEYBD_EVENT_FLAGS(0)),
+        key(WIN_START_MASK_VK, 0, KEYEVENTF_KEYUP),
+        key(win_vk, win_vk, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ]
+}
+
+fn send_start_menu_mask(vk: u32) -> bool {
+    let inputs = build_start_menu_mask_inputs(vk);
+    // SAFETY: `inputs` is a fully initialized keyboard input batch alive for the synchronous call.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
+    if sent == 1 {
+        // Mask key-down went through without its release; release it so no key remains stuck.
+        let _ = unsafe { SendInput(&inputs[1..2], size_of::<INPUT>() as i32) };
     }
+    sent == inputs.len()
 }
 
 fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) -> bool {
@@ -155,112 +189,217 @@ fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) 
         && (required & MOD_WIN.0 != 0) == win_down
 }
 
+impl LowLevelHotkeyState {
+    fn match_fallback_hotkeys(&mut self, vk: u32, flags: u32, now: Instant) -> HookAction {
+        if !self.held_vks.insert(vk) {
+            return HookAction::Pass;
+        }
+
+        let mut ids = Vec::new();
+        for (&id, &(mods, bound_vk)) in &self.bindings {
+            if bound_vk != vk || !fallback_modifiers_match(mods, flags, &self.held_vks) {
+                continue;
+            }
+            let recent = self
+                .last_delivery
+                .get(&id)
+                .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
+            if recent {
+                continue;
+            }
+            self.last_delivery.insert(id, now);
+            ids.push(id);
+        }
+
+        if ids.is_empty() {
+            HookAction::Pass
+        } else {
+            HookAction::PostFallbacks {
+                hwnd: self.hwnd,
+                ids,
+            }
+        }
+    }
+
+    fn process_key_event(
+        &mut self,
+        vk: u32,
+        flags: u32,
+        extra: usize,
+        is_down: bool,
+        now: Instant,
+        is_physically_down: impl Fn(u32) -> bool,
+    ) -> HookAction {
+        let injected = (flags & LLKHF_INJECTED.0) != 0;
+        if injected {
+            if extra == WINCAST_INJECTED_TAG {
+                return HookAction::Pass;
+            }
+            if !is_down {
+                self.held_vks.remove(&vk);
+                if is_win_vk(vk) && self.win_tap.as_ref().is_some_and(|tap| tap.vk == vk) {
+                    self.win_tap = None;
+                } else if let Some(tap) = self.win_tap.as_mut() {
+                    tap.interrupted = true;
+                }
+                return HookAction::Pass;
+            }
+            if let Some(tap) = self.win_tap.as_mut() {
+                tap.interrupted = true;
+            }
+            return self.match_fallback_hotkeys(vk, flags, now);
+        }
+
+        if !is_down {
+            self.held_vks.remove(&vk);
+            if is_win_vk(vk) {
+                if self.win_tap.as_ref().is_some_and(|tap| tap.vk == vk) {
+                    let tap = self.win_tap.take().expect("win tap state was checked");
+                    if !tap.interrupted {
+                        let recent = self
+                            .last_delivery
+                            .get(&WIN_TAP_HOTKEY_ID)
+                            .is_some_and(|at| {
+                                now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW
+                            });
+                        return HookAction::BareWinTap {
+                            hwnd: self.hwnd,
+                            vk: tap.vk,
+                            should_deliver: !recent,
+                        };
+                    }
+                } else if let Some(tap) = self.win_tap.as_mut() {
+                    tap.interrupted = true;
+                }
+            } else if let Some(tap) = self.win_tap.as_mut() {
+                tap.interrupted = true;
+            }
+            return HookAction::Pass;
+        }
+
+        if is_win_vk(vk) {
+            self.held_vks.retain(|&held_vk| is_physically_down(held_vk));
+            if self
+                .win_tap
+                .as_ref()
+                .is_some_and(|tap| !self.held_vks.contains(&tap.vk))
+            {
+                self.win_tap = None;
+            }
+            if let Some(tap) = self.win_tap.as_mut() {
+                if tap.vk != vk {
+                    tap.interrupted = true;
+                }
+            } else if !self.held_vks.contains(&vk) {
+                let other_held = self.held_vks.iter().any(|&held_vk| held_vk != vk);
+                self.win_tap = Some(WinTapState {
+                    vk,
+                    interrupted: other_held,
+                });
+            }
+        } else if let Some(tap) = self.win_tap.as_mut() {
+            tap.interrupted = true;
+        }
+
+        self.match_fallback_hotkeys(vk, flags, now)
+    }
+}
+
+fn event_for_native_hotkey(id: i32) -> PlatformEvent {
+    if id == DEFAULT_TOGGLE_HOTKEY_ID {
+        PlatformEvent::ToggleLauncher
+    } else {
+        PlatformEvent::HotkeyTriggered { id }
+    }
+}
+
+fn event_for_fallback_hotkey(id: i32) -> PlatformEvent {
+    if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
+        PlatformEvent::ToggleLauncher
+    } else {
+        PlatformEvent::HotkeyTriggered { id }
+    }
+}
+
 unsafe extern "system" fn low_level_hotkey_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let mut suppress_current = false;
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let msg = wparam.0 as u32;
-        if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
-            LOW_LEVEL_HOTKEY_STATE.with(|slot| {
-                if let Ok(mut guard) = slot.try_borrow_mut()
-                    && let Some(state) = guard.as_mut()
-                {
-                    if is_win_vk(kb.vkCode) && state.win_tap.as_ref().is_some_and(|tap| tap.vk == kb.vkCode) {
-                        let tap = state.win_tap.take().expect("win tap state was checked");
-                        state.held_vks.remove(&kb.vkCode);
-                        if tap.interrupted {
-                            if tap.replayed_down {
-                                inject_win_key(kb.vkCode, true);
-                            }
-                        } else if tap.started_at.elapsed() <= WIN_TAP_MAX_DURATION
-                            && state.bindings.contains_key(&WIN_TAP_HOTKEY_ID)
-                        {
-                            let now = Instant::now();
-                            let recent = state
-                                .last_delivery
-                                .get(&WIN_TAP_HOTKEY_ID)
-                                .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
-                            if !recent {
-                                state.last_delivery.insert(WIN_TAP_HOTKEY_ID, now);
-                                let _ = unsafe {
-                                    PostMessageW(
-                                        Some(state.hwnd),
-                                        WM_APP_HOTKEY_FALLBACK,
-                                        WPARAM(WIN_TAP_HOTKEY_ID as usize),
-                                        LPARAM(0),
-                                    )
-                                };
-                            }
-                        }
-                        suppress_current = true;
-                    } else {
-                        state.held_vks.remove(&kb.vkCode);
-                    }
-                }
-            });
-        } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            LOW_LEVEL_HOTKEY_STATE.with(|slot| {
-                let Ok(mut guard) = slot.try_borrow_mut() else { return };
-                let Some(state) = guard.as_mut() else { return };
-                if is_win_vk(kb.vkCode)
-                    && state.bindings.contains_key(&WIN_TAP_HOTKEY_ID)
-                    && state.held_vks.insert(kb.vkCode)
-                {
-                    state.win_tap = Some(WinTapState {
-                        vk: kb.vkCode,
-                        started_at: Instant::now(),
-                        interrupted: false,
-                        replayed_down: false,
-                    });
-                    suppress_current = true;
-                    return;
-                }
-                if let Some(tap) = state.win_tap.as_mut()
-                    && kb.vkCode != tap.vk
-                {
-                    tap.interrupted = true;
-                    if !tap.replayed_down {
-                        inject_win_key(tap.vk, false);
-                        tap.replayed_down = true;
-                    }
-                }
-                if !state.held_vks.insert(kb.vkCode) {
-                    return;
-                }
-                let now = Instant::now();
-                let matches: Vec<i32> = state
-                    .bindings
-                    .iter()
-                    .filter_map(|(&id, &(mods, vk))| {
-                        (vk == kb.vkCode
-                            && fallback_modifiers_match(mods, kb.flags.0, &state.held_vks))
-                            .then_some(id)
-                    })
-                    .collect();
-                for id in matches {
-                    let recent = state
-                        .last_delivery
-                        .get(&id)
-                        .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
-                    if recent {
-                        continue;
-                    }
-                    state.last_delivery.insert(id, now);
-                    // SAFETY: The message window belongs to this process and is alive while the hook is installed.
-                    let _ = unsafe {
-                        PostMessageW(Some(state.hwnd), WM_APP_HOTKEY_FALLBACK, WPARAM(id as usize), LPARAM(0))
-                    };
-                }
-            });
+        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 && kb.dwExtraInfo == WINCAST_INJECTED_TAG {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-    }
-    if suppress_current {
-        return LRESULT(1);
+        let msg = wparam.0 as u32;
+        let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        if is_down || is_up {
+            let now = Instant::now();
+            let action = LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return HookAction::Pass;
+                };
+                let Some(state) = guard.as_mut() else {
+                    return HookAction::Pass;
+                };
+                state.process_key_event(
+                    kb.vkCode,
+                    kb.flags.0,
+                    kb.dwExtraInfo,
+                    is_down,
+                    now,
+                    is_key_physically_down,
+                )
+            });
+
+            match action {
+                HookAction::Pass => {}
+                HookAction::BareWinTap {
+                    hwnd,
+                    vk,
+                    should_deliver,
+                } => {
+                    // Send the Start-menu mask and replacement Win-up outside the RefCell borrow
+                    // so reentrant hook invocations for our tagged SendInput batch never contend.
+                    if send_start_menu_mask(vk) {
+                        if should_deliver {
+                            LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+                                if let Ok(mut guard) = slot.try_borrow_mut()
+                                    && let Some(state) = guard.as_mut()
+                                {
+                                    state.last_delivery.insert(WIN_TAP_HOTKEY_ID, now);
+                                }
+                            });
+                            // SAFETY: The message window belongs to this process and is alive while the hook is installed.
+                            let _ = unsafe {
+                                PostMessageW(
+                                    Some(hwnd),
+                                    WM_APP_HOTKEY_FALLBACK,
+                                    WPARAM(WIN_TAP_HOTKEY_ID as usize),
+                                    LPARAM(0),
+                                )
+                            };
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                HookAction::PostFallbacks { hwnd, ids } => {
+                    for id in ids {
+                        // SAFETY: The message window belongs to this process and is alive while the hook is installed.
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(hwnd),
+                                WM_APP_HOTKEY_FALLBACK,
+                                WPARAM(id as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                }
+            }
+        }
     }
     // SAFETY: Preserve the system-wide keyboard hook chain.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -809,17 +948,6 @@ fn run_loop(
             .registered_hotkeys
             .insert(DEFAULT_TOGGLE_HOTKEY_ID, (default_mods, default_vk));
     }
-    let win_tap_mods = MOD_NOREPEAT.0;
-    let win_tap_vk = u32::from(VK_F24.0);
-    if unsafe {
-        RegisterHotKey(Some(hwnd), WIN_TAP_HOTKEY_ID, MOD_NOREPEAT, win_tap_vk)
-    }
-    .is_ok()
-    {
-        state
-            .registered_hotkeys
-            .insert(WIN_TAP_HOTKEY_ID, (win_tap_mods, win_tap_vk));
-    }
     let low_level_hotkey_hook = {
         LOW_LEVEL_HOTKEY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(LowLevelHotkeyState {
@@ -989,23 +1117,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let id = wparam.0 as i32;
                 if accept_native_hotkey(id) {
                     let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
-                    let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
-                        PlatformEvent::ToggleLauncher
-                    } else {
-                        PlatformEvent::HotkeyTriggered { id }
-                    };
-                    (state.on_event)(ev);
+                    (state.on_event)(event_for_native_hotkey(id));
                 }
             }
             WM_APP_HOTKEY_FALLBACK => {
                 let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
                 let id = wparam.0 as i32;
-                let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
-                    PlatformEvent::ToggleLauncher
-                } else {
-                    PlatformEvent::HotkeyTriggered { id }
-                };
-                (state.on_event)(ev);
+                (state.on_event)(event_for_fallback_hotkey(id));
             }
             WM_CLIPBOARDUPDATE => {
                 if !state.clipboard_paused {
@@ -1609,6 +1727,247 @@ mod tests {
             MOD_ALT.0 | MOD_SHIFT.0,
             LLKHF_ALTDOWN.0,
             &held,
+        ));
+        let win_held = HashSet::from([u32::from(VK_LWIN.0), u32::from(VK_LSHIFT.0)]);
+        assert!(fallback_modifiers_match(
+            MOD_WIN.0 | MOD_SHIFT.0,
+            0,
+            &win_held,
+        ));
+        assert!(!fallback_modifiers_match(MOD_SHIFT.0, 0, &win_held));
+    }
+
+    #[test]
+    fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
+        let hwnd = HWND(1234 as *mut c_void);
+        let mut state = LowLevelHotkeyState {
+            hwnd,
+            bindings: HashMap::new(),
+            held_vks: HashSet::new(),
+            last_delivery: HashMap::new(),
+            win_tap: None,
+        };
+        let t0 = Instant::now();
+        let lwin = u32::from(VK_LWIN.0);
+        let rwin = u32::from(VK_RWIN.0);
+        let key_h = u32::from(b'H');
+
+        // Bare LWin tap: down passes through, up returns BareWinTap.
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t0, |_| false),
+            HookAction::Pass
+        );
+        assert!(state.held_vks.contains(&lwin));
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t0 + Duration::from_millis(80), |_| false),
+            HookAction::BareWinTap {
+                hwnd,
+                vk: lwin,
+                should_deliver: true,
+            }
+        );
+        assert!(!state.held_vks.contains(&lwin));
+
+        // Rapid second tap inside dedup window still masks Start menu, suppresses duplicate delivery.
+        state.last_delivery.insert(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
+        assert_eq!(
+            state.process_key_event(rwin, 0, 0, true, t0 + Duration::from_millis(120), |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(rwin, 0, 0, false, t0 + Duration::from_millis(150), |_| false),
+            HookAction::BareWinTap {
+                hwnd,
+                vk: rwin,
+                should_deliver: false,
+            }
+        );
+
+        // Win+H chord: Win down passes, H down/up interrupts, Win up passes.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t1, |_| false), HookAction::Pass);
+        assert_eq!(state.process_key_event(key_h, 0, 0, true, t1, |_| true), HookAction::Pass);
+        assert_eq!(state.process_key_event(key_h, 0, 0, false, t1, |_| true), HookAction::Pass);
+        assert_eq!(state.process_key_event(lwin, 0, 0, false, t1, |_| false), HookAction::Pass);
+    }
+
+    #[test]
+    fn win_tap_handles_injected_events_and_stale_held_keys() {
+        let hwnd = HWND(5678 as *mut c_void);
+        let mut state = LowLevelHotkeyState {
+            hwnd,
+            bindings: HashMap::new(),
+            held_vks: HashSet::new(),
+            last_delivery: HashMap::new(),
+            win_tap: None,
+        };
+        let t0 = Instant::now();
+        let lwin = u32::from(VK_LWIN.0);
+        let lctrl = u32::from(VK_LCONTROL.0);
+
+        // Own tagged injected events do not disturb an active tap.
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t0, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(
+                u32::from(WIN_START_MASK_VK),
+                LLKHF_INJECTED.0,
+                WINCAST_INJECTED_TAG,
+                true,
+                t0,
+                |_| false
+            ),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t0 + Duration::from_millis(50), |_| false),
+            HookAction::BareWinTap {
+                hwnd,
+                vk: lwin,
+                should_deliver: true,
+            }
+        );
+
+        // Foreign injected event (e.g. MotionWM StartMask::Chord above Wincast) interrupts tap.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t1, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(0xE8, LLKHF_INJECTED.0, 0x4D57_4D4B, true, t1, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(state.process_key_event(lwin, 0, 0, false, t1, |_| false), HookAction::Pass);
+
+        // Foreign injected Win-up (e.g. MotionWM StartMask::Release above Wincast) clears held LWin.
+        let t2 = t0 + Duration::from_secs(2);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t2, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, LLKHF_INJECTED.0, 0x4D57_5755, false, t2, |_| false),
+            HookAction::Pass
+        );
+        assert!(!state.held_vks.contains(&lwin));
+        assert!(state.win_tap.is_none());
+
+        // Non-matching foreign injected Win-up (RWin up while LWin is down) interrupts LWin tap.
+        let rwin = u32::from(VK_RWIN.0);
+        let t2b = t0 + Duration::from_millis(2500);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t2b, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(rwin, LLKHF_INJECTED.0, 0x1234, false, t2b, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(state.process_key_event(lwin, 0, 0, false, t2b, |_| false), HookAction::Pass);
+
+        // Foreign injected key-downs still match fallback hotkeys without creating a Win-tap candidate.
+        let alt = u32::from(VK_LMENU.0);
+        let space = u32::from(VK_SPACE.0);
+        state
+            .bindings
+            .insert(DEFAULT_TOGGLE_HOTKEY_ID, ((MOD_ALT | MOD_NOREPEAT).0, space));
+        let t2c = t0 + Duration::from_millis(2800);
+        assert_eq!(
+            state.process_key_event(alt, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(
+                space,
+                LLKHF_INJECTED.0 | LLKHF_ALTDOWN.0,
+                0,
+                true,
+                t2c,
+                |_| false
+            ),
+            HookAction::PostFallbacks {
+                hwnd,
+                ids: vec![DEFAULT_TOGGLE_HOTKEY_ID],
+            }
+        );
+        assert_eq!(
+            state.process_key_event(space, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(alt, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert!(state.held_vks.is_empty());
+        assert!(state.win_tap.is_none());
+        // Injected Win-down does not start a bare-Win tap candidate.
+        assert_eq!(
+            state.process_key_event(lwin, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert!(state.win_tap.is_none());
+        assert_eq!(
+            state.process_key_event(lwin, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+            HookAction::Pass
+        );
+        state.bindings.clear();
+
+        // Holding another physical modifier blocks bare Win tap; stale keys (not physically down) are pruned.
+        let t3 = t0 + Duration::from_secs(3);
+        state.held_vks.insert(lctrl);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t3, |vk| vk == lctrl), HookAction::Pass);
+        assert_eq!(state.process_key_event(lwin, 0, 0, false, t3, |vk| vk == lctrl), HookAction::Pass);
+        assert!(state.held_vks.contains(&lctrl));
+
+        // Missed key-up (e.g. after Win+L): stale key is pruned on next Win-down so bare tap works.
+        let t4 = t0 + Duration::from_secs(4);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t4, |_| false), HookAction::Pass);
+        assert!(!state.held_vks.contains(&lctrl));
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t4, |_| false),
+            HookAction::BareWinTap {
+                hwnd,
+                vk: lwin,
+                should_deliver: true,
+            }
+        );
+    }
+
+    #[test]
+    fn start_menu_mask_inputs_are_balanced_and_tagged() {
+        for vk in [u32::from(VK_LWIN.0), u32::from(VK_RWIN.0)] {
+            let inputs = build_start_menu_mask_inputs(vk);
+            assert_eq!(inputs.len(), 3);
+            for input in &inputs {
+                assert_eq!(input.r#type, INPUT_KEYBOARD);
+                let ki = unsafe { input.Anonymous.ki };
+                assert_eq!(ki.dwExtraInfo, WINCAST_INJECTED_TAG);
+            }
+            let ki0 = unsafe { inputs[0].Anonymous.ki };
+            let ki1 = unsafe { inputs[1].Anonymous.ki };
+            let ki2 = unsafe { inputs[2].Anonymous.ki };
+            assert_eq!(ki0.wVk.0, WIN_START_MASK_VK);
+            assert_eq!(ki0.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(ki1.wVk.0, WIN_START_MASK_VK);
+            assert_eq!(ki1.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(ki2.wVk.0, vk as u16);
+            assert_eq!(ki2.wScan, vk as u16);
+            assert_eq!(ki2.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn hotkey_event_mapping_distinguishes_native_and_fallback_ids() {
+        assert!(matches!(
+            event_for_native_hotkey(DEFAULT_TOGGLE_HOTKEY_ID),
+            PlatformEvent::ToggleLauncher
+        ));
+        assert!(matches!(
+            event_for_native_hotkey(WIN_TAP_HOTKEY_ID),
+            PlatformEvent::HotkeyTriggered { id: WIN_TAP_HOTKEY_ID }
+        ));
+        assert!(matches!(
+            event_for_fallback_hotkey(DEFAULT_TOGGLE_HOTKEY_ID),
+            PlatformEvent::ToggleLauncher
+        ));
+        assert!(matches!(
+            event_for_fallback_hotkey(WIN_TAP_HOTKEY_ID),
+            PlatformEvent::ToggleLauncher
+        ));
+        assert!(matches!(
+            event_for_fallback_hotkey(99),
+            PlatformEvent::HotkeyTriggered { id: 99 }
         ));
     }
 
