@@ -145,7 +145,7 @@ impl<V> ByteBudgetedLru<V> {
             }
             return;
         }
-        if let Some(old) = self.entries.put(key, value) {
+        if let Some((_, old)) = self.entries.push(key, value) {
             self.bytes = self.bytes.saturating_sub((self.cost)(&old));
         }
         self.bytes = self.bytes.saturating_add(value_cost);
@@ -1490,6 +1490,20 @@ mod tests {
             .count();
         assert_eq!(remaining, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_capacity_accounting() {
+        let mut cache = ByteBudgetedLru::new(2, 100, Vec::<u8>::len);
+        for key in ["a", "b", "c"] {
+            cache.put(key.into(), vec![0; 10]);
+        }
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes, 20);
+        assert!(cache.get("a").is_none());
+        cache.put("b".into(), vec![0; 90]);
+        assert_eq!(cache.bytes, 100);
+        assert!(cache.get("c").is_some());
     }
 
     #[test]
