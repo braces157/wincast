@@ -215,13 +215,14 @@ impl VolumeFrnTable {
 
     #[inline]
     fn remove(&mut self, frn: u64) -> Option<u32> {
-        let prev = self.get(frn)?;
-        if self.sorted_frns.binary_search(&frn).is_ok() {
-            self.delta.insert(frn, NO_PARENT);
+        let previous = if let Ok(pos) = self.sorted_frns.binary_search(&frn) {
+            self.delta
+                .insert(frn, NO_PARENT)
+                .unwrap_or(self.sorted_idxs[pos])
         } else {
-            self.delta.remove(&frn);
-        }
-        Some(prev)
+            self.delta.remove(&frn)?
+        };
+        (previous != NO_PARENT).then_some(previous)
     }
 
     fn finalize_sorted(&mut self) {
@@ -783,23 +784,6 @@ impl FileArena {
         true
     }
 
-    pub fn resolve_unlinked_frns(&mut self, pending: &[(u8, u64, u64)]) {
-        for &(vol, frn, parent_frn) in pending {
-            let link = self
-                .frn_store
-                .get(vol, frn)
-                .zip(self.frn_store.get(vol, parent_frn));
-            if let Some((idx, p_idx)) = link
-                && idx != p_idx
-                && !self.node_has_ancestor(p_idx, idx)
-                && let Some(node) = self.nodes.get_mut(idx as usize)
-            {
-                node.parent = p_idx;
-            }
-        }
-        self.recompute_depths();
-    }
-
     pub fn recompute_depths(&mut self) {
         let len = self.nodes.len();
         for i in 0..len {
@@ -882,10 +866,7 @@ impl FileArena {
             return false;
         }
         let h = hash_path_lower(&normalized);
-        if let Some(idx) = self.path_index.get(&h).copied() {
-            if self.path_index.get(&h) == Some(&idx) {
-                self.path_index.remove(&h);
-            }
+        if let Some(idx) = self.path_index.remove(&h) {
             self.remove_subtree(idx);
             return true;
         }
@@ -1363,7 +1344,6 @@ impl FileArena {
         let mut lower_scratch = String::with_capacity(128);
 
         ARENA_MATCHER.with(|cell| {
-            let mut matcher = cell.borrow_mut();
             for idx in range {
                 if (idx & 0x7FF) == 0 && is_cancelled() {
                     out.clear();
@@ -1444,7 +1424,9 @@ impl FileArena {
                 } else {
                     lower_scratch.as_str()
                 };
-                if let Some(s) = pattern.score(Utf32Str::new(hay, &mut utf32_buf), &mut matcher) {
+                if let Some(s) =
+                    pattern.score(Utf32Str::new(hay, &mut utf32_buf), &mut cell.borrow_mut())
+                {
                     let score = i64::from(s) * 10 - i64::from(node.depth()) * 100;
                     push_candidate(out, cap, score, idx as u32);
                 }
@@ -1884,10 +1866,9 @@ impl FileArena {
         };
         let write_result = (|| -> Result<()> {
             let mut w = BufWriter::new(file);
-            let compacted =
-                (self.nodes.len() > self.alive_count).then(|| self.compacted_snapshot_storage());
+            let compacted = (self.nodes.len() > self.alive_count).then(|| self.compacted_storage());
             let (nodes, names): (&[FileNode], &[u8]) = match &compacted {
-                Some((nodes, names)) => (nodes.as_slice(), names.as_slice()),
+                Some((nodes, names, _)) => (nodes.as_slice(), names.as_slice()),
                 None => (self.nodes.as_slice(), self.names.as_slice()),
             };
             w.write_all(SNAPSHOT_MAGIC)?;
@@ -2067,25 +2048,20 @@ impl FileArena {
         Ok(arena)
     }
 
-    fn compacted_snapshot_storage(&self) -> (Vec<FileNode>, Vec<u8>) {
+    fn compacted_storage(&self) -> (Vec<FileNode>, Vec<u8>, Vec<u32>) {
         let old_len = self.nodes.len();
         let mut old_to_new = vec![NO_PARENT; old_len];
-        let mut alive_old = Vec::with_capacity(self.alive_count);
-        for (old_idx, node) in self.nodes.iter().enumerate() {
-            if !node.is_alive() {
-                continue;
+        let mut nodes = Vec::with_capacity(self.alive_count);
+        let mut names_capacity = 0usize;
+        for (old_idx, &node) in self.nodes.iter().enumerate() {
+            if node.is_alive() {
+                old_to_new[old_idx] = nodes.len() as u32;
+                nodes.push(node);
+                names_capacity += node.name_len() as usize;
             }
-            old_to_new[old_idx] = alive_old.len() as u32;
-            alive_old.push(old_idx as u32);
         }
-        let mut nodes = Vec::with_capacity(alive_old.len());
-        let names_capacity = alive_old
-            .iter()
-            .map(|&old_idx| self.nodes[old_idx as usize].name_len() as usize)
-            .sum::<usize>();
         let mut names = Vec::with_capacity(names_capacity);
-        for old_idx in alive_old {
-            let mut node = self.nodes[old_idx as usize];
+        for node in &mut nodes {
             let name_start = node.name_off as usize;
             let name_end = name_start.saturating_add(node.name_len() as usize);
             let name_slice = self.names.get(name_start..name_end).unwrap_or(&[]);
@@ -2099,64 +2075,16 @@ impl FileArena {
                     .copied()
                     .unwrap_or(NO_PARENT);
             }
-            nodes.push(node);
         }
-        (nodes, names)
+        (nodes, names, old_to_new)
     }
 
     pub fn compact(&mut self) {
         self.names_intern = None;
         let had_path_index = !self.path_index.is_empty();
-        let old_len = self.nodes.len();
-        if old_len == 0 {
-            self.alive_count = 0;
-            self.nodes.shrink_to_fit();
-            self.names.shrink_to_fit();
-            self.frn_store.shrink_to_fit();
-            self.path_index.shrink_to_fit();
-            self.roots.shrink_to_fit();
-            self.cursors.shrink_to_fit();
-            return;
-        }
-
-        let mut old_to_new = vec![NO_PARENT; old_len];
-        let mut alive_old = Vec::with_capacity(self.alive_count);
-        let mut names_capacity = 0usize;
-        for (old_idx, node) in self.nodes.iter().enumerate() {
-            if !node.is_alive() {
-                continue;
-            }
-            old_to_new[old_idx] = alive_old.len() as u32;
-            alive_old.push(old_idx as u32);
-            names_capacity = names_capacity.saturating_add(node.name_len() as usize);
-        }
-
-        let old_nodes = std::mem::take(&mut self.nodes);
-        let old_names = std::mem::take(&mut self.names);
-        let mut new_nodes = Vec::with_capacity(alive_old.len());
-        let mut new_names = Vec::with_capacity(names_capacity);
-
-        for old_idx in alive_old {
-            let mut node = old_nodes[old_idx as usize];
-            let name_start = node.name_off as usize;
-            let name_end = name_start.saturating_add(node.name_len() as usize);
-            let name_slice = old_names.get(name_start..name_end).unwrap_or(&[]);
-            node.name_off = new_names.len() as u32;
-            let name_len = name_slice.len().min(MAX_NAME_LEN) as u16;
-            node.set_name_len(name_len);
-            new_names.extend_from_slice(&name_slice[..name_len as usize]);
-
-            if node.parent != NO_PARENT {
-                node.parent = old_to_new
-                    .get(node.parent as usize)
-                    .copied()
-                    .unwrap_or(NO_PARENT);
-            }
-            new_nodes.push(node);
-        }
-
-        self.nodes = new_nodes;
-        self.names = new_names;
+        let (nodes, names, old_to_new) = self.compacted_storage();
+        self.nodes = nodes;
+        self.names = names;
         self.alive_count = self.nodes.len();
         if !self.frn_store.is_empty() {
             self.frn_store.remap(&old_to_new);
@@ -2319,8 +2247,11 @@ impl FileArena {
                 let path = self.reconstruct_path(idx);
                 if !path.is_empty() {
                     let h = hash_path_lower(&path);
-                    if self.path_index.get(&h) == Some(&idx) {
-                        self.path_index.remove(&h);
+                    if let std::collections::hash_map::Entry::Occupied(entry) =
+                        self.path_index.entry(h)
+                        && *entry.get() == idx
+                    {
+                        entry.remove();
                     }
                 }
             }
@@ -2967,5 +2898,17 @@ mod tests {
         assert_eq!(loaded.nodes[2].name_off, loaded.nodes[4].name_off);
         assert_eq!(loaded.reconstruct_path(4), r"C:\b\same.txt");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cancellation_can_reenter_fuzzy_search() {
+        let mut arena = FileArena::new();
+        let root = arena.add_root(r"C:\", 0, None);
+        arena.add_child(root, "alpha", false, 0, None, false);
+        let hits = arena.search("aph", 1, || {
+            assert_eq!(arena.search("aph", 1, || false).len(), 1);
+            false
+        });
+        assert_eq!(hits[0].name, "alpha");
     }
 }

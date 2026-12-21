@@ -114,6 +114,14 @@ pub fn scan_all_ntfs_volumes(stop: &Arc<AtomicBool>) -> Result<(FileArena, Vec<c
     Ok((arena, indexed_vols))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryState {
+    Unvisited,
+    Visiting,
+    Keep,
+    Excluded,
+}
+
 struct DirRecord {
     frn: u64,
     parent_frn: u64,
@@ -214,57 +222,58 @@ fn scan_single_ntfs_volume(
     }
 
     // Resolve keep/exclude and depth for every directory via iterative memoized walk.
-    // state: 0 = unvisited, 1 = visiting (cycle), 2 = keep, 3 = excluded/orphan
-    let mut state = vec![0u8; dirs.len()];
+    let mut state = vec![DirectoryState::Unvisited; dirs.len()];
     let mut depths = vec![0u8; dirs.len()];
     let mut chain: Vec<usize> = Vec::with_capacity(64);
     for start in 0..dirs.len() {
-        if state[start] != 0 {
+        if state[start] != DirectoryState::Unvisited {
             continue;
         }
         chain.clear();
         let mut cur = start;
         let (resolved_state, base_depth) = loop {
             if dirs[cur].excluded_self {
-                break (3u8, 0u8);
+                break (DirectoryState::Excluded, 0u8);
             }
-            state[cur] = 1;
+            state[cur] = DirectoryState::Visiting;
             chain.push(cur);
             let pfrn = dirs[cur].parent_frn;
             if pfrn == root_frn {
-                break (2u8, 0u8);
+                break (DirectoryState::Keep, 0u8);
             }
             let Some(&ppos) = dir_pos_by_frn.get(&pfrn) else {
                 // Parent does not exist or was never rooted under this volume.
-                break (3u8, 0u8);
+                break (DirectoryState::Excluded, 0u8);
             };
             match state[ppos] {
-                0 => {
+                DirectoryState::Unvisited => {
                     if chain.len() >= 95 {
-                        break (3u8, 0u8);
+                        break (DirectoryState::Excluded, 0u8);
                     }
                     cur = ppos;
                 }
-                2 => break (2u8, depths[ppos]),
-                _ => break (3u8, 0u8),
+                DirectoryState::Keep => break (DirectoryState::Keep, depths[ppos]),
+                _ => break (DirectoryState::Excluded, 0u8),
             }
         };
-        if resolved_state == 2 {
+        if resolved_state == DirectoryState::Keep {
             let mut d = base_depth;
             for &pos in chain.iter().rev() {
                 d = d.saturating_add(1);
-                state[pos] = 2;
+                state[pos] = DirectoryState::Keep;
                 depths[pos] = d;
             }
         } else {
             for &pos in &chain {
-                state[pos] = 3;
+                state[pos] = DirectoryState::Excluded;
             }
         }
     }
 
     // Insert surviving directories in ascending depth order so parents always precede children.
-    let mut kept_dirs: Vec<usize> = (0..dirs.len()).filter(|&i| state[i] == 2).collect();
+    let mut kept_dirs: Vec<usize> = (0..dirs.len())
+        .filter(|&i| state[i] == DirectoryState::Keep)
+        .collect();
     kept_dirs.sort_unstable_by_key(|&i| depths[i]);
 
     let mut dir_arena_idx: HashMap<u64, u32> = HashMap::with_capacity(kept_dirs.len() + 1);

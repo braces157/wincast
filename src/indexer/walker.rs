@@ -519,7 +519,11 @@ impl LiveWatcherGroup {
         *self.last_activity.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn stop(mut self) {
+    pub fn stop(self) {
+        drop(self);
+    }
+
+    fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if self.stop_event != 0 {
             // SAFETY: `stop_event` was created by `CreateEventW` and stays valid until after joins.
@@ -538,17 +542,7 @@ impl LiveWatcherGroup {
 
 impl Drop for LiveWatcherGroup {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if self.stop_event != 0 {
-            let _ = unsafe { SetEvent(HANDLE(self.stop_event as *mut c_void)) };
-        }
-        for h in self.threads.drain(..) {
-            let _ = h.join();
-        }
-        if self.stop_event != 0 {
-            let _ = unsafe { CloseHandle(HANDLE(self.stop_event as *mut c_void)) };
-            self.stop_event = 0;
-        }
+        self.shutdown();
     }
 }
 
@@ -770,19 +764,16 @@ fn prepare_watch_events(
         let full = join_child_path(root_str, &rel_norm);
         match *action {
             a if a == FILE_ACTION_ADDED.0 => {
-                if intermediate_excluded {
-                    continue;
-                }
                 let (is_dir, attrs) = path_is_dir_and_attrs(Path::new(&full));
                 if entry_is_excluded(&full, is_dir, attrs, extra_excludes) {
                     continue;
                 }
                 out.push(PreparedWatchEvent::Added { full, is_dir });
             }
-            a if a == FILE_ACTION_REMOVED.0 && !intermediate_excluded => {
+            a if a == FILE_ACTION_REMOVED.0 => {
                 out.push(PreparedWatchEvent::Removed { full });
             }
-            a if a == FILE_ACTION_RENAMED_OLD_NAME.0 && !intermediate_excluded => {
+            a if a == FILE_ACTION_RENAMED_OLD_NAME.0 => {
                 out.push(PreparedWatchEvent::RenamedOld { full });
             }
             a if a == FILE_ACTION_RENAMED_NEW_NAME.0 => {

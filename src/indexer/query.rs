@@ -275,33 +275,6 @@ impl ParsedQuery {
         self.matches_name_fast(scratch.as_str(), ext_hash, is_dir)
     }
 
-    pub fn score_candidate_raw(
-        &self,
-        raw_name: &str,
-        is_ascii: bool,
-        is_dir: bool,
-        depth: u8,
-        scratch: &mut String,
-    ) -> i64 {
-        if is_ascii {
-            scratch.clear();
-            scratch.reserve(raw_name.len());
-            for &b in raw_name.as_bytes() {
-                scratch.push(b.to_ascii_lowercase() as char);
-            }
-            return self.score_candidate(scratch.as_str(), is_dir, depth);
-        }
-        // For non-ASCII, `matches_name_raw` already populated `scratch`, or we fill it here.
-        if scratch.is_empty() && !raw_name.is_empty() {
-            for ch in raw_name.chars() {
-                for lc in ch.to_lowercase() {
-                    scratch.push(lc);
-                }
-            }
-        }
-        self.score_candidate(scratch.as_str(), is_dir, depth)
-    }
-
     /// Zero-copy scoring for ASCII names: matches and scores directly on bytes
     /// without allocating or lowercasing into a scratch buffer.
     pub fn score_candidate_ascii_ci(&self, raw_ascii: &str, is_dir: bool, depth: u8) -> i64 {
