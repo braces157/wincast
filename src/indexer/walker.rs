@@ -676,7 +676,7 @@ fn watch_root_loop(
     let _ = unsafe { CloseHandle(dir_handle) };
 }
 
-fn apply_watch_events(
+pub(super) fn apply_watch_events(
     root_str: &str,
     volume_id: u8,
     extra_excludes: &[String],

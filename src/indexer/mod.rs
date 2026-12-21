@@ -480,16 +480,20 @@ fn local_indexer_loop(
                 walk_roots_parallel_with_excludes(&roots, &extra_excludes, &stop, &progress_count);
             if !stop.load(Ordering::Relaxed) {
                 let saved_fresh = fresh.save_snapshot(&snapshot_path).is_ok();
-                watcher = Some(LiveWatcherGroup::start_with_excludes(
-                    &roots,
-                    &extra_excludes,
-                    Arc::clone(&arena),
-                    Arc::clone(&dirty),
+                watcher = Some(publish_with_watchers(
+                    &arena,
+                    &dirty,
+                    fresh,
+                    saved_fresh,
+                    || {
+                        LiveWatcherGroup::start_with_excludes(
+                            &roots,
+                            &extra_excludes,
+                            Arc::clone(&arena),
+                            Arc::clone(&dirty),
+                        )
+                    },
                 ));
-                if let Ok(mut guard) = arena.write() {
-                    *guard = fresh;
-                }
-                dirty.store(!saved_fresh, Ordering::Release);
                 last_flush = Instant::now();
             }
             indexing.store(false, Ordering::SeqCst);
@@ -518,6 +522,22 @@ fn local_indexer_loop(
     if dirty.load(Ordering::Acquire) {
         let _ = save_snapshot_now(&arena, &snapshot_path, dirty.as_ref());
     }
+}
+
+fn publish_with_watchers<T>(
+    arena: &RwLock<FileArena>,
+    dirty: &AtomicBool,
+    fresh: FileArena,
+    saved: bool,
+    arm: impl FnOnce() -> T,
+) -> T {
+    // Watchers signal readiness before taking this lock. An event arriving
+    // during startup must apply to the new arena, after its initial dirty flag.
+    let mut guard = arena.write().unwrap_or_else(|e| e.into_inner());
+    let watchers = arm();
+    *guard = fresh;
+    dirty.store(!saved, Ordering::Release);
+    watchers
 }
 
 fn service_ready(status: Option<&ServiceStatusInfo>) -> bool {
@@ -642,5 +662,42 @@ mod tests {
         assert!(cache.lock().unwrap().status.is_some());
         status.ready = true;
         assert!(service_ready(Some(&status)));
+    }
+
+    #[test]
+    fn event_between_watch_arm_and_arena_publish_survives() {
+        let arena = Arc::new(RwLock::new(FileArena::new()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut fresh = FileArena::new();
+        fresh.add_root(r"C:\", 0, None);
+        let event = publish_with_watchers(&arena, &dirty, fresh, true, || {
+            let arena = Arc::clone(&arena);
+            let dirty = Arc::clone(&dirty);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = thread::spawn(move || {
+                assert!(arena.try_write().is_err());
+                tx.send(()).unwrap();
+                walker::apply_watch_events(
+                    "C:",
+                    0,
+                    &[],
+                    &[(
+                        windows::Win32::Storage::FileSystem::FILE_ACTION_ADDED.0,
+                        "arrival.txt".into(),
+                    )],
+                    &arena,
+                    &dirty,
+                    &Arc::new(Mutex::new(Instant::now())),
+                );
+            });
+            rx.recv().unwrap();
+            thread
+        });
+        event.join().unwrap();
+        assert!(dirty.load(Ordering::Acquire));
+        assert_eq!(
+            arena.read().unwrap().search("arrival", 1, || false)[0].path,
+            r"C:\arrival.txt"
+        );
     }
 }
