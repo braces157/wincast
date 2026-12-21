@@ -288,9 +288,9 @@ pub fn apply_settings_to_runtime(
         }
     }
 
+    rt.configure_clipboard_capture(settings.clipboard_enabled);
     let msg_guard = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = msg_guard.as_ref() {
-        h.send(LoopCommand::SetClipboardPaused(!settings.clipboard_enabled));
         h.send(LoopCommand::UpdateToggleHotkey {
             modifiers: settings.hotkey_modifiers,
             vk: settings.hotkey_vk,

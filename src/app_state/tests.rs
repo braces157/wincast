@@ -165,3 +165,32 @@ fn slow_paste_completion_cannot_target_reopened_launcher_session() {
         assert!(!target.is_current(ui.borrow().launcher_session, true, 41));
     });
 }
+
+#[test]
+fn appearance_save_does_not_resume_timed_clipboard_pause() {
+    with_window(|rt, ui, win| {
+        let mut settings = rt.settings.read().unwrap().clone();
+        settings.clipboard_enabled = true;
+        let apply =
+            |s: &AppSettings| crate::settings_ui::apply_settings_to_runtime(rt, win, s, true);
+        let capture = || *rt.clip_tx.capture.lock().unwrap();
+        set_clipboard_pause(rt, ui, &win.as_weak(), win, 5);
+        let paused = capture();
+        assert!(
+            matches!(paused,ClipboardCapture::PausedUntil(deadline) if deadline > Instant::now())
+        );
+        settings.accent_preset = 3;
+        apply(&settings);
+        assert_eq!(capture(), paused);
+        set_clipboard_pause(rt, ui, &win.as_weak(), win, 0);
+        assert_eq!(capture(), ClipboardCapture::Capturing);
+        set_clipboard_pause(rt, ui, &win.as_weak(), win, 5);
+        settings.clipboard_enabled = false;
+        apply(&settings);
+        set_clipboard_pause(rt, ui, &win.as_weak(), win, 0);
+        assert_eq!(capture(), ClipboardCapture::Disabled);
+        settings.clipboard_enabled = true;
+        apply(&settings);
+        assert_eq!(capture(), ClipboardCapture::Capturing);
+    });
+}

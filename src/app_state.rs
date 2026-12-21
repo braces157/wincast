@@ -48,6 +48,80 @@ use crate::ui_bridge::{
 };
 use crate::{AppWindow, UiActionItem, UiResultItem};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardCapture {
+    Disabled,
+    Capturing,
+    PausedUntil(Instant),
+}
+
+impl ClipboardCapture {
+    fn configure(self, enabled: bool) -> Self {
+        match (enabled, self) {
+            (false, _) => Self::Disabled,
+            (true, Self::Disabled) => Self::Capturing,
+            (true, state) => state,
+        }
+    }
+}
+
+// main constructs SharedRuntime with the handle returned by spawn_clipboard_persist_worker.
+pub struct ClipboardRuntime {
+    tx: mpsc::SyncSender<ClipboardPersistJob>,
+    capture: Mutex<ClipboardCapture>,
+}
+
+impl SharedRuntime {
+    fn update_capture(
+        &self,
+        change: impl FnOnce(ClipboardCapture) -> ClipboardCapture,
+    ) -> ClipboardCapture {
+        let next = {
+            let mut state = self
+                .clip_tx
+                .capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next = change(*state);
+            if *state == next {
+                return next;
+            }
+            *state = next;
+            next
+        };
+        if let Some(h) = self
+            .msg_loop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            h.send(LoopCommand::SetClipboardPaused(
+                next != ClipboardCapture::Capturing,
+            ));
+        }
+        next
+    }
+
+    pub(crate) fn configure_clipboard_capture(&self, enabled: bool) {
+        self.update_capture(|state| state.configure(enabled));
+    }
+}
+
+impl ClipboardRuntime {
+    fn try_send(
+        &self,
+        job: ClipboardPersistJob,
+    ) -> Result<(), mpsc::TrySendError<ClipboardPersistJob>> {
+        if matches!(job, ClipboardPersistJob::CleanupAndVacuum(_))
+            || *self.capture.lock().unwrap_or_else(|e| e.into_inner())
+                == ClipboardCapture::Capturing
+        {
+            self.tx.try_send(job)?;
+        }
+        Ok(())
+    }
+}
+
 pub enum ClipboardPersistJob {
     Text {
         text: String,
@@ -75,7 +149,7 @@ pub enum ClipboardPersistJob {
 pub fn spawn_clipboard_persist_worker(
     storage: Arc<Mutex<Storage>>,
     data_dir: PathBuf,
-) -> mpsc::SyncSender<ClipboardPersistJob> {
+) -> ClipboardRuntime {
     let (tx, rx) = mpsc::sync_channel::<ClipboardPersistJob>(32);
     let _ = std::thread::Builder::new()
         .name("wincast-clip-persist".to_string())
@@ -216,7 +290,10 @@ pub fn spawn_clipboard_persist_worker(
                 }
             }
         });
-    tx
+    ClipboardRuntime {
+        tx,
+        capture: Mutex::new(ClipboardCapture::Capturing),
+    }
 }
 
 pub struct SharedRuntime {
@@ -232,7 +309,7 @@ pub struct SharedRuntime {
     pub ai_config: Arc<RwLock<AiConfig>>,
     pub ai_stream: Mutex<Option<AiStreamHandle>>,
     pub ai_stream_gen: AtomicU64,
-    pub clip_tx: mpsc::SyncSender<ClipboardPersistJob>,
+    pub clip_tx: ClipboardRuntime,
     pub msg_loop: Mutex<Option<MessageLoopHandle>>,
     pub worker: Mutex<Option<QueryWorker>>,
 }
@@ -1172,6 +1249,61 @@ pub fn execute_selected_action(
     }
 }
 
+fn set_clipboard_pause(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    weak: &Weak<AppWindow>,
+    win: &AppWindow,
+    minutes: u32,
+) {
+    ui.borrow().clipboard_resume_timer.stop();
+    let duration = Duration::from_secs(u64::from(minutes) * 60);
+    let deadline = Instant::now() + duration;
+    let state = rt.update_capture(|state| match (state, minutes) {
+        (ClipboardCapture::Disabled, _) => ClipboardCapture::Disabled,
+        (_, 0) => ClipboardCapture::Capturing,
+        _ => ClipboardCapture::PausedUntil(deadline),
+    });
+    match state {
+        ClipboardCapture::Disabled => {
+            show_toast(ui, weak, win, "Clipboard history is disabled", true)
+        }
+        ClipboardCapture::Capturing => {
+            show_toast(ui, weak, win, "Clipboard history resumed", false)
+        }
+        ClipboardCapture::PausedUntil(_) => {
+            let rt = Arc::clone(rt);
+            ui.borrow()
+                .clipboard_resume_timer
+                .start(TimerMode::SingleShot, duration, move || {
+                    let mut resumed = false;
+                    rt.update_capture(|current| {
+                        if current == ClipboardCapture::PausedUntil(deadline) {
+                            resumed = true;
+                            ClipboardCapture::Capturing
+                        } else {
+                            current
+                        }
+                    });
+                    if resumed {
+                        crate::with_ui_ctx(|_, ui, weak| {
+                            if let Some(win) = weak.upgrade() {
+                                show_toast(ui, weak, &win, "Clipboard history resumed", false);
+                            }
+                        });
+                    }
+                });
+            show_toast(
+                ui,
+                weak,
+                win,
+                &format!("Clipboard history paused for {minutes}m"),
+                false,
+            );
+        }
+    }
+}
+
 pub(crate) fn handle_outcome(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
@@ -1226,68 +1358,7 @@ fn handle_outcome_at(
             paste_at(rt, ui, win_weak, win, target, PastePayload::Files(paths))
         }
         ExecOutcome::PauseClipboard { minutes } => {
-            if minutes == 0 {
-                ui.borrow().clipboard_resume_timer.stop();
-                if let Some(h) = rt
-                    .msg_loop
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
-                    h.send(LoopCommand::SetClipboardPaused(false));
-                }
-                show_toast(ui, win_weak, win, "Clipboard history resumed", false);
-            } else {
-                if let Some(h) = rt
-                    .msg_loop
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
-                    h.send(LoopCommand::SetClipboardPaused(true));
-                }
-                let rt_resume = Arc::clone(rt);
-                let w_resume = win_weak.clone();
-                ui.borrow().clipboard_resume_timer.start(
-                    TimerMode::SingleShot,
-                    Duration::from_secs(u64::from(minutes) * 60),
-                    move || {
-                        let enabled = rt_resume
-                            .settings
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clipboard_enabled;
-                        if enabled {
-                            if let Some(h) = rt_resume
-                                .msg_loop
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_ref()
-                            {
-                                h.send(LoopCommand::SetClipboardPaused(false));
-                            }
-                            crate::with_ui_ctx(|_, ui_ctx, _| {
-                                if let Some(w) = w_resume.upgrade() {
-                                    show_toast(
-                                        ui_ctx,
-                                        &w_resume,
-                                        &w,
-                                        "Clipboard history resumed",
-                                        false,
-                                    );
-                                }
-                            });
-                        }
-                    },
-                );
-                show_toast(
-                    ui,
-                    win_weak,
-                    win,
-                    &format!("Clipboard history paused for {minutes}m"),
-                    false,
-                );
-            }
+            set_clipboard_pause(rt, ui, win_weak, win, minutes)
         }
         ExecOutcome::ConfirmClearClipboard => {
             let confirmed = {
