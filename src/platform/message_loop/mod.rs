@@ -32,9 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 use tray::init_tray;
-use windows::Win32::Foundation::{
-    HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
-};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
 };
@@ -312,21 +310,23 @@ fn run_loop(
         if result == WAIT_FAILED || commands.stopped.load(Ordering::Acquire) {
             break;
         }
-        if result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT {
-            let pending = commands.take();
-            if !pending.is_empty() {
-                handle_commands(hwnd, &state, &mut bindings, pending);
-            }
-            // Deliver on this thread so pause and callbacks are serialized.
-            if !commands.stopped.load(Ordering::Acquire)
-                && let Some(event) = state.image_encoder.take_completed()
-            {
-                (state.on_event)(event);
-            }
+        let pending = commands.take();
+        if !pending.is_empty() {
+            handle_commands(hwnd, &state, &mut bindings, pending);
+        }
+        // Deliver on this thread so pause and callbacks are serialized.
+        if !commands.stopped.load(Ordering::Acquire)
+            && let Some(event) = state.image_encoder.take_completed()
+        {
+            (state.on_event)(event);
         }
         let mut msg = MSG::default();
-        if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        while !commands.stopped.load(Ordering::Acquire)
+            && state.window_alive.get()
+            && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool()
+        {
             if msg.message == WM_QUIT {
+                state.window_alive.set(false);
                 break;
             }
             unsafe {
