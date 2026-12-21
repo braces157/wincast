@@ -211,7 +211,30 @@ pub struct IconLoader {
 
 impl IconLoader {
     pub fn start(cache_dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&cache_dir);
+        if let Err(err) = std::fs::create_dir_all(&cache_dir) {
+            eprintln!("Icon disk cache unavailable: {err}");
+        }
+        let (loader, notify_rx, preview_rx) = Self::with_channels();
+        let cache = Arc::clone(&loader.cache);
+        let queue = Arc::clone(&loader.queue);
+        if let Err(err) = std::thread::Builder::new()
+            .name("wincast-icons".into())
+            .spawn(move || icon_worker_loop(cache_dir, cache, queue, notify_rx))
+        {
+            eprintln!("Cannot start icon worker: {err}");
+        }
+        let preview_cache = Arc::clone(&loader.preview_cache);
+        let preview_gen = Arc::clone(&loader.preview_gen);
+        if let Err(err) = std::thread::Builder::new()
+            .name("wincast-previews".into())
+            .spawn(move || preview_worker_loop(preview_cache, preview_gen, preview_rx))
+        {
+            eprintln!("Cannot start preview worker: {err}");
+        }
+        loader
+    }
+
+    fn with_channels() -> (Self, mpsc::Receiver<()>, mpsc::Receiver<PreviewRequest>) {
         let cache = Arc::new(Mutex::new(ByteBudgetedLru::new(
             CACHE_CAPACITY,
             ICON_CACHE_BYTE_BUDGET,
@@ -219,13 +242,6 @@ impl IconLoader {
         )));
         let queue = Arc::new(Mutex::new(IconQueueState::default()));
         let (notify_tx, notify_rx) = mpsc::channel::<()>();
-        let worker_cache = Arc::clone(&cache);
-        let worker_queue = Arc::clone(&queue);
-
-        let _ = std::thread::Builder::new()
-            .name("wincast-icons".to_string())
-            .spawn(move || icon_worker_loop(cache_dir, worker_cache, worker_queue, notify_rx));
-
         let preview_cache = Arc::new(Mutex::new(ByteBudgetedLru::new(
             PREVIEW_CACHE_CAPACITY,
             PREVIEW_CACHE_BYTE_BUDGET,
@@ -233,21 +249,15 @@ impl IconLoader {
         )));
         let preview_gen = Arc::new(AtomicU64::new(0));
         let (preview_tx, preview_rx) = mpsc::channel::<PreviewRequest>();
-        let p_cache = Arc::clone(&preview_cache);
-        let p_gen = Arc::clone(&preview_gen);
-
-        let _ = std::thread::Builder::new()
-            .name("wincast-previews".to_string())
-            .spawn(move || preview_worker_loop(p_cache, p_gen, preview_rx));
-
-        Self {
+        let loader = Self {
             cache,
             queue,
             notify_tx,
             preview_cache,
             preview_gen,
             preview_tx,
-        }
+        };
+        (loader, notify_rx, preview_rx)
     }
 
     pub fn get_cached(&self, key: &str) -> Option<RgbaIcon> {
@@ -273,13 +283,22 @@ impl IconLoader {
 
         let mut queue = match self.queue.lock() {
             Ok(queue) => queue,
-            Err(_) => return,
+            Err(_) => return on_ready(None),
         };
         if !queue.enqueue(key, cache_key, on_ready) {
             return;
         }
-        drop(queue);
-        let _ = self.notify_tx.send(());
+        if self.notify_tx.send(()).is_err() {
+            // The receiver is gone permanently. Release the lock before running callbacks.
+            let abandoned = std::mem::take(&mut *queue);
+            drop(queue);
+            for request in abandoned.pending {
+                (request.on_ready)(None);
+            }
+            for callback in abandoned.followers.into_values().flatten() {
+                callback(None);
+            }
+        }
     }
 
     pub fn get_cached_png_thumb(&self, path: &Path) -> Option<RgbaIcon> {
@@ -329,12 +348,14 @@ impl IconLoader {
             on_ready(generation, Some(hit));
             return;
         }
-        let _ = self.preview_tx.send(PreviewRequest {
+        if let Err(mpsc::SendError(request)) = self.preview_tx.send(PreviewRequest {
             generation,
             path,
             max_dim,
             on_ready,
-        });
+        }) {
+            (request.on_ready)(generation, None);
+        }
     }
 }
 
@@ -1134,6 +1155,40 @@ fn channel_from_mask(pixel: u32, mask: u32) -> u8 {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::BITMAPV5HEADER;
+
+    #[test]
+    fn disconnected_workers_complete_requests_without_holding_queue_lock() {
+        let (loader, notify_rx, preview_rx) = IconLoader::with_channels();
+        let (tx, rx) = mpsc::channel();
+        let callback = || -> IconCallback {
+            let queue = Arc::clone(&loader.queue);
+            let tx = tx.clone();
+            Box::new(move |icon| {
+                assert!(queue.try_lock().is_ok());
+                assert!(icon.is_none());
+                tx.send(()).unwrap();
+            })
+        };
+        loader.request("first.exe".into(), callback());
+        loader.request("first.exe".into(), callback());
+        drop(notify_rx);
+        loader.request("second.exe".into(), callback());
+        assert_eq!(rx.try_iter().count(), 3);
+        assert!(loader.queue.lock().unwrap().in_flight.is_empty());
+        drop(preview_rx);
+        let generation = loader.next_preview_gen();
+        loader.request_png_preview(
+            generation,
+            PathBuf::new(),
+            128,
+            Box::new(move |g, bmp| {
+                assert_eq!(g, generation);
+                assert!(bmp.is_none());
+                tx.send(()).unwrap();
+            }),
+        );
+        rx.try_recv().unwrap();
+    }
 
     #[test]
     fn icon_queue_followers_and_overflow() {
