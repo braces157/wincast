@@ -934,6 +934,15 @@ fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
     }
 }
 
+fn write_rgba_png(writer: impl Write, width: u32, height: u32, rgba: &[u8]) -> Option<()> {
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(rgba).ok()?;
+    writer.finish().ok()
+}
+
 static PNG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn save_png_file(path: &Path, icon: &RgbaIcon) -> Option<()> {
@@ -942,14 +951,7 @@ fn save_png_file(path: &Path, icon: &RgbaIcon) -> Option<()> {
     let result = (|| -> Option<()> {
         let file = std::fs::File::create(&tmp).ok()?;
         let mut writer = BufWriter::new(file);
-        {
-            let mut encoder = png::Encoder::new(&mut writer, icon.width, icon.height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut png_writer = encoder.write_header().ok()?;
-            png_writer.write_image_data(&icon.rgba).ok()?;
-            png_writer.finish().ok()?;
-        }
+        write_rgba_png(&mut writer, icon.width, icon.height, &icon.rgba)?;
         writer.flush().ok()?;
         std::fs::rename(&tmp, path).ok()?;
         Some(())
@@ -1048,69 +1050,57 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         return None;
     }
 
-    let default_r_mask = 0x00FF_0000u32;
-    let default_g_mask = 0x0000_FF00u32;
-    let default_b_mask = 0x0000_00FFu32;
-    let (r_mask, g_mask, b_mask, a_mask) = if hdr_size >= size_of::<BITMAPINFOHEADER>() + 16 {
-        let r = read_u32_le(dib, 40).unwrap_or(0);
-        let g = read_u32_le(dib, 44).unwrap_or(0);
-        let b = read_u32_le(dib, 48).unwrap_or(0);
-        let a = read_u32_le(dib, 52).unwrap_or(0);
-        if r != 0 || g != 0 || b != 0 {
-            (r, g, b, a)
-        } else {
-            (default_r_mask, default_g_mask, default_b_mask, a)
-        }
-    } else if hdr_size >= size_of::<BITMAPINFOHEADER>() + 12
-        || (hdr_size == size_of::<BITMAPINFOHEADER>() && comp == BI_BITFIELDS.0)
-    {
-        let r = read_u32_le(dib, 40).unwrap_or(0);
-        let g = read_u32_le(dib, 44).unwrap_or(0);
-        let b = read_u32_le(dib, 48).unwrap_or(0);
-        if r != 0 || g != 0 || b != 0 {
-            (r, g, b, 0)
-        } else {
-            (default_r_mask, default_g_mask, default_b_mask, 0)
-        }
+    // A 40-byte BITFIELDS header stores masks immediately after the header.
+    // Larger headers include them inline, with optional alpha at byte 52.
+    let has_masks = hdr_size >= 52 || (hdr_size == 40 && comp == BI_BITFIELDS.0);
+    let (r_mask, g_mask, b_mask) = if has_masks {
+        (
+            read_u32_le(dib, 40)?,
+            read_u32_le(dib, 44)?,
+            read_u32_le(dib, 48)?,
+        )
     } else {
-        (default_r_mask, default_g_mask, default_b_mask, 0)
+        (0, 0, 0)
+    };
+    let (r_mask, g_mask, b_mask) = if r_mask | g_mask | b_mask == 0 {
+        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF)
+    } else {
+        (r_mask, g_mask, b_mask)
+    };
+    let a_mask = if hdr_size >= 56 {
+        read_u32_le(dib, 52)?
+    } else {
+        0
     };
 
     let mut rgba = vec![0u8; rgba_len];
-    let step = if bpp == 32 { 4 } else { 3 };
+    let step = usize::from(bpp / 8);
     for row in 0..h {
         let src_row = if height_raw < 0 { row } else { h - 1 - row };
-        let src = &dib[offset + src_row * stride..offset + (src_row + 1) * stride];
+        let start = offset + src_row * stride;
+        let src = &dib[start..start + w * step];
         let dst = &mut rgba[row * w * 4..(row + 1) * w * 4];
-        for x in 0..w {
-            if bpp == 32 {
-                let pixel = u32::from_le_bytes(src[x * 4..x * 4 + 4].try_into().ok()?);
-                let alpha = if a_mask != 0 {
-                    channel_from_mask(pixel, a_mask)
-                } else {
-                    255
-                };
-                dst[x * 4..x * 4 + 4].copy_from_slice(&[
-                    channel_from_mask(pixel, r_mask),
-                    channel_from_mask(pixel, g_mask),
-                    channel_from_mask(pixel, b_mask),
-                    alpha,
-                ]);
+        for (pixel, out) in src.chunks_exact(step).zip(dst.chunks_exact_mut(4)) {
+            let color = if bpp == 24 {
+                [pixel[2], pixel[1], pixel[0], 255]
             } else {
-                dst[x * 4..x * 4 + 4].copy_from_slice(&[
-                    src[x * step + 2],
-                    src[x * step + 1],
-                    src[x * step],
-                    255,
-                ]);
-            }
+                let value = u32::from_le_bytes(pixel.try_into().ok()?);
+                [
+                    channel_from_mask(value, r_mask),
+                    channel_from_mask(value, g_mask),
+                    channel_from_mask(value, b_mask),
+                    if a_mask == 0 {
+                        255
+                    } else {
+                        channel_from_mask(value, a_mask)
+                    },
+                ]
+            };
+            out.copy_from_slice(&color);
         }
     }
     let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().ok()?.write_image_data(&rgba).ok()?;
+    write_rgba_png(&mut out, w as u32, h as u32, &rgba)?;
     Some((out, w as u32, h as u32))
 }
 
@@ -1126,9 +1116,6 @@ fn channel_from_mask(pixel: u32, mask: u32) -> u8 {
     }
     let shift = mask.trailing_zeros();
     let bits = mask.count_ones();
-    if bits == 0 {
-        return 0;
-    }
     let value = (pixel & mask) >> shift;
     if bits >= 8 {
         (value >> (bits - 8)) as u8
