@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -1735,20 +1736,14 @@ fn parse_dropfiles_payload(raw: &[u8]) -> Vec<PathBuf> {
                 if current.is_empty() {
                     break;
                 }
-                let s = String::from_utf16_lossy(&current);
-                if !s.is_empty() {
-                    paths.push(PathBuf::from(s));
-                }
+                paths.push(PathBuf::from(OsString::from_wide(&current)));
                 current.clear();
             } else {
                 current.push(unit);
             }
         }
         if !current.is_empty() {
-            let s = String::from_utf16_lossy(&current);
-            if !s.is_empty() {
-                paths.push(PathBuf::from(s));
-            }
+            paths.push(PathBuf::from(OsString::from_wide(&current)));
         }
     } else {
         for part in data.split(|&b| b == 0) {
@@ -1765,7 +1760,7 @@ fn parse_dropfiles_payload(raw: &[u8]) -> Vec<PathBuf> {
     paths
 }
 
-fn decode_ansi_path(part: &[u8]) -> Option<String> {
+fn decode_ansi_path(part: &[u8]) -> Option<OsString> {
     if part.is_empty() {
         return None;
     }
@@ -1784,7 +1779,7 @@ fn decode_ansi_path(part: &[u8]) -> Option<String> {
         return None;
     }
     wide.truncate(written as usize);
-    Some(String::from_utf16_lossy(&wide))
+    Some(OsString::from_wide(&wide))
 }
 
 fn hash_file_paths(paths: &[PathBuf]) -> String {
@@ -2585,5 +2580,15 @@ mod tests {
         assert!(!complete_image(&encoder.queue, 1, PlatformEvent::TrayOpen));
         assert!(complete_image(&encoder.queue, 3, PlatformEvent::TrayOpen));
         assert!(encoder.take_completed().is_some());
+    }
+
+    #[test]
+    fn dropfiles_preserves_unpaired_surrogates() {
+        let units = [67, 58, 92, 0xd800, 46, 97];
+        let raw = wide_dropfiles(units.into_iter().chain([0, 0]));
+        assert_eq!(
+            parse_dropfiles_payload(&raw),
+            [PathBuf::from(OsString::from_wide(&units))]
+        );
     }
 }
