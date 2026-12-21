@@ -28,7 +28,7 @@ use crate::core::types::{
 use crate::platform::launch::{LaunchOptions, shell_execute_on_monitor};
 use crate::providers::Provider;
 use crate::providers::files_search::reveal_path_in_explorer;
-use crate::providers::windows_open::OpenWindowsProvider;
+use crate::providers::windows_open::visible_window_identities;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_START_MENU_DEPTH: usize = 16;
@@ -399,7 +399,7 @@ fn launch_target(
 }
 
 fn find_window_for_app(target: &AppLaunchTarget) -> Option<HWND> {
-    let windows = OpenWindowsProvider::new().enumerate();
+    let windows = visible_window_identities();
     let window = match target {
         AppLaunchTarget::FilePath(path) => {
             let exe = executable_path(path)?;
