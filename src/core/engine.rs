@@ -84,8 +84,33 @@ impl SearchEngine {
     }
 
     pub fn update_prefs(&self, f: impl FnOnce(&mut SearchPrefs)) {
-        let mut guard = self.prefs.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard);
+        let before = self.prefs();
+        let mut edited = before.clone();
+        f(&mut edited);
+
+        // A callback can read preferences or trigger another update. Commit
+        // only fields it changed so unrelated concurrent edits survive.
+        let mut current = self.prefs.write().unwrap_or_else(|e| e.into_inner());
+        macro_rules! merge_changes {
+            ($($field:ident),+ $(,)?) => {
+                let SearchPrefs { $($field),+ } = edited;
+                $(if $field != before.$field {
+                    current.$field = $field;
+                })+
+            };
+        }
+        merge_changes!(
+            root_include_files,
+            root_max_files,
+            disabled_providers,
+            enable_live_currency_rates,
+            clipboard_enabled,
+            file_filter,
+            clipboard_filter,
+            folder_scope,
+            favorites,
+            aliases,
+        );
     }
 
     pub fn invalidate_frecency_cache(&self) {
@@ -705,7 +730,7 @@ fn score_item_match(
         bonus += 50_000;
     } else if title_lower.starts_with(q_lower) {
         bonus += 20_000;
-    } else if q_lower.len() >= 2 && q_lower.len() <= 16 && !title_lower.starts_with(q_lower) {
+    } else if (2..=16).contains(&q_lower.len()) {
         fill_acronym(&item.title, acronym_scratch);
         if acronym_scratch.as_str() == q_lower {
             bonus += 22_000;
@@ -1009,6 +1034,19 @@ mod tests {
             (g, "app:np")
         );
         assert_eq!(resp.routed_query, None);
+    }
+
+    #[test]
+    fn preference_callback_runs_unlocked_and_preserves_nested_edits() {
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let engine = SearchEngine::new(vec![], storage);
+        engine.update_prefs(|prefs| {
+            assert!(engine.prefs.try_read().is_ok());
+            engine.update_prefs(|other| other.favorites.push("app:one".into()));
+            prefs.root_max_files = 22;
+        });
+        assert_eq!(engine.prefs().favorites, ["app:one"]);
+        assert_eq!(engine.prefs().root_max_files, 22);
     }
 
     #[test]
