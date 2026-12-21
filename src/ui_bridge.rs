@@ -7,8 +7,8 @@ use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecMode
 
 use crate::app_state::{
     SharedRuntime, UiState, cancel_ai_stream, effective_scale_factor, enter_mode,
-    execute_selected_action, handle_outcome, handle_query_changed, paste_or_warn,
-    physical_icon_px, rgba_to_image, rgba_to_image_sized, show_toast, submit_query,
+    execute_selected_action, handle_outcome, handle_query_changed, paste_or_warn, physical_icon_px,
+    rgba_to_image, rgba_to_image_sized, show_toast, submit_query,
 };
 use crate::core::storage::Storage;
 use crate::core::types::{
@@ -205,7 +205,11 @@ pub fn refresh_favorites_dock(
     win: &AppWindow,
     win_weak: &Weak<AppWindow>,
 ) {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let candidates = build_favorites_dock(rt, &settings);
 
     let dpr = effective_scale_factor(rt, win);
@@ -269,11 +273,19 @@ pub fn handle_launch_dock_item(
     win_weak: &Weak<AppWindow>,
     idx: usize,
 ) {
-    let Some(win) = win_weak.upgrade() else { return };
+    let Some(win) = win_weak.upgrade() else {
+        return;
+    };
     let target = ui.borrow().dock_targets.get(idx).cloned();
-    let Some((item_id, provider_id)) = target else { return };
-    let env = ExecEnv::new(rt.host.previous_hwnd(), Arc::clone(&rt.storage), Storage::data_dir())
-        .with_target_monitor(rt.host.active_monitor());
+    let Some((item_id, provider_id)) = target else {
+        return;
+    };
+    let env = ExecEnv::new(
+        rt.host.previous_hwnd(),
+        Arc::clone(&rt.storage),
+        Storage::data_dir(),
+    )
+    .with_target_monitor(rt.host.active_monitor());
     match rt.engine.execute(provider_id, &item_id, "", &env) {
         Ok(outcome) => handle_outcome(rt, ui, win_weak, &win, outcome),
         Err(err) => show_toast(ui, win_weak, &win, &format!("Error: {err}"), true),
@@ -287,7 +299,9 @@ pub fn handle_reorder_dock_item(
     from_idx: usize,
     to_idx: usize,
 ) {
-    let Some(win) = win_weak.upgrade() else { return };
+    let Some(win) = win_weak.upgrade() else {
+        return;
+    };
     let visible_ids: Vec<String> = ui
         .borrow()
         .dock_targets
@@ -295,7 +309,11 @@ pub fn handle_reorder_dock_item(
         .map(|(id, _)| id.clone())
         .collect();
 
-    let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut next = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if !next.reorder_dock_favorites(&visible_ids, from_idx, to_idx) {
         return;
     }
@@ -309,7 +327,8 @@ pub fn handle_reorder_dock_item(
         return;
     }
 
-    rt.engine.update_prefs(|p| p.favorites = next.favorites.clone());
+    rt.engine
+        .update_prefs(|p| p.favorites = next.favorites.clone());
     *rt.settings.write().unwrap_or_else(|e| e.into_inner()) = next;
     refresh_favorites_dock(rt, ui, &win, win_weak);
     crate::settings_ui::refresh_settings_lists(rt, &win);
@@ -367,12 +386,10 @@ pub fn handle_preview_chip_clicked(
             enter_mode(rt, ui, win, ViewMode::AiChat, payload.to_string());
             start_ai_canvas_stream(rt, win_weak, win, payload.to_string());
         }
-        "snap" => {
-            match execute_snap_by_id(payload, rt.host.previous_hwnd()) {
-                Ok(outcome) => handle_outcome(rt, ui, win_weak, win, outcome),
-                Err(err) => show_toast(ui, win_weak, win, &format!("Error: {err}"), true),
-            }
-        }
+        "snap" => match execute_snap_by_id(payload, rt.host.previous_hwnd()) {
+            Ok(outcome) => handle_outcome(rt, ui, win_weak, win, outcome),
+            Err(err) => show_toast(ui, win_weak, win, &format!("Error: {err}"), true),
+        },
         "copy" => match copy_text_to_clipboard(payload, true) {
             Ok(()) => show_toast(ui, win_weak, win, "Copied to clipboard", false),
             Err(err) => show_toast(ui, win_weak, win, &format!("Copy failed: {err}"), true),
@@ -407,8 +424,15 @@ pub fn start_ai_canvas_stream(
     prompt: String,
 ) {
     cancel_ai_stream(rt);
-    let stream_gen = rt.ai_stream_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let config = rt.ai_config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let stream_gen = rt
+        .ai_stream_gen
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let config = rt
+        .ai_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let badge = format!("{} · {}", config.backend.as_str(), config.model);
 
     win.set_breadcrumb_text(SharedString::new());
@@ -517,11 +541,7 @@ pub fn handle_ai_paste_answer(
     paste_or_warn(rt, ui, win_weak, win, Ok(text));
 }
 
-pub fn handle_ai_regenerate(
-    rt: &Arc<SharedRuntime>,
-    win_weak: &Weak<AppWindow>,
-    win: &AppWindow,
-) {
+pub fn handle_ai_regenerate(rt: &Arc<SharedRuntime>, win_weak: &Weak<AppWindow>, win: &AppWindow) {
     let prompt = win.get_ai_prompt().to_string();
     if !prompt.trim().is_empty() {
         start_ai_canvas_stream(rt, win_weak, win, prompt);
@@ -557,11 +577,23 @@ fn resolve_static_icon(
                 };
                 (Image::default(), false, SharedString::from(fallback))
             },
-            |hit| (rgba_to_image_sized(&hit, target_px), true, SharedString::new()),
+            |hit| {
+                (
+                    rgba_to_image_sized(&hit, target_px),
+                    true,
+                    SharedString::new(),
+                )
+            },
         ),
         IconSource::PngPath(p) => rt.icons.get_cached_png_thumb(p).map_or_else(
             || (Image::default(), false, SharedString::from("image")),
-            |hit| (rgba_to_image_sized(&hit, target_px), true, SharedString::new()),
+            |hit| {
+                (
+                    rgba_to_image_sized(&hit, target_px),
+                    true,
+                    SharedString::new(),
+                )
+            },
         ),
     }
 }

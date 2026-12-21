@@ -254,7 +254,11 @@ fn send_ctrl_v() -> bool {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             },
         },
@@ -293,8 +297,8 @@ fn set_wincast_ignore_marker() -> Result<()> {
 }
 
 fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<()> {
-    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len().max(1)) }
-        .context("GlobalAlloc failed")?;
+    let hglobal =
+        unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len().max(1)) }.context("GlobalAlloc failed")?;
     let ptr = unsafe { GlobalLock(hglobal) };
     if ptr.is_null() {
         let _ = unsafe { GlobalFree(Some(hglobal)) };
@@ -326,7 +330,10 @@ fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
     };
     let mut out = Vec::with_capacity(size_of::<DROPFILES>() + wide.len() * 2);
     let hdr = unsafe {
-        std::slice::from_raw_parts((&header as *const DROPFILES).cast::<u8>(), size_of::<DROPFILES>())
+        std::slice::from_raw_parts(
+            (&header as *const DROPFILES).cast::<u8>(),
+            size_of::<DROPFILES>(),
+        )
     };
     out.extend_from_slice(hdr);
     for unit in wide {
@@ -338,9 +345,7 @@ fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
 fn png_bytes_to_dibv5(png_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = png::Decoder::new(png_bytes);
     decoder.set_transformations(
-        png::Transformations::EXPAND
-            | png::Transformations::ALPHA
-            | png::Transformations::STRIP_16,
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
     );
     let mut reader = decoder.read_info()?;
     let (width, height) = {
@@ -387,13 +392,21 @@ fn png_bytes_to_dibv5(png_bytes: &[u8]) -> Result<Vec<u8>> {
             if raw.len() != pixel_count.saturating_mul(3) {
                 return Err(anyhow!("PNG RGB buffer size mismatch"));
             }
-            raw.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+            raw.as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect()
         }
         png::ColorType::GrayscaleAlpha => {
             if raw.len() != pixel_count.saturating_mul(2) {
                 return Err(anyhow!("PNG grayscale+alpha buffer size mismatch"));
             }
-            raw.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                .collect()
         }
         png::ColorType::Grayscale => {
             if raw.len() != pixel_count {
@@ -478,7 +491,10 @@ mod tests {
         ];
         let payload = build_hdrop_payload(&paths);
         let hdr_len = size_of::<DROPFILES>();
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize, hdr_len);
+        assert_eq!(
+            u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize,
+            hdr_len
+        );
         assert_eq!(i32::from_le_bytes(payload[16..20].try_into().unwrap()), 1);
 
         let units: Vec<u16> = payload[hdr_len..]

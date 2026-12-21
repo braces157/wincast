@@ -80,19 +80,20 @@ const _: () = assert!(std::mem::size_of::<FileNode>() == 12);
 
 impl FileNode {
     #[inline]
-    fn new(
-        parent: u32,
-        name_off: u32,
-        name_len: u16,
-        ext_hash: u16,
-        flags: u8,
-        depth: u8,
-    ) -> Self {
+    fn new(parent: u32, name_off: u32, name_len: u16, ext_hash: u16, flags: u8, depth: u8) -> Self {
         let meta = (u32::from(name_len) & NAME_LEN_MASK)
             | ((u32::from(ext_hash) & EXT_HASH_MASK) << EXT_HASH_SHIFT)
             | (u32::from(depth.min(MAX_DEPTH)) << DEPTH_SHIFT)
-            | (if (flags & FLAG_IS_DIR) != 0 { META_IS_DIR } else { 0 })
-            | (if (flags & FLAG_ALIVE) != 0 { META_ALIVE } else { 0 })
+            | (if (flags & FLAG_IS_DIR) != 0 {
+                META_IS_DIR
+            } else {
+                0
+            })
+            | (if (flags & FLAG_ALIVE) != 0 {
+                META_ALIVE
+            } else {
+                0
+            })
             | (if (flags & FLAG_NON_ASCII) != 0 {
                 META_NON_ASCII
             } else {
@@ -264,7 +265,8 @@ impl VolumeFrnTable {
     }
 
     fn remap(&mut self, old_to_new: &[u32]) {
-        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(self.sorted_frns.len() + self.delta.len());
+        let mut pairs: Vec<(u64, u32)> =
+            Vec::with_capacity(self.sorted_frns.len() + self.delta.len());
         for (&frn, &old_idx) in self.sorted_frns.iter().zip(self.sorted_idxs.iter()) {
             if self.delta.contains_key(&frn) {
                 continue;
@@ -440,12 +442,7 @@ fn search_thread_count() -> usize {
 }
 
 #[inline]
-fn push_candidate(
-    heap: &mut BinaryHeap<Reverse<(i64, u32)>>,
-    cap: usize,
-    score: i64,
-    idx: u32,
-) {
+fn push_candidate(heap: &mut BinaryHeap<Reverse<(i64, u32)>>, cap: usize, score: i64, idx: u32) {
     if heap.len() < cap {
         heap.push(Reverse((score, idx)));
     } else if let Some(Reverse((min_score, _))) = heap.peek().copied()
@@ -538,10 +535,7 @@ impl FileArena {
 
     #[inline]
     pub(crate) fn node_depth(&self, idx: u32) -> u8 {
-        self.nodes
-            .get(idx as usize)
-            .map(|n| n.depth())
-            .unwrap_or(0)
+        self.nodes.get(idx as usize).map(|n| n.depth()).unwrap_or(0)
     }
 
     pub fn add_root(&mut self, root_path: &str, volume_id: u8, frn: Option<u64>) -> u32 {
@@ -1105,7 +1099,12 @@ impl FileArena {
                     return None;
                 }
                 let name = self.node_name(node).to_string();
-                Some(FileHit { name, path, is_dir: node.is_dir(), score })
+                Some(FileHit {
+                    name,
+                    path,
+                    is_dir: node.is_dir(),
+                    score,
+                })
             })
             .collect()
     }
@@ -1186,13 +1185,7 @@ impl FileArena {
                 continue;
             }
 
-            if !parsed.matches_name_raw(
-                raw_name,
-                is_ascii,
-                ext_hash,
-                is_dir,
-                &mut name_scratch,
-            ) {
+            if !parsed.matches_name_raw(raw_name, is_ascii, ext_hash, is_dir, &mut name_scratch) {
                 continue;
             }
             if parsed.needs_path {
@@ -1432,9 +1425,7 @@ impl FileArena {
                     continue;
                 }
 
-                if is_ascii
-                    && let Some(words) = prefilter
-                {
+                if is_ascii && let Some(words) = prefilter {
                     let hay = raw_name.as_bytes();
                     let mut subseq = true;
                     for word in words {
@@ -1448,7 +1439,11 @@ impl FileArena {
                     }
                 }
 
-                let hay = if is_ascii { raw_name } else { lower_scratch.as_str() };
+                let hay = if is_ascii {
+                    raw_name
+                } else {
+                    lower_scratch.as_str()
+                };
                 if let Some(s) = pattern.score(Utf32Str::new(hay, &mut utf32_buf), &mut matcher) {
                     let score = i64::from(s) * 10 - i64::from(node.depth()) * 100;
                     push_candidate(out, cap, score, idx as u32);
@@ -1474,8 +1469,7 @@ impl FileArena {
                     Some((dir_part, file_part)) => (Some(dir_part), file_part),
                     None => (None, lit),
                 };
-                let dir_flags =
-                    self.compute_dir_flags(lit, dir_part, file_part, is_cancelled)?;
+                let dir_flags = self.compute_dir_flags(lit, dir_part, file_part, is_cancelled)?;
                 let planned = LiteralPathTerm {
                     lit,
                     dir_part,
@@ -1526,8 +1520,7 @@ impl FileArena {
         }
         let mut contains_flags = vec![0u8; len];
         let compute = |idx: usize| -> u8 {
-            let contains =
-                self.dir_contains_lit(idx, lit, dir_part, file_part, &boundary_flags);
+            let contains = self.dir_contains_lit(idx, lit, dir_part, file_part, &boundary_flags);
             let boundary = if dir_part.is_some() {
                 boundary_flags[idx] << 1
             } else {
@@ -1570,11 +1563,8 @@ impl FileArena {
             let node_chunks: Vec<&[FileNode]> = self.nodes.chunks(chunk_len).collect();
             let first_flag = flag_chunks.next().unwrap();
             let mut handles = Vec::with_capacity(node_chunks.len().saturating_sub(1));
-            for ((chunk_idx, nodes_chunk), flag_chunk) in node_chunks
-                .iter()
-                .enumerate()
-                .skip(1)
-                .zip(flag_chunks)
+            for ((chunk_idx, nodes_chunk), flag_chunk) in
+                node_chunks.iter().enumerate().skip(1).zip(flag_chunks)
             {
                 let start = chunk_idx * chunk_len;
                 let stop_ref = &stop;
@@ -1791,10 +1781,7 @@ impl FileArena {
         } else {
             match term.dir_part {
                 None => lower_name.contains(term.lit),
-                Some(_) => {
-                    (flags & DIR_BOUNDARY_OK) != 0
-                        && lower_name.starts_with(term.file_part)
-                }
+                Some(_) => (flags & DIR_BOUNDARY_OK) != 0 && lower_name.starts_with(term.file_part),
             }
         }
     }
@@ -1897,8 +1884,8 @@ impl FileArena {
         };
         let write_result = (|| -> Result<()> {
             let mut w = BufWriter::new(file);
-            let compacted = (self.nodes.len() > self.alive_count)
-                .then(|| self.compacted_snapshot_storage());
+            let compacted =
+                (self.nodes.len() > self.alive_count).then(|| self.compacted_snapshot_storage());
             let (nodes, names): (&[FileNode], &[u8]) = match &compacted {
                 Some((nodes, names)) => (nodes.as_slice(), names.as_slice()),
                 None => (self.nodes.as_slice(), self.names.as_slice()),
@@ -2022,9 +2009,7 @@ impl FileArena {
             let name_len = u16::from_le_bytes([rec[8], rec[9]]);
             let flags = rec[12] & (FLAG_IS_DIR | FLAG_ALIVE);
             let depth = rec[13];
-            if parent != NO_PARENT
-                && (parent as usize >= node_count || parent == node_idx as u32)
-            {
+            if parent != NO_PARENT && (parent as usize >= node_count || parent == node_idx as u32) {
                 bail!("corrupt parent index {parent} for node {node_idx}");
             }
             if (flags & FLAG_ALIVE) != 0 {
@@ -2215,12 +2200,7 @@ impl FileArena {
         }
         let idx = self.nodes.len() as u32;
         self.nodes.push(FileNode::new(
-            parent,
-            name_off,
-            name_len,
-            ext_hash,
-            flags,
-            depth,
+            parent, name_off, name_len, ext_hash, flags, depth,
         ));
         self.alive_count += 1;
         idx
@@ -2390,9 +2370,7 @@ impl FileArena {
             let (off, len) = table[slot];
             let start = off as usize;
             let end = start.saturating_add(len as usize);
-            if usize::from(len) == bytes.len()
-                && self.names.get(start..end) == Some(bytes)
-            {
+            if usize::from(len) == bytes.len() && self.names.get(start..end) == Some(bytes) {
                 return (off, len, ext_hash, non_ascii);
             }
             let name_off = self.names.len() as u32;
@@ -2595,7 +2573,10 @@ mod tests {
 
         arena.upsert_by_frn(0, 100, 5, "journal.txt", false);
         assert!(arena.search("notes", 10, || false).is_empty());
-        assert_eq!(arena.search("journal", 10, || false)[0].path, r"C:\journal.txt");
+        assert_eq!(
+            arena.search("journal", 10, || false)[0].path,
+            r"C:\journal.txt"
+        );
 
         assert!(arena.remove_by_frn(0, 100));
         assert!(arena.search("journal", 10, || false).is_empty());
@@ -2613,8 +2594,14 @@ mod tests {
         assert!(arena.path_index.is_empty());
         assert!(arena.contains_frn(0, 10));
         assert!(!arena.contains_frn(0, 11));
-        assert_eq!(arena.search("ext:rs hello", 10, || false)[0].path, r"C:\Dev\Hello.RS");
-        assert_eq!(arena.search("café", 10, || false)[0].path, r"C:\Dev\Café.txt");
+        assert_eq!(
+            arena.search("ext:rs hello", 10, || false)[0].path,
+            r"C:\Dev\Hello.RS"
+        );
+        assert_eq!(
+            arena.search("café", 10, || false)[0].path,
+            r"C:\Dev\Café.txt"
+        );
         assert!(arena.remove_by_parent_frn_and_name(0, 10, "Hello.RS"));
         assert!(arena.search("hello", 10, || false).is_empty());
         assert!(!arena.remove_by_parent_frn_and_name(0, 10, "Hello.RS"));
@@ -2706,13 +2693,7 @@ mod tests {
             r"C:\DirB\moved.txt"
         );
 
-        assert!(arena.rename_file_by_parent_frn(
-            0,
-            10,
-            "missing.txt",
-            11,
-            "upserted.txt"
-        ));
+        assert!(arena.rename_file_by_parent_frn(0, 10, "missing.txt", 11, "upserted.txt"));
         assert_eq!(
             arena.search("upserted.txt", 10, || false)[0].path,
             r"C:\DirB\upserted.txt"
@@ -2741,15 +2722,21 @@ mod tests {
         let _main_other = arena.add_child(other, "main.rs", false, 0, Some(15), true);
 
         let by_dir = arena.search("path:src", 10, || false);
-        assert!(by_dir
-            .iter()
-            .any(|hit| hit.path == r"D:\wincast\src\main.rs"));
-        assert!(by_dir
-            .iter()
-            .any(|hit| hit.path == r"D:\wincast\src\lib.rs"));
-        assert!(!by_dir
-            .iter()
-            .any(|hit| hit.path == r"D:\wincast\other\main.rs"));
+        assert!(
+            by_dir
+                .iter()
+                .any(|hit| hit.path == r"D:\wincast\src\main.rs")
+        );
+        assert!(
+            by_dir
+                .iter()
+                .any(|hit| hit.path == r"D:\wincast\src\lib.rs")
+        );
+        assert!(
+            !by_dir
+                .iter()
+                .any(|hit| hit.path == r"D:\wincast\other\main.rs")
+        );
 
         let cross = arena.search(r"path:src\main", 10, || false);
         assert_eq!(cross.len(), 1);
@@ -2760,12 +2747,16 @@ mod tests {
         assert_eq!(combined[0].path, r"D:\wincast\src\main.rs");
 
         let negated = arena.search("ext:rs !path:src", 10, || false);
-        assert!(negated
-            .iter()
-            .any(|hit| hit.path == r"D:\wincast\other\main.rs"));
-        assert!(!negated
-            .iter()
-            .any(|hit| hit.path == r"D:\wincast\src\main.rs"));
+        assert!(
+            negated
+                .iter()
+                .any(|hit| hit.path == r"D:\wincast\other\main.rs")
+        );
+        assert!(
+            !negated
+                .iter()
+                .any(|hit| hit.path == r"D:\wincast\src\main.rs")
+        );
     }
 
     #[test]

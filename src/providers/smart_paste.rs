@@ -104,7 +104,9 @@ fn translation_cache_key(text: &str, target_lang: &str) -> Option<TranslationCac
 
 pub fn lookup_cached_translation(text: &str, target_lang: &str) -> Option<TranslationResult> {
     let key = translation_cache_key(text, target_lang)?;
-    let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = translation_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     guard.entries.get(&key).cloned()
 }
 
@@ -116,7 +118,9 @@ fn store_cached_translation(text: &str, target_lang: &str, result: &TranslationR
     if entry_bytes > TRANSLATE_CACHE_MAX_BYTES {
         return;
     }
-    let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = translation_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(old) = guard.entries.pop(&key) {
         guard.total_bytes = guard.total_bytes.saturating_sub(old.translated.len());
     }
@@ -124,24 +128,22 @@ fn store_cached_translation(text: &str, target_lang: &str, result: &TranslationR
         let Some((_, evicted)) = guard.entries.pop_lru() else {
             break;
         };
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(evicted.translated.len());
+        guard.total_bytes = guard.total_bytes.saturating_sub(evicted.translated.len());
     }
     while guard.total_bytes.saturating_add(entry_bytes) > TRANSLATE_CACHE_MAX_BYTES {
         let Some((_, evicted)) = guard.entries.pop_lru() else {
             break;
         };
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(evicted.translated.len());
+        guard.total_bytes = guard.total_bytes.saturating_sub(evicted.translated.len());
     }
     guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
     guard.entries.put(key, result.clone());
 }
 
 pub fn clear_translation_cache() {
-    let mut guard = translation_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = translation_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     guard.entries.clear();
     guard.total_bytes = 0;
 }
@@ -322,7 +324,19 @@ pub fn detect_script(text: &str) -> DetectedScript {
 fn is_vietnamese_char(ch: char) -> bool {
     matches!(
         ch,
-        'ă' | 'Ă' | 'â' | 'Â' | 'đ' | 'Đ' | 'ê' | 'Ê' | 'ô' | 'Ô' | 'ơ' | 'Ơ' | 'ư' | 'Ư'
+        'ă' | 'Ă'
+            | 'â'
+            | 'Â'
+            | 'đ'
+            | 'Đ'
+            | 'ê'
+            | 'Ê'
+            | 'ô'
+            | 'Ô'
+            | 'ơ'
+            | 'Ơ'
+            | 'ư'
+            | 'Ư'
             | '\u{1EA0}'..='\u{1EF9}'
     )
 }
@@ -341,10 +355,7 @@ pub fn clean_plain_text(text: &str) -> String {
     let mut lines = Vec::new();
     let mut prev_blank = false;
     for raw_line in normalized.lines() {
-        let collapsed: String = raw_line
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let collapsed: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.is_empty() {
             if !lines.is_empty() && !prev_blank {
                 lines.push(String::new());
@@ -464,7 +475,11 @@ pub fn sanitize_ai_paste_output(raw: &str) -> String {
     s
 }
 
-fn run_ai_transform_blocking(config: &AiConfig, system_prompt: &str, user_prompt: &str) -> Result<String> {
+fn run_ai_transform_blocking(
+    config: &AiConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
     let mut cfg = config.clone();
     cfg.system_prompt = Some(system_prompt.to_string());
 
@@ -576,8 +591,7 @@ impl SmartPasteProvider {
         if let Ok(guard) = self.last_source.read() {
             let trimmed = guard.trim();
             if !trimmed.is_empty() {
-                let (clipped, truncated) =
-                    clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
+                let (clipped, truncated) = clip_utf8_prefix(trimmed, MAX_SMART_PASTE_SOURCE_BYTES);
                 return (clipped.to_string(), truncated);
             }
         }
@@ -735,9 +749,7 @@ impl Provider for SmartPasteProvider {
                     PreviewMetaRow::new(
                         "Status",
                         if translate_too_long {
-                            format!(
-                                "Too long for fast translate (max {MAX_TRANSLATE_CHARS} chars)"
-                            )
+                            format!("Too long for fast translate (max {MAX_TRANSLATE_CHARS} chars)")
                         } else if from_clipboard {
                             "Press Enter to translate".to_string()
                         } else {
@@ -857,10 +869,7 @@ impl Provider for SmartPasteProvider {
                 is_code: false,
                 image_path: None,
                 meta: vec![
-                    PreviewMetaRow::new(
-                        "Lines",
-                        format!("{} → 1", source_line_count.max(1)),
-                    ),
+                    PreviewMetaRow::new("Lines", format!("{} → 1", source_line_count.max(1))),
                     PreviewMetaRow::new("Engine", "Local (0ms)"),
                     PreviewMetaRow::new(
                         "Length",
@@ -983,7 +992,12 @@ fn make_sp_item(
             ActionItem::new("paste", "Paste to Active App", "Enter"),
             ActionItem::new("copy", "Copy Transformed Text", "Ctrl+Shift+C"),
         ],
-        keywords: vec!["smart".into(), "paste".into(), "translate".into(), "sp".into()],
+        keywords: vec![
+            "smart".into(),
+            "paste".into(),
+            "translate".into(),
+            "sp".into(),
+        ],
     }
 }
 
@@ -996,12 +1010,27 @@ mod tests {
 
     #[test]
     fn detects_scripts_accurately() {
-        assert_eq!(detect_script("今天天气真不错，我们去吃饭吧"), DetectedScript::Chinese);
-        assert_eq!(detect_script("お疲れ様です、明日の会議は10時からです"), DetectedScript::Japanese);
-        assert_eq!(detect_script("안녕하세요 오늘 날씨가 좋네요"), DetectedScript::Korean);
-        assert_eq!(detect_script("Hôm nay trời đẹp quá, đi ăn cơm nhé"), DetectedScript::Vietnamese);
+        assert_eq!(
+            detect_script("今天天气真不错，我们去吃饭吧"),
+            DetectedScript::Chinese
+        );
+        assert_eq!(
+            detect_script("お疲れ様です、明日の会議は10時からです"),
+            DetectedScript::Japanese
+        );
+        assert_eq!(
+            detect_script("안녕하세요 오늘 날씨가 좋네요"),
+            DetectedScript::Korean
+        );
+        assert_eq!(
+            detect_script("Hôm nay trời đẹp quá, đi ăn cơm nhé"),
+            DetectedScript::Vietnamese
+        );
         assert_eq!(detect_script("Привет, как дела?"), DetectedScript::Cyrillic);
-        assert_eq!(detect_script("Hello world 123!"), DetectedScript::EnglishAscii);
+        assert_eq!(
+            detect_script("Hello world 123!"),
+            DetectedScript::EnglishAscii
+        );
         assert!(detect_script("今天天气真不错").is_likely_non_english());
         assert!(!detect_script("Hello world").is_likely_non_english());
     }
@@ -1010,14 +1039,23 @@ mod tests {
     fn parses_google_gtx_json_response() {
         let payload = serde_json::json!([
             [
-                ["The weather is really nice today, ", "今天天气真不错，", null, null, 10],
+                [
+                    "The weather is really nice today, ",
+                    "今天天气真不错，",
+                    null,
+                    null,
+                    10
+                ],
                 ["let's go eat.", "我们去吃饭吧", null, null, 10]
             ],
             null,
             "zh-CN"
         ]);
         let parsed = parse_gtx_response(&payload).unwrap();
-        assert_eq!(parsed.translated, "The weather is really nice today, let's go eat.");
+        assert_eq!(
+            parsed.translated,
+            "The weather is really nice today, let's go eat."
+        );
         assert_eq!(parsed.detected_lang_code, "zh-CN");
         assert_eq!(parsed.detected_lang_name, "Chinese (Simplified)");
     }
@@ -1036,13 +1074,19 @@ mod tests {
             strip_tracking_params(dirty).as_deref(),
             Some("https://example.com/watch?v=abc123#t=10")
         );
-        assert_eq!(strip_tracking_params("https://example.com/watch?v=abc123"), None);
+        assert_eq!(
+            strip_tracking_params("https://example.com/watch?v=abc123"),
+            None
+        );
         assert_eq!(strip_tracking_params("not a url"), None);
     }
 
     #[test]
     fn sanitizes_ai_paste_output() {
-        assert_eq!(sanitize_ai_paste_output("```text\nHello there\n```"), "Hello there");
+        assert_eq!(
+            sanitize_ai_paste_output("```text\nHello there\n```"),
+            "Hello there"
+        );
         assert_eq!(sanitize_ai_paste_output("\"Hello there\""), "Hello there");
         assert_eq!(sanitize_ai_paste_output("Line 1\nLine 2"), "Line 1\nLine 2");
     }

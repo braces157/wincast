@@ -24,12 +24,12 @@
 
 ## Why Wincast?
 
-Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft** to Windows in a single self-contained native Rust executable — zero Electron overhead, zero background browser engine, 0% idle CPU, and crisp Win32 DWM Mica / Acrylic glass in both Dark and Light themes.
+Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft** to Windows in a single self-contained native Rust executable — zero Electron overhead, zero background browser engine, and native Win32 DWM Mica / Acrylic glass in both Dark and Light themes.
 
-- **Instant zero-flash open:** Uses Win32 `DWMWA_CLOAK` + `DwmFlush()` to keep the window hidden until the software renderer finishes presenting frame 0 — snapping straight onto screen with zero gray backdrop flash or sluggish opacity fade.
-- **Full Mode & Simple Mode:** Choose between the full fixed-frame canvas (`Compact 780×490`, `Default 920×580`, `Large 1040×640`) with the `Alt+1–5` Favorites Dock and Live Root Inspector, or toggle **Simple Mode** in *Settings → Appearance* to open as a floating `56px` Spotlight-style search bar that expands smoothly downward into a clean single-column list (`640×440`, `720×480`, `820×540`) as you type.
-- **Visual Appearance & HiDPI 1:1 Craft:** Pick **Mica**, **Acrylic**, or **Solid** materials, **6 WCAG-verified Accent Presets** (Fluent Sky, Indigo, Orchid, Coral, Emerald, Monochrome), Dark / Light / System themes, Comfortable or Compact density, and crisp 1:1 HiDPI native app icons (256px Lanczos-3 resampling) with async clipboard image thumbnails.
-- **Native File Search & Optional Instant NTFS Service:** Zero-admin parallel walker + live `ReadDirectoryChangesW` watcher out of the box, with an optional elevated `WincastNtfsIndex` Windows service that reads NTFS MFT/USN journals for instant whole-disk search over millions of files.
+- **Instant zero-flash open:** Keeps the launcher hidden via DWM cloaking until frame 0 is presented, avoiding backdrop flashes on open.
+- **Full Mode & Simple Mode:** Switch between the full fixed-frame canvas (with the `Alt+1–5` Favorites Dock and Live Root Inspector) and **Simple Mode** in *Settings → Appearance*, which opens as a compact Spotlight-style search bar that expands downward as you type.
+- **Visual Appearance & HiDPI Craft:** Pick **Mica**, **Acrylic**, or **Solid** materials, **6 WCAG-verified Accent Presets** (Fluent Sky, Indigo, Orchid, Coral, Emerald, Monochrome), Dark / Light / System themes, Comfortable or Compact density, and HiDPI native app icons with async clipboard thumbnails.
+- **Native File Search & Optional Instant NTFS Service:** Zero-admin parallel walker + live directory watcher out of the box, with an optional elevated `WincastNtfsIndex` Windows service that reads NTFS MFT/USN journals for whole-disk search.
 - **Favorites, System-Wide Global Hotkeys & Custom Aliases:** Pin any app or command (`Ctrl+D`), bind a global Windows hotkey to any app, command, or window snap layout (`Ctrl+H`), and assign short instant-launch aliases (`f`, `ai`, `v`).
 - **Fully Customizable Keybinds & 8-Tab Live Settings (`Ctrl+,`):** Rebind any in-app shortcut (including single keys like `Tab`, `F1`–`F12`, `Shift+Enter`, or any `Ctrl`/`Alt` chord) with a click-to-record picker — all persisted in SQLite and applied live without restarting.
 
@@ -93,8 +93,10 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
 | **Applications & Open Windows** | Start Menu + Microsoft Store (UWP) discovery with 1:1 HiDPI 256px Lanczos-3 icons, frecency ranking, **Run as Administrator** (`Ctrl+Shift+Enter`), **Reveal in Explorer** (`Ctrl+E`), window focus/close/quit |
 | **Search Files (`f `)** | Inline Root Search file hits + dedicated split-pane view with `All` / `Folders` / `Documents` / `Images` / `Code` / `Archives` filters (`Ctrl+F`), folder drill-in (`Tab`), lazy code & image preview, `Everything`-style operators (`ext:rs !target`) |
 | **Favorites, Hotkeys & Aliases** | Pin items to the top (`Ctrl+D`), bind global Windows hotkeys to any app/command/window layout (`Ctrl+H`), set short custom aliases (`f` → Search Files, `v` → VS Code) |
-| **Window Management (`wm `)** | DWM shadow-compensated snapping: Halves, Thirds, Two-Thirds, Center 70%, Maximize, Next/Previous Monitor — all bindable to global hotkeys |
+| **Window Management & Virtual Desktops (`wm `)** | DWM shadow-compensated snapping (Halves, Thirds, Two-Thirds, Center, Maximize, Next/Previous Monitor) plus Windows 11 virtual desktop switching and window moves — all bindable to global hotkeys |
+| **Kill Process (`kill `)** | Live process tree search grouped by application or exact PID, with process-identity verification and descendant termination |
 | **Clipboard History (`cb `)** | Local SQLite + async PNG thumbnail history with `All / Text / Images / Colors / Links / Files` filter pills, live color swatches, pinning, deduplication, direct paste (`SendInput`), and automatic UIPI elevation fallback |
+| **Smart Paste (`sp `)** | Instant offline text cleanup (plain text, single-line join, tracking-URL strip) plus optional translation and AI rewrite; passive clipboard browsing never sends network requests until you explicitly invoke a cloud transform |
 | **Quicklinks & Snippets** | Built-in Library manager in Settings (`{query}` URL templates + `{date}`, `{time}`, `{clipboard}` snippet tokens) |
 | **Calculator & Utilities** | Instant math, unit & live/offline multi-currency conversions (`fend-core`) with big-metric Inspector hero, direct URL/path opener, HEX/RGB/HSL color converter, UUID v4 & strong password generator, Unix epoch converter |
 | **Full-Canvas Ask AI (`ai ` / `Tab`)** | Streaming AI chat rendered across the full body canvas with structured monospace code blocks, **Ollama**, **OpenAI**, **Anthropic**, **Gemini**, **DeepSeek**, and OpenAI-compatible endpoints, plus Windows Credential Manager API key storage |
@@ -150,7 +152,7 @@ Post once per tap. A successful return means Windows queued the message. If Winc
 
 ### Prerequisites
 - **Windows 10 / 11** (64-bit)
-- **Rust toolchain** (`rustup`, Edition 2024 / Rust 1.85+) with MSVC build tools (`x86_64-pc-windows-msvc`)
+- **Rust toolchain** (`rustup`, Edition 2024 / Rust 1.95+ for locked Slint 1.19) with MSVC build tools (`x86_64-pc-windows-msvc`)
 
 ### Build & Run
 ```powershell
@@ -178,28 +180,16 @@ Wincast works immediately without admin privileges using its parallel local inde
 
 ## Architecture
 
-```text
-wincast/
-├── src/
-│   ├── main.rs            # Entry point, single-instance guard, winit/Slint lifecycle & DWM uncloak
-│   ├── app_state.rs       # UI state machine, Simple Mode geometry sync, keybind router, icon pipeline
-│   ├── inspector.rs       # Data-backed Root Inspector, Favorites Dock builder, Markdown block parser
-│   ├── ui_bridge.rs       # Inspector/Dock bindings, color swatches, streaming AI canvas bridge
-│   ├── settings_ui.rs     # Live Settings sync, global hotkey registration, Library CRUD
-│   ├── core/              # SearchEngine, frecency/Favorites/Aliases ranking, AppSettings, SQLite WAL
-│   ├── indexer/           # Parallel walker, ReadDirectoryChangesW, NTFS MFT/USN Windows service
-│   ├── platform/          # Win32 Mica/Acrylic + DWMWA_CLOAK host, HiDPI icon loader, tray & hotkeys
-│   ├── providers/         # Apps, Files, Clipboard, Calculator, Utilities, Window Mgmt, Quicklinks, System
-│   └── extensions/        # Streaming AI Chat + Script Commands
-├── ui/
-│   ├── app.slint          # Root launcher window (Full & Simple Modes) & keyboard capture router
-│   ├── theme.slint        # WCAG 2.1 AA Dark & Light glass tokens + 6 Accent Presets
-│   └── components/        # SearchBar, FavoritesDock, ResultList, PreviewPane, AiPanel, ActionPanel, FooterBar, Settings tabs
-├── assets/                # Brand identity marks, crafted gradient category SVGs, Windows .ico resources
-└── website/               # Interactive Wincast landing page & live launcher showcase
-```
+Wincast is organized into five clear boundaries:
 
-Visual tokens and automated WCAG 2.1 AA / brand-SVG invariants are defined and enforced directly in [ui/theme.slint](ui/theme.slint) and [tests/design_invariants.rs](tests/design_invariants.rs).
+- **`src/` shell & UI bridge (`main`, `app_state`, `settings_ui`, `inspector`, `ui_bridge`)** — winit/Slint lifecycle, launcher state machine, live settings sync, inspector snapshots, and Slint bindings.
+- **`src/core/`** — search engine, frecency/favorites/alias ranking, typed settings, and SQLite WAL persistence.
+- **`src/indexer/`** — in-memory file arena, parallel directory walker, live watcher, query engine, and optional NTFS MFT/USN Windows service.
+- **`src/platform/`** — Win32 DWM/Mica/Acrylic window host, global hotkeys & message loop, HiDPI icon extraction, clipboard/paste, monitor management, virtual desktops, and Explorer-delegated launching.
+- **`src/providers/` & `src/extensions/`** — modular search/action providers (Apps, Files, Clipboard, Smart Paste, Kill Process, Window Management, Calculator, Utilities, Quicklinks, System Commands) plus streaming AI chat and script commands.
+- **`ui/` & `assets/`** — Slint UI components, WCAG 2.1 AA theme tokens, and brand vector assets.
+
+Visual tokens and automated WCAG 2.1 AA / brand-SVG invariants are enforced directly in [ui/theme.slint](ui/theme.slint) and [tests/design_invariants.rs](tests/design_invariants.rs).
 
 ---
 

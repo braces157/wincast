@@ -52,9 +52,7 @@ pub fn is_launch_at_startup_enabled() -> bool {
     if status != ERROR_SUCCESS || byte_len <= 2 {
         return false;
     }
-    if (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
-        || byte_len > MAX_STARTUP_VALUE_BYTES
-    {
+    if (value_type != REG_SZ && value_type != REG_EXPAND_SZ) || byte_len > MAX_STARTUP_VALUE_BYTES {
         return false;
     }
 
@@ -131,7 +129,10 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
         let command = startup_command_for_exe(&exe);
         let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = unsafe {
-            std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * std::mem::size_of::<u16>())
+            std::slice::from_raw_parts(
+                wide.as_ptr().cast::<u8>(),
+                wide.len() * std::mem::size_of::<u16>(),
+            )
         };
 
         let mut hkey = HKEY::default();
@@ -149,19 +150,31 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
             )
         };
         if open_res != ERROR_SUCCESS {
-            return Err(anyhow!("RegCreateKeyExW failed for Run key: {:?}", open_res));
+            return Err(anyhow!(
+                "RegCreateKeyExW failed for Run key: {:?}",
+                open_res
+            ));
         }
         let _guard = RegKeyGuard(hkey);
 
         let set_res = unsafe { RegSetValueExW(hkey, RUN_VALUE_NAME, None, REG_SZ, Some(bytes)) };
         if set_res != ERROR_SUCCESS {
-            return Err(anyhow!("RegSetValueExW failed for Wincast startup: {:?}", set_res));
+            return Err(anyhow!(
+                "RegSetValueExW failed for Wincast startup: {:?}",
+                set_res
+            ));
         }
         Ok(())
     } else {
         let mut hkey = HKEY::default();
         let open_res = unsafe {
-            RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_SET_VALUE, &mut hkey)
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
         };
         if open_res == ERROR_FILE_NOT_FOUND {
             return Ok(());
@@ -175,7 +188,10 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
         if del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND {
             Ok(())
         } else {
-            Err(anyhow!("RegDeleteValueW failed for Wincast startup: {:?}", del_res))
+            Err(anyhow!(
+                "RegDeleteValueW failed for Wincast startup: {:?}",
+                del_res
+            ))
         }
     }
 }
@@ -187,7 +203,10 @@ mod tests {
     #[test]
     fn formats_quoted_background_startup_command() {
         let cmd = startup_command_for_exe(Path::new(r"C:\Program Files\Wincast\wincast.exe"));
-        assert_eq!(cmd, "\"C:\\Program Files\\Wincast\\wincast.exe\" --background");
+        assert_eq!(
+            cmd,
+            "\"C:\\Program Files\\Wincast\\wincast.exe\" --background"
+        );
     }
 
     #[test]
@@ -201,7 +220,10 @@ mod tests {
             r"C:\Program Files\Wincast\Wincast.exe --background",
             exe
         ));
-        assert!(startup_command_matches_exe(r"\\?\C:/Program Files/Wincast/Wincast.exe", exe));
+        assert!(startup_command_matches_exe(
+            r"\\?\C:/Program Files/Wincast/Wincast.exe",
+            exe
+        ));
         assert!(!startup_command_matches_exe(
             r#""C:\Other\wincast.exe" --background"#,
             exe

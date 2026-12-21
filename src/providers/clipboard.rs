@@ -218,9 +218,10 @@ impl Provider for ClipboardProvider {
                 };
                 if let Some(path) = removed
                     && let Err(err) = std::fs::remove_file(&path)
-                        && err.kind() != std::io::ErrorKind::NotFound {
-                            eprintln!("Failed to remove clipboard image {path}: {err}");
-                        }
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("Failed to remove clipboard image {path}: {err}");
+                }
                 Ok(ExecOutcome::RefreshResults)
             }
             "clear_unpinned" => Ok(ExecOutcome::ConfirmClearClipboard),
@@ -236,7 +237,10 @@ fn load_entry(storage: &Arc<Mutex<Storage>>, clip_id: i64) -> Result<ClipboardEn
         .ok_or_else(|| anyhow!("Clipboard entry {clip_id} not found"))
 }
 
-fn load_entry_and_maybe_bump(storage: &Arc<Mutex<Storage>>, clip_id: i64) -> Result<ClipboardEntry> {
+fn load_entry_and_maybe_bump(
+    storage: &Arc<Mutex<Storage>>,
+    clip_id: i64,
+) -> Result<ClipboardEntry> {
     let guard = storage.lock().map_err(|_| anyhow!("storage poisoned"))?;
     let entry = guard
         .get_clipboard(clip_id)?
@@ -263,12 +267,7 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn build_subtitle(
-    pinned: bool,
-    source_app: Option<&str>,
-    summary: String,
-    age: &str,
-) -> String {
+fn build_subtitle(pinned: bool, source_app: Option<&str>, summary: String, age: &str) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(4);
     if pinned {
         parts.push("Pinned".into());
@@ -302,7 +301,12 @@ fn entry_to_result(
             } else {
                 IconSource::Symbol("image".into())
             },
-            build_subtitle(entry.pinned, entry.source_app.as_deref(), "Image".into(), &age),
+            build_subtitle(
+                entry.pinned,
+                entry.source_app.as_deref(),
+                "Image".into(),
+                &age,
+            ),
             if entry.pinned { "Pinned" } else { "Image" },
         )
     } else if entry.kind == "files" {
@@ -371,8 +375,16 @@ fn entry_to_result(
             actions.push(ActionItem::new("open_image", "Open Image", "Ctrl+O"));
         }
         ClipboardFilter::Text => {
-            actions.push(ActionItem::new("smart_paste", "Smart Paste / Translate", "Ctrl+T"));
-            actions.push(ActionItem::new("paste_trimmed", "Paste Plain", "Ctrl+Shift+V"));
+            actions.push(ActionItem::new(
+                "smart_paste",
+                "Smart Paste / Translate",
+                "Ctrl+T",
+            ));
+            actions.push(ActionItem::new(
+                "paste_trimmed",
+                "Paste Plain",
+                "Ctrl+Shift+V",
+            ));
         }
         _ => {}
     }
@@ -456,7 +468,10 @@ mod tests {
             let (f_id, _) = guard
                 .upsert_clipboard_files_with_source(
                     "files_hash_1",
-                    &[PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")],
+                    &[
+                        PathBuf::from(r"C:\tmp\a.txt"),
+                        PathBuf::from(r"C:\tmp\b.txt"),
+                    ],
                     Some("Explorer"),
                     100,
                 )
@@ -490,7 +505,10 @@ mod tests {
             ExecOutcome::PasteFiles(paths) => {
                 assert_eq!(
                     paths,
-                    vec![PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")]
+                    vec![
+                        PathBuf::from(r"C:\tmp\a.txt"),
+                        PathBuf::from(r"C:\tmp\b.txt")
+                    ]
                 );
             }
             other => panic!("expected PasteFiles, got {other:?}"),
@@ -531,9 +549,17 @@ mod tests {
         let env = ExecEnv::new(0, Arc::clone(&storage), std::env::temp_dir());
 
         // With bump disabled, last_copied_at remains 100.
-        let _ = provider.execute(&format!("clip:{old_id}"), "paste", &env).unwrap();
+        let _ = provider
+            .execute(&format!("clip:{old_id}"), "paste", &env)
+            .unwrap();
         assert_eq!(
-            storage.lock().unwrap().get_clipboard(old_id).unwrap().unwrap().last_copied_at,
+            storage
+                .lock()
+                .unwrap()
+                .get_clipboard(old_id)
+                .unwrap()
+                .unwrap()
+                .last_copied_at,
             100
         );
 
@@ -546,9 +572,18 @@ mod tests {
             };
             settings.save(&guard).unwrap();
         }
-        let _ = provider.execute(&format!("clip:{old_id}"), "paste", &env).unwrap();
+        let _ = provider
+            .execute(&format!("clip:{old_id}"), "paste", &env)
+            .unwrap();
         assert!(
-            storage.lock().unwrap().get_clipboard(old_id).unwrap().unwrap().last_copied_at > 100
+            storage
+                .lock()
+                .unwrap()
+                .get_clipboard(old_id)
+                .unwrap()
+                .unwrap()
+                .last_copied_at
+                > 100
         );
     }
 }

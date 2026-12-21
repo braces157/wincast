@@ -38,6 +38,24 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
+impl RpcResponse {
+    pub(super) fn validate(self, expected_id: u64) -> Result<Result<ExtensionView, RpcError>> {
+        anyhow::ensure!(
+            self.id == expected_id,
+            "Mismatched JSON-RPC id (expected {expected_id}, got {})",
+            self.id
+        );
+        match (self.result, self.error) {
+            (Some(view), None) => Ok(Ok(view)),
+            (None, Some(error)) => Ok(Err(error)),
+            (None, None) => anyhow::bail!("Extension response omitted both result and error"),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("Extension response included both result and error")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ExtensionView {
@@ -126,7 +144,10 @@ mod action_item_vec_serde {
         destructive: bool,
     }
 
-    pub fn serialize<S: Serializer>(items: &[ActionItem], serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        items: &[ActionItem],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let wire: Vec<ActionWire> = items
             .iter()
             .map(|a| ActionWire {
@@ -158,6 +179,35 @@ mod action_item_vec_serde {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_validation_requires_the_expected_id_and_one_outcome() {
+        let mut response = RpcResponse {
+            id: 1,
+            result: None,
+            error: None,
+        };
+        assert!(response.clone().validate(1).is_err());
+        let error = RpcError {
+            code: 7,
+            message: "failed".into(),
+            data: None,
+        };
+        response.error = Some(error.clone());
+        assert!(response.clone().validate(2).is_err());
+        assert_eq!(response.clone().validate(1).unwrap(), Err(error));
+        response.result = Some(ExtensionView::List {
+            title: "OK".into(),
+            placeholder: None,
+            items: vec![],
+        });
+        assert!(response.clone().validate(1).is_err());
+        response.error = None;
+        assert_eq!(
+            response.clone().validate(1).unwrap().unwrap(),
+            response.result.unwrap()
+        );
+    }
 
     #[test]
     fn roundtrip_rpc_request_and_list_view() {
@@ -203,8 +253,7 @@ mod tests {
             }),
             error: None,
         };
-        let d_rt: RpcResponse =
-            decode_ndjson_line(&encode_ndjson_line(&detail).unwrap()).unwrap();
+        let d_rt: RpcResponse = decode_ndjson_line(&encode_ndjson_line(&detail).unwrap()).unwrap();
         assert_eq!(detail, d_rt);
 
         let form = RpcResponse {

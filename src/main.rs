@@ -158,7 +158,11 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
     })
 }
 
-slint::include_modules!();
+#[allow(clippy::todo)]
+mod slint_generated {
+    slint::include_modules!();
+}
+pub use slint_generated::*;
 
 type UiContext = (Arc<SharedRuntime>, Rc<RefCell<UiState>>, Weak<AppWindow>);
 
@@ -282,11 +286,13 @@ fn main() -> anyhow::Result<()> {
                     crate::core::cleanup_files(&to_delete);
                 }
                 if let Ok(storage) = storage_cleanup.lock()
-                    && let Ok(orphans) = storage
-                        .cleanup_orphaned_clipboard_images_older_than(&clip_dir, Duration::from_secs(60))
-                    {
-                        pruned_any |= orphans > 0;
-                    }
+                    && let Ok(orphans) = storage.cleanup_orphaned_clipboard_images_older_than(
+                        &clip_dir,
+                        Duration::from_secs(60),
+                    )
+                {
+                    pruned_any |= orphans > 0;
+                }
                 let wal_large = std::fs::metadata(Storage::data_dir().join("wincast.db-wal"))
                     .map(|m| m.len() > 2 * 1024 * 1024)
                     .unwrap_or(false);
@@ -300,7 +306,11 @@ fn main() -> anyhow::Result<()> {
     let ui = Rc::new(RefCell::new(UiState::new()));
 
     let app = AppWindow::new()?;
-    let initial_settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let initial_settings = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let sys_dark = system_uses_dark_mode();
     let dark = initial_settings.theme_mode.resolve_dark(sys_dark);
     apply_settings_to_runtime(&rt, &app, &initial_settings, sys_dark);
@@ -601,7 +611,11 @@ fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<U
         if host.launcher_hwnd() == 0 {
             let hwnd = slint_win.with_winit_window(hwnd_from_winit).unwrap_or(0);
             if hwnd != 0 {
-                let settings = rt_blur.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let settings = rt_blur
+                    .settings
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let dark = settings.theme_mode.resolve_dark(system_uses_dark_mode());
                 configure_window(hwnd, dark);
                 set_backdrop_mode(hwnd, settings.surface_opacity.to_backdrop_mode());
@@ -753,9 +767,15 @@ mod visual_snapshots {
         let mut rgba = Vec::with_capacity(width * height * 4);
         for px in pixels {
             let inv_a = 255u16.saturating_sub(u16::from(px.alpha));
-            let r = px.red.saturating_add(((u16::from(bg[0]) * inv_a + 127) / 255) as u8);
-            let g = px.green.saturating_add(((u16::from(bg[1]) * inv_a + 127) / 255) as u8);
-            let b = px.blue.saturating_add(((u16::from(bg[2]) * inv_a + 127) / 255) as u8);
+            let r = px
+                .red
+                .saturating_add(((u16::from(bg[0]) * inv_a + 127) / 255) as u8);
+            let g = px
+                .green
+                .saturating_add(((u16::from(bg[1]) * inv_a + 127) / 255) as u8);
+            let b = px
+                .blue
+                .saturating_add(((u16::from(bg[2]) * inv_a + 127) / 255) as u8);
             rgba.extend_from_slice(&[r, g, b, 255]);
         }
         let file = File::create(path).expect("create snapshot png");
@@ -814,9 +834,21 @@ mod visual_snapshots {
     }
 
     fn assert_fixed_size(win: &AppWindow, host: &WindowHost, stage: &str) {
-        assert_eq!(win.get_window_width(), 920.0, "window_width drifted at {stage}");
-        assert_eq!(win.get_window_height(), 580.0, "window_height drifted at {stage}");
-        assert_eq!(host.launcher_size(), (920, 580), "host launcher_size drifted at {stage}");
+        assert_eq!(
+            win.get_window_width(),
+            920.0,
+            "window_width drifted at {stage}"
+        );
+        assert_eq!(
+            win.get_window_height(),
+            580.0,
+            "window_height drifted at {stage}"
+        );
+        assert_eq!(
+            host.launcher_size(),
+            (920, 580),
+            "host launcher_size drifted at {stage}"
+        );
     }
 
     #[test]
@@ -828,8 +860,7 @@ mod visual_snapshots {
             .unwrap_or_else(|| std::env::temp_dir().join("wincast_visual_snapshots"));
         std::fs::create_dir_all(&out_dir).expect("create snapshot dir");
 
-        let temp_base =
-            std::env::temp_dir().join(format!("wincast_vis_ws_{}", std::process::id()));
+        let temp_base = std::env::temp_dir().join(format!("wincast_vis_ws_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_base);
         std::fs::create_dir_all(&temp_base).unwrap();
 
@@ -852,7 +883,10 @@ mod visual_snapshots {
         let _ = storage.upsert_currency_rate("VND", 25_410.0, now);
         let _ = storage.upsert_clipboard_text_at("cargo build --release", now - 3600);
         let _ = storage.upsert_clipboard_text_at("https://github.com/braces157/wincast", now - 900);
-        let _ = storage.upsert_clipboard_text_at("Meeting moved to 3pm — ready to review Wincast v2.", now - 300);
+        let _ = storage.upsert_clipboard_text_at(
+            "Meeting moved to 3pm — ready to review Wincast v2.",
+            now - 300,
+        );
         let _ = storage.upsert_clipboard_text_at("#60CDFF", now - 60);
         let _ = storage.upsert_hotkey(&crate::core::types::HotkeyBinding {
             id: "100".into(),
@@ -945,7 +979,10 @@ mod visual_snapshots {
         const LIGHT_BG: [u8; 3] = [0xDF, 0xE6, 0xF3];
 
         // Pre-warm shell icons for indexed source files.
-        for path in [repo_root.join("src\\main.rs"), repo_root.join("ui\\app.slint")] {
+        for path in [
+            repo_root.join("src\\main.rs"),
+            repo_root.join("ui\\app.slint"),
+        ] {
             let (tx, rx) = std::sync::mpsc::channel();
             rt.icons.request(
                 path.to_string_lossy().to_string(),
@@ -960,13 +997,23 @@ mod visual_snapshots {
         app.set_query(SharedString::new());
         run_sync_query(&rt, &ui, &app, "");
         assert_fixed_size(&app, &rt.host, "root_search_dark");
-        render_shot(&sw, &clock_ms, &out_dir.join("root-search-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("root-search-dark.png"),
+            DARK_BG,
+        );
 
         // 2. Math & Currency (Dark): Calculator card + Big Metric Hero + Multi-FX breakdown
         app.set_query(SharedString::from("100 usd to vnd"));
         run_sync_query(&rt, &ui, &app, "100 usd to vnd");
         assert_fixed_size(&app, &rt.host, "math_currency_dark");
-        render_shot(&sw, &clock_ms, &out_dir.join("math-currency-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("math-currency-dark.png"),
+            DARK_BG,
+        );
 
         // 3. Clipboard History (Dark): Filter pills + Live Color Swatch Hero (#60CDFF)
         ui.borrow_mut().mode = ViewMode::Clipboard;
@@ -998,20 +1045,35 @@ mod visual_snapshots {
         assert_fixed_size(&app, &rt.host, "search_files_dark");
         assert!(app.get_is_split_mode());
         assert!(app.get_show_preview());
-        render_shot(&sw, &clock_ms, &out_dir.join("search-files-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("search-files-dark.png"),
+            DARK_BG,
+        );
 
         // 6. Action Panel (Dark): Selected target header + accent row + tactile keycaps
         app.set_action_panel_open(true);
         filter_actions(&ui, &app, "");
         assert_fixed_size(&app, &rt.host, "action_panel_dark");
-        render_shot(&sw, &clock_ms, &out_dir.join("action-panel-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("action-panel-dark.png"),
+            DARK_BG,
+        );
         app.set_action_panel_open(false);
 
         // 7. Settings Appearance (Dark): Visual Mica/Acrylic/Solid cards + 6 Accent Swatches
         open_settings_view(&rt, &app);
         app.set_settings_tab(1);
         assert_fixed_size(&app, &rt.host, "settings_appearance_dark");
-        render_shot(&sw, &clock_ms, &out_dir.join("settings-appearance-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("settings-appearance-dark.png"),
+            DARK_BG,
+        );
 
         // 8. Light Mode: Settings Appearance + Hero Root Search
         {
@@ -1024,14 +1086,24 @@ mod visual_snapshots {
         app.set_settings_state(st);
         app.set_settings_tab(1);
         assert_fixed_size(&app, &rt.host, "settings_appearance_light");
-        render_shot(&sw, &clock_ms, &out_dir.join("settings-appearance-light.png"), LIGHT_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("settings-appearance-light.png"),
+            LIGHT_BG,
+        );
 
         close_settings_view(&rt, &app);
         ui.borrow_mut().mode = ViewMode::Root;
         app.set_query(SharedString::new());
         run_sync_query(&rt, &ui, &app, "");
         assert_fixed_size(&app, &rt.host, "root_search_light");
-        render_shot(&sw, &clock_ms, &out_dir.join("root-search-light.png"), LIGHT_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("root-search-light.png"),
+            LIGHT_BG,
+        );
 
         // 9. Exact 175% Windows DPI (168 DPI = 1.75x) with 256x256 smooth curved native app icon
         {
@@ -1060,10 +1132,18 @@ mod visual_snapshots {
         app.set_preview_eyebrow(SharedString::from("Application"));
         app.set_preview_title(SharedString::from("Antigravity"));
         app.set_preview_subtitle(SharedString::from("Windows Application"));
-        app.set_preview_icon(crate::app_state::rgba_to_image_sized(&app_icon_256, hero_px));
+        app.set_preview_icon(crate::app_state::rgba_to_image_sized(
+            &app_icon_256,
+            hero_px,
+        ));
         app.set_preview_has_icon(true);
         app.set_show_preview(true);
-        render_shot(&sw, &clock_ms, &out_dir.join("root-search-dark-dpi175.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("root-search-dark-dpi175.png"),
+            DARK_BG,
+        );
 
         // 10. Simple Mode (Dark @ 2x DPI): Collapsed floating bar, expanded single-column list, and Settings card
         sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
@@ -1071,32 +1151,60 @@ mod visual_snapshots {
             let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
             s.simple_mode = true;
         }
-        let simple_settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let simple_settings = rt
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         ui.borrow_mut().mode = ViewMode::Root;
         app.set_mode_label(SharedString::new());
         app.set_query(SharedString::new());
         apply_settings_to_runtime(&rt, &app, &simple_settings, true);
         run_sync_query(&rt, &ui, &app, "");
         assert_eq!(rt.host.launcher_geometry(), (720, 56, 580));
-        assert_eq!((app.get_window_width(), app.get_window_height()), (720.0, 56.0));
+        assert_eq!(
+            (app.get_window_width(), app.get_window_height()),
+            (720.0, 56.0)
+        );
         sw.set_size(PhysicalSize::new(1440, 112));
-        render_shot(&sw, &clock_ms, &out_dir.join("simple-mode-collapsed-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("simple-mode-collapsed-dark.png"),
+            DARK_BG,
+        );
 
         app.set_query(SharedString::from("app"));
         handle_query_changed(&rt, &ui, &app, "app".into());
         run_sync_query(&rt, &ui, &app, "app");
         assert_eq!(rt.host.launcher_geometry(), (720, 480, 580));
-        assert_eq!((app.get_window_width(), app.get_window_height()), (720.0, 480.0));
+        assert_eq!(
+            (app.get_window_width(), app.get_window_height()),
+            (720.0, 480.0)
+        );
         assert!(!app.get_show_preview());
         sw.set_size(PhysicalSize::new(1440, 960));
-        render_shot(&sw, &clock_ms, &out_dir.join("simple-mode-expanded-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("simple-mode-expanded-dark.png"),
+            DARK_BG,
+        );
 
         open_settings_view(&rt, &app);
         app.set_settings_tab(1);
         assert_eq!(rt.host.launcher_geometry(), (920, 580, 580));
-        assert_eq!((app.get_window_width(), app.get_window_height()), (920.0, 580.0));
+        assert_eq!(
+            (app.get_window_width(), app.get_window_height()),
+            (920.0, 580.0)
+        );
         sw.set_size(PhysicalSize::new(1840, 1160));
-        render_shot(&sw, &clock_ms, &out_dir.join("simple-mode-settings-dark.png"), DARK_BG);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join("simple-mode-settings-dark.png"),
+            DARK_BG,
+        );
 
         close_settings_view(&rt, &app);
         assert_eq!(rt.host.launcher_geometry(), (720, 480, 580));
@@ -1125,11 +1233,27 @@ mod visual_snapshots {
                 let arch_y = -62.0 + 0.022 * px * px;
                 let dist_arch = (py - arch_y).abs();
                 let in_arch = px.abs() < 68.0 && py < 66.0;
-                let stroke_cov = if in_arch { (16.0 - dist_arch).clamp(0.0, 1.0) } else { 0.0 };
+                let stroke_cov = if in_arch {
+                    (16.0 - dist_arch).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let t = ((px + 68.0) / 136.0).clamp(0.0, 1.0);
-                let ar = if t < 0.35 { 66.0 + t * 500.0 } else { 234.0 - (t - 0.35) * 260.0 };
-                let ag = if t < 0.5 { 133.0 + t * 180.0 } else { 220.0 - (t - 0.5) * 140.0 };
-                let ab = if t < 0.5 { 244.0 - t * 300.0 } else { 94.0 + (t - 0.5) * 290.0 };
+                let ar = if t < 0.35 {
+                    66.0 + t * 500.0
+                } else {
+                    234.0 - (t - 0.35) * 260.0
+                };
+                let ag = if t < 0.5 {
+                    133.0 + t * 180.0
+                } else {
+                    220.0 - (t - 0.5) * 140.0
+                };
+                let ab = if t < 0.5 {
+                    244.0 - t * 300.0
+                } else {
+                    94.0 + (t - 0.5) * 290.0
+                };
                 let r = 252.0 * (1.0 - stroke_cov) + ar.clamp(0.0, 255.0) * stroke_cov;
                 let g = 253.0 * (1.0 - stroke_cov) + ag.clamp(0.0, 255.0) * stroke_cov;
                 let b = 255.0 * (1.0 - stroke_cov) + ab.clamp(0.0, 255.0) * stroke_cov;

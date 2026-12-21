@@ -15,9 +15,7 @@ use crate::core::settings::{
 };
 use crate::core::storage::Storage;
 use crate::core::types::{HotkeyBinding, Quicklink, Snippet};
-use crate::extensions::ai_chat::{
-    AiBackend, AiConfig, clear_api_key, load_api_key, save_api_key,
-};
+use crate::extensions::ai_chat::{AiBackend, AiConfig, clear_api_key, load_api_key, save_api_key};
 use crate::indexer::format_count;
 use crate::indexer::service::launch_elevated_service_action;
 use crate::platform::launch::open_on_monitor;
@@ -41,8 +39,14 @@ pub fn default_model_and_endpoint_for_provider(provider: &str) -> (&'static str,
     match provider.trim().to_ascii_lowercase().as_str() {
         "deepseek" | "dsh" => ("deepseek-chat", "https://api.deepseek.com/v1"),
         "openai" => ("gpt-4o-mini", "https://api.openai.com/v1/chat/completions"),
-        "anthropic" => ("claude-3-5-sonnet-latest", "https://api.anthropic.com/v1/messages"),
-        "gemini" => ("gemini-2.0-flash", "https://generativelanguage.googleapis.com"),
+        "anthropic" => (
+            "claude-3-5-sonnet-latest",
+            "https://api.anthropic.com/v1/messages",
+        ),
+        "gemini" => (
+            "gemini-2.0-flash",
+            "https://generativelanguage.googleapis.com",
+        ),
         "custom" => ("gpt-4o-mini", "https://api.openai.com/v1/chat/completions"),
         _ => ("llama3.2", "http://localhost:11434"),
     }
@@ -65,7 +69,12 @@ pub fn ai_config_from_settings(s: &AppSettings) -> AiConfig {
         let p = s.ai_system_prompt.trim();
         (!p.is_empty()).then(|| p.to_string())
     };
-    AiConfig { backend, endpoint, model, system_prompt }
+    AiConfig {
+        backend,
+        endpoint,
+        model,
+        system_prompt,
+    }
 }
 
 pub fn provider_index_from_str(s: &str) -> i32 {
@@ -99,7 +108,10 @@ fn hotkey_index_from_label(label: &str) -> i32 {
 }
 
 fn hotkey_label_from_index(idx: i32) -> &'static str {
-    UI_HOTKEY_PRESETS.get(idx.max(0) as usize).copied().unwrap_or("Alt+Space")
+    UI_HOTKEY_PRESETS
+        .get(idx.max(0) as usize)
+        .copied()
+        .unwrap_or("Alt+Space")
 }
 
 fn has_api_key_for_provider(provider_str: &str) -> bool {
@@ -111,12 +123,24 @@ fn has_api_key_for_provider(provider_str: &str) -> bool {
 }
 
 pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> UiSettingsState {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let idx_summary = rt.file_index.status_summary();
-    let disabled: HashSet<&str> = settings.disabled_providers.iter().map(String::as_str).collect();
+    let disabled: HashSet<&str> = settings
+        .disabled_providers
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     let index_status_title = if idx_summary.is_ntfs_service {
-        if idx_summary.is_indexing { "NTFS Service scanning…" } else { "NTFS Live Service" }
+        if idx_summary.is_indexing {
+            "NTFS Service scanning…"
+        } else {
+            "NTFS Live Service"
+        }
     } else if idx_summary.is_indexing {
         "Indexing local drives…"
     } else {
@@ -163,7 +187,10 @@ pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> U
         root_max_files: settings.root_max_files as i32,
         live_currency_enabled: settings.enable_live_currency_rates,
         index_status_text: SharedString::from(index_status_title),
-        index_file_count_text: SharedString::from(format!("{} items indexed", format_count(idx_summary.file_count))),
+        index_file_count_text: SharedString::from(format!(
+            "{} items indexed",
+            format_count(idx_summary.file_count)
+        )),
         ntfs_service_active: idx_summary.is_ntfs_service,
         indexed_folders: SharedString::from(settings.indexed_roots.join("; ")),
         excluded_folders: SharedString::from(settings.excluded_dirs.join("; ")),
@@ -209,7 +236,8 @@ pub fn apply_settings_to_runtime(
 ) {
     win.set_simple_mode(settings.simple_mode);
     crate::app_state::sync_window_geometry_with_settings(rt, win, settings);
-    rt.host.set_monitor_target(settings.monitor_preference.to_monitor_target());
+    rt.host
+        .set_monitor_target(settings.monitor_preference.to_monitor_target());
 
     let dark = settings.theme_mode.resolve_dark(system_dark);
     win.set_dark_mode(dark);
@@ -221,7 +249,10 @@ pub fn apply_settings_to_runtime(
         SurfaceOpacity::Solid => 2,
     };
     win.set_surface_opacity_mode(opacity_idx);
-    set_backdrop_mode(rt.host.launcher_hwnd(), settings.surface_opacity.to_backdrop_mode());
+    set_backdrop_mode(
+        rt.host.launcher_hwnd(),
+        settings.surface_opacity.to_backdrop_mode(),
+    );
     win.set_accent_preset(i32::from(settings.accent_preset.min(5)));
     win.set_compact_density(settings.compact_density);
     win.set_show_root_preview(settings.show_root_preview);
@@ -314,7 +345,10 @@ pub fn resolve_item_title_and_kind(rt: &Arc<SharedRuntime>, id: &str) -> (String
         return (t.to_string(), k.to_string());
     }
     if let Ok(storage) = rt.storage.lock() {
-        let ql_id = id.strip_prefix("quicklink:").and_then(|r| r.split('\x1f').next()).unwrap_or(id);
+        let ql_id = id
+            .strip_prefix("quicklink:")
+            .and_then(|r| r.split('\x1f').next())
+            .unwrap_or(id);
         if let Ok(list) = storage.list_quicklinks()
             && let Some(q) = list.into_iter().find(|q| q.id == ql_id)
         {
@@ -331,7 +365,11 @@ pub fn resolve_item_title_and_kind(rt: &Arc<SharedRuntime>, id: &str) -> (String
 }
 
 pub fn refresh_settings_lists(rt: &Arc<SharedRuntime>, win: &AppWindow) {
-    let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let fav_rows: Vec<UiFavoriteItem> = settings
         .favorites
         .iter()
@@ -467,7 +505,9 @@ pub fn start_assign_hotkey_for_item(
     win.set_pending_alias_item_id(SharedString::new());
     win.set_pending_alias_title(SharedString::new());
     open_settings_tab(rt, win, 2);
-    win.set_recording_keybind(SharedString::from(format!("global:{target_type}:{target_id}")));
+    win.set_recording_keybind(SharedString::from(format!(
+        "global:{target_type}:{target_id}"
+    )));
 }
 
 pub fn start_set_alias_for_item(
@@ -502,13 +542,15 @@ pub fn flash_settings_status(
 ) {
     win.set_settings_status(SharedString::from(text));
     let w_weak = win_weak.clone();
-    ui.borrow()
-        .settings_status_timer
-        .start(TimerMode::SingleShot, Duration::from_millis(2200), move || {
+    ui.borrow().settings_status_timer.start(
+        TimerMode::SingleShot,
+        Duration::from_millis(2200),
+        move || {
             if let Some(w) = w_weak.upgrade() {
                 w.set_settings_status(SharedString::new());
             }
-        });
+        },
+    );
 }
 
 fn persist_settings(rt: &Arc<SharedRuntime>, settings: &AppSettings) -> anyhow::Result<()> {
@@ -543,7 +585,11 @@ fn open_folder_in_explorer(path: &std::path::Path, target_monitor: isize) -> any
         .map_err(|_| anyhow::anyhow!("Could not open {}", path.display()))
 }
 
-pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>) {
+pub fn wire_settings_callbacks(
+    app: &AppWindow,
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+) {
     {
         let (rt, w) = (Arc::clone(rt), app.as_weak());
         app.on_open_settings(move || {
@@ -568,7 +614,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_changed(move |incoming| {
             let Some(win) = w.upgrade() else { return };
-            let prev = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let prev = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let mut next = prev.clone();
 
             if incoming.hotkey_preset >= 0 {
@@ -624,13 +674,27 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             next.enable_live_currency_rates = incoming.live_currency_enabled;
 
             let mut disabled = Vec::new();
-            if !incoming.prov_calculator { disabled.push("calculator".into()); }
-            if !incoming.prov_clipboard { disabled.push("clipboard".into()); }
-            if !incoming.prov_window_commands { disabled.push("window_commands".into()); }
-            if !incoming.prov_quicklinks { disabled.push("quicklinks".into()); }
-            if !incoming.prov_snippets { disabled.push("snippets".into()); }
-            if !incoming.prov_system_commands { disabled.push("system_commands".into()); }
-            if !incoming.prov_open_windows { disabled.push("windows_open".into()); }
+            if !incoming.prov_calculator {
+                disabled.push("calculator".into());
+            }
+            if !incoming.prov_clipboard {
+                disabled.push("clipboard".into());
+            }
+            if !incoming.prov_window_commands {
+                disabled.push("window_commands".into());
+            }
+            if !incoming.prov_quicklinks {
+                disabled.push("quicklinks".into());
+            }
+            if !incoming.prov_snippets {
+                disabled.push("snippets".into());
+            }
+            if !incoming.prov_system_commands {
+                disabled.push("system_commands".into());
+            }
+            if !incoming.prov_open_windows {
+                disabled.push("windows_open".into());
+            }
             next.disabled_providers = disabled;
 
             let new_provider = provider_str_from_index(incoming.ai_provider);
@@ -649,7 +713,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 return;
             }
 
-            let saved_settings = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let saved_settings = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             apply_settings_to_runtime(&rt, &win, &saved_settings, system_uses_dark_mode());
             if saved_settings.simple_mode != prev.simple_mode {
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
@@ -669,7 +737,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_toggle_clipboard_bump(move |enabled| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.clipboard_bump_on_paste = enabled;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -683,7 +755,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_clipboard_excluded_apps(move |raw| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.clipboard_excluded_apps = parse_excludes_input(raw.as_str());
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -700,7 +776,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         app.on_settings_set_clipboard_retention_days(move |days| {
             let Some(win) = w.upgrade() else { return };
             let clamped = days.max(0) as u32;
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.clipboard_retention_days = clamped;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -723,7 +803,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         app.on_settings_set_clipboard_max_image_mb(move |mb| {
             let Some(win) = w.upgrade() else { return };
             let clamped = mb.max(0) as u32;
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.clipboard_max_image_mb = clamped;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
@@ -732,7 +816,9 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             let max_bytes = u64::from(clamped) * 1024 * 1024;
             let pruned = {
                 let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                let removed = storage.prune_clipboard_images_to_budget(max_bytes).unwrap_or_default();
+                let removed = storage
+                    .prune_clipboard_images_to_budget(max_bytes)
+                    .unwrap_or_default();
                 let _ = storage.reclaim_space();
                 removed
             };
@@ -762,7 +848,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 &ui,
                 &w,
                 &win,
-                if install { "Requesting UAC to install NTFS service..." } else { "Requesting UAC to uninstall NTFS service..." },
+                if install {
+                    "Requesting UAC to install NTFS service..."
+                } else {
+                    "Requesting UAC to uninstall NTFS service..."
+                },
             );
             std::thread::spawn(move || {
                 let res = launch_elevated_service_action(install);
@@ -772,10 +862,15 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win_up) = w_bg.upgrade() {
-                        let refreshed = build_ui_settings_state(&rt_bg, win_up.get_settings_state().hotkey_error.as_str());
+                        let refreshed = build_ui_settings_state(
+                            &rt_bg,
+                            win_up.get_settings_state().hotkey_error.as_str(),
+                        );
                         win_up.set_settings_state(refreshed);
                         if let Err(err) = res {
-                            win_up.set_settings_status(SharedString::from(format!("NTFS error: {err}")));
+                            win_up.set_settings_status(SharedString::from(format!(
+                                "NTFS error: {err}"
+                            )));
                         }
                     }
                 });
@@ -786,7 +881,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_index_paths(move |roots_str, excludes_str| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.indexed_roots = parse_roots_input(roots_str.as_str());
             next.excluded_dirs = parse_excludes_input(excludes_str.as_str());
             if let Err(err) = persist_settings(&rt, &next) {
@@ -797,7 +896,8 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             let excludes = next.excluded_dirs.clone();
             let idx = Arc::clone(&rt.file_index);
             std::thread::spawn(move || idx.reconfigure(roots_pb, excludes));
-            let refreshed = build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+            let refreshed =
+                build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
             win.set_settings_state(refreshed);
             flash_settings_status(&ui, &w, &win, "Index paths saved");
         });
@@ -813,7 +913,9 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 let count = apps.refresh_now();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win_up) = w_bg.upgrade() {
-                        win_up.set_settings_status(SharedString::from(format!("Indexed {count} apps")));
+                        win_up.set_settings_status(SharedString::from(format!(
+                            "Indexed {count} apps"
+                        )));
                     }
                 });
             });
@@ -823,7 +925,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_ai_config(move |provider, model, base_url, system_prompt| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.ai_backend = provider_str_from_index(provider).into();
             next.ai_model = model.trim().to_string();
             next.ai_base_url = base_url.trim().to_string();
@@ -836,7 +942,8 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 let mut guard = rt.ai_config.write().unwrap_or_else(|e| e.into_inner());
                 *guard = ai_config_from_settings(&next);
             }
-            let refreshed = build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+            let refreshed =
+                build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
             win.set_settings_state(refreshed);
             flash_settings_status(&ui, &w, &win, "AI settings saved");
         });
@@ -850,11 +957,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 flash_settings_status(&ui, &w, &win, "Enter an API key first");
                 return;
             }
-            let provider = rt.settings.read().unwrap_or_else(|e| e.into_inner()).ai_backend.clone();
+            let provider = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .ai_backend
+                .clone();
             let backend = AiBackend::from_str_lossy(&provider);
             match save_api_key(backend, trimmed) {
                 Ok(()) => {
-                    let refreshed = build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+                    let refreshed = build_ui_settings_state(
+                        &rt,
+                        win.get_settings_state().hotkey_error.as_str(),
+                    );
                     win.set_settings_state(refreshed);
                     flash_settings_status(&ui, &w, &win, "API key saved");
                 }
@@ -866,11 +981,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_clear_ai_api_key(move || {
             let Some(win) = w.upgrade() else { return };
-            let provider = rt.settings.read().unwrap_or_else(|e| e.into_inner()).ai_backend.clone();
+            let provider = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .ai_backend
+                .clone();
             let backend = AiBackend::from_str_lossy(&provider);
             match clear_api_key(backend) {
                 Ok(()) => {
-                    let refreshed = build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+                    let refreshed = build_ui_settings_state(
+                        &rt,
+                        win.get_settings_state().hotkey_error.as_str(),
+                    );
                     win.set_settings_state(refreshed);
                     flash_settings_status(&ui, &w, &win, "API key removed");
                 }
@@ -882,7 +1005,9 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_open_data_folder(move || {
             let Some(win) = w.upgrade() else { return };
-            if let Err(err) = open_folder_in_explorer(&Storage::data_dir(), rt.host.active_monitor()) {
+            if let Err(err) =
+                open_folder_in_explorer(&Storage::data_dir(), rt.host.active_monitor())
+            {
                 show_toast(&ui, &w, &win, &format!("{err}"), true);
             }
         });
@@ -913,7 +1038,12 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_reset_frecency(move || {
             let Some(win) = w.upgrade() else { return };
-            match rt.storage.lock().unwrap_or_else(|e| e.into_inner()).clear_frecency() {
+            match rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_frecency()
+            {
                 Ok(()) => flash_settings_status(&ui, &w, &win, "Search ranking reset"),
                 Err(err) => show_toast(&ui, &w, &win, &format!("Reset failed: {err}"), true),
             }
@@ -927,10 +1057,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
 
             if id_str == "launcher_hotkey" {
                 let Some((mods, vk, display)) = parse_global_hotkey(chord.as_str()) else {
-                    flash_settings_status(&ui, &w, &win, "Global hotkey requires Ctrl/Alt/Win + key or F1–F12");
+                    flash_settings_status(
+                        &ui,
+                        &w,
+                        &win,
+                        "Global hotkey requires Ctrl/Alt/Win + key or F1–F12",
+                    );
                     return;
                 };
-                let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut next = rt
+                    .settings
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 next.hotkey_label = display;
                 next.hotkey_modifiers = mods;
                 next.hotkey_vk = vk;
@@ -945,9 +1084,16 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
             }
 
             if let Some(rest) = id_str.strip_prefix("global:") {
-                let Some((target_type, target_id)) = rest.split_once(':') else { return };
+                let Some((target_type, target_id)) = rest.split_once(':') else {
+                    return;
+                };
                 let Some((mods, vk, display)) = parse_global_hotkey(chord.as_str()) else {
-                    flash_settings_status(&ui, &w, &win, "Global hotkey requires Ctrl/Alt/Win + key or F1–F12");
+                    flash_settings_status(
+                        &ui,
+                        &w,
+                        &win,
+                        "Global hotkey requires Ctrl/Alt/Win + key or F1–F12",
+                    );
                     return;
                 };
                 let (numeric_id, save_res) = {
@@ -980,8 +1126,17 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                     show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
                     return;
                 }
-                if let Some(h) = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    h.send(LoopCommand::RegisterHotkey { id: numeric_id, modifiers: mods, vk });
+                if let Some(h) = rt
+                    .msg_loop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    h.send(LoopCommand::RegisterHotkey {
+                        id: numeric_id,
+                        modifiers: mods,
+                        vk,
+                    });
                 }
                 win.set_pending_hotkey_title(SharedString::new());
                 refresh_settings_lists(&rt, &win);
@@ -989,16 +1144,26 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 return;
             }
 
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if !next.keybinds.set_by_id(id_str, chord.as_str()) {
-                flash_settings_status(&ui, &w, &win, "Use Tab, F1–F12, Shift+Enter, or Ctrl/Alt + key");
+                flash_settings_status(
+                    &ui,
+                    &w,
+                    &win,
+                    "Use Tab, F1–F12, Shift+Enter, or Ctrl/Alt + key",
+                );
                 return;
             }
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
                 return;
             }
-            let refreshed = build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+            let refreshed =
+                build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
             win.set_settings_state(refreshed);
             crate::app_state::sync_selection_ui(&rt, &ui, &win);
             flash_settings_status(&ui, &w, &win, "Shortcut saved");
@@ -1008,7 +1173,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_reset_keybind(move |id| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if !next.keybinds.reset_by_id(id.as_str()) {
                 return;
             }
@@ -1016,14 +1185,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
                 return;
             }
-            let refreshed = build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+            let refreshed =
+                build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
             win.set_settings_state(refreshed);
             crate::app_state::sync_selection_ui(&rt, &ui, &win);
             flash_settings_status(
                 &ui,
                 &w,
                 &win,
-                if id.as_str() == "all" { "Shortcuts reset to defaults" } else { "Shortcut reset" },
+                if id.as_str() == "all" {
+                    "Shortcuts reset to defaults"
+                } else {
+                    "Shortcut reset"
+                },
             );
         });
     }
@@ -1031,10 +1205,15 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_remove_favorite(move |id| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.favorites.retain(|f| f != id.as_str());
             if persist_settings(&rt, &next).is_ok() {
-                rt.engine.update_prefs(|p| p.favorites = next.favorites.clone());
+                rt.engine
+                    .update_prefs(|p| p.favorites = next.favorites.clone());
                 refresh_settings_lists(&rt, &win);
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
                 flash_settings_status(&ui, &w, &win, "Removed from Favorites");
@@ -1046,11 +1225,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         app.on_settings_remove_global_hotkey(move |id| {
             let Some(win) = w.upgrade() else { return };
             if let Ok(num_id) = id.as_str().parse::<i32>()
-                && let Some(h) = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && let Some(h) = rt
+                    .msg_loop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
             {
                 h.send(LoopCommand::UnregisterHotkey { id: num_id });
             }
-            let _ = rt.storage.lock().unwrap_or_else(|e| e.into_inner()).delete_hotkey(id.as_str());
+            let _ = rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete_hotkey(id.as_str());
             refresh_settings_lists(&rt, &win);
             flash_settings_status(&ui, &w, &win, "Global hotkey removed");
         });
@@ -1059,7 +1246,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_save_alias(move |item_id, alias| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.set_alias(item_id.as_str(), alias.as_str());
             if persist_settings(&rt, &next).is_ok() {
                 rt.engine.update_prefs(|p| p.aliases = next.aliases.clone());
@@ -1075,7 +1266,11 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_remove_alias(move |item_id| {
             let Some(win) = w.upgrade() else { return };
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             next.remove_alias(item_id.as_str());
             if persist_settings(&rt, &next).is_ok() {
                 rt.engine.update_prefs(|p| p.aliases = next.aliases.clone());
@@ -1108,8 +1303,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 "ql_{}",
                 &blake3::hash(format!("{name}:{keyword}:{template}").as_bytes()).to_hex()[..10]
             );
-            let ql = Quicklink { id, keyword, name, template };
-            if rt.storage.lock().unwrap_or_else(|e| e.into_inner()).upsert_quicklink(&ql).is_ok() {
+            let ql = Quicklink {
+                id,
+                keyword,
+                name,
+                template,
+            };
+            if rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upsert_quicklink(&ql)
+                .is_ok()
+            {
                 refresh_settings_lists(&rt, &win);
                 flash_settings_status(&ui, &w, &win, "Quicklink added");
             }
@@ -1119,7 +1325,13 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_delete_quicklink(move |id| {
             let Some(win) = w.upgrade() else { return };
-            if rt.storage.lock().unwrap_or_else(|e| e.into_inner()).delete_quicklink(id.as_str()).is_ok() {
+            if rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete_quicklink(id.as_str())
+                .is_ok()
+            {
                 refresh_settings_lists(&rt, &win);
                 flash_settings_status(&ui, &w, &win, "Quicklink deleted");
             }
@@ -1139,8 +1351,19 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
                 "sn_{}",
                 &blake3::hash(format!("{name}:{keyword}:{body}").as_bytes()).to_hex()[..10]
             );
-            let sn = Snippet { id, keyword, name, body };
-            if rt.storage.lock().unwrap_or_else(|e| e.into_inner()).upsert_snippet(&sn).is_ok() {
+            let sn = Snippet {
+                id,
+                keyword,
+                name,
+                body,
+            };
+            if rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upsert_snippet(&sn)
+                .is_ok()
+            {
                 refresh_settings_lists(&rt, &win);
                 flash_settings_status(&ui, &w, &win, "Snippet added");
             }
@@ -1150,7 +1373,13 @@ pub fn wire_settings_callbacks(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_delete_snippet(move |id| {
             let Some(win) = w.upgrade() else { return };
-            if rt.storage.lock().unwrap_or_else(|e| e.into_inner()).delete_snippet(id.as_str()).is_ok() {
+            if rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete_snippet(id.as_str())
+                .is_ok()
+            {
                 refresh_settings_lists(&rt, &win);
                 flash_settings_status(&ui, &w, &win, "Snippet deleted");
             }

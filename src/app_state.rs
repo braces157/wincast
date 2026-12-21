@@ -83,7 +83,11 @@ pub fn spawn_clipboard_persist_worker(
             let mut tmp_seq: u64 = 0;
             while let Ok(job) = rx.recv() {
                 match job {
-                    ClipboardPersistJob::Text { text, source_app, limit } => {
+                    ClipboardPersistJob::Text {
+                        text,
+                        source_app,
+                        limit,
+                    } => {
                         let saved = {
                             let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
                             guard.upsert_clipboard_text_with_source(
@@ -122,10 +126,8 @@ pub fn spawn_clipboard_persist_worker(
                             true
                         } else {
                             tmp_seq = tmp_seq.wrapping_add(1);
-                            let tmp = dir.join(format!(
-                                "{hash}.{}.{tmp_seq}.tmp",
-                                std::process::id()
-                            ));
+                            let tmp =
+                                dir.join(format!("{hash}.{}.{tmp_seq}.tmp", std::process::id()));
                             if std::fs::write(&tmp, &png_bytes).is_ok() {
                                 if std::fs::rename(&tmp, &path).is_ok() {
                                     created_new = true;
@@ -179,7 +181,12 @@ pub fn spawn_clipboard_persist_worker(
                             Err(_) => {}
                         }
                     }
-                    ClipboardPersistJob::Files { hash, paths, source_app, limit } => {
+                    ClipboardPersistJob::Files {
+                        hash,
+                        paths,
+                        source_app,
+                        limit,
+                    } => {
                         let saved = {
                             let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
                             guard.upsert_clipboard_files_with_source(
@@ -314,21 +321,25 @@ pub fn hide_immediately(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     trim_working_set_throttled();
 }
 
-pub fn hide_and_release_ui(
-    rt: &Arc<SharedRuntime>,
-    ui: &Rc<RefCell<UiState>>,
-    win: &AppWindow,
-) {
+pub fn hide_and_release_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
     hide_immediately(rt, win);
 
-    let reset_on_hide = rt.settings.read().unwrap_or_else(|e| e.into_inner()).reset_on_hide;
+    let reset_on_hide = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_on_hide;
     if reset_on_hide {
         reset_to_root_state(rt, ui, win, false);
     }
 }
 
 pub fn is_simple_collapsed(rt: &Arc<SharedRuntime>, win: &AppWindow) -> bool {
-    let simple = rt.settings.read().unwrap_or_else(|e| e.into_inner()).simple_mode;
+    let simple = rt
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .simple_mode;
     simple
         && !win.get_settings_open()
         && !win.get_ai_panel_active()
@@ -528,7 +539,9 @@ pub fn apply_query_response(
     win_weak: &Weak<AppWindow>,
     resp: QueryResponse,
 ) {
-    let Some(win) = win_weak.upgrade() else { return };
+    let Some(win) = win_weak.upgrade() else {
+        return;
+    };
     let expected_gen = resp.generation;
     let pending: Vec<PendingIconJob>;
     {
@@ -566,14 +579,22 @@ pub fn apply_query_response(
         }
         let dpr = effective_scale_factor(rt, &win);
         let row_icon_px = physical_icon_px(if settings.compact_density { 24.0 } else { 28.0 }, dpr);
-        let row_thumb_px = physical_icon_px(if settings.compact_density { 20.0 } else { 24.0 }, dpr);
+        let row_thumb_px =
+            physical_icon_px(if settings.compact_density { 20.0 } else { 24.0 }, dpr);
         let mut rows = Vec::with_capacity(st.results.len());
         let mut icon_jobs = Vec::new();
         let mut last_sec = "";
         let mut section_count_before: i32 = 0;
         for (idx, item) in st.results.iter().enumerate() {
-            let (icon, has_icon, icon_text) =
-                resolve_icon(rt, &item.icon, idx, &item.id, row_icon_px, row_thumb_px, &mut icon_jobs);
+            let (icon, has_icon, icon_text) = resolve_icon(
+                rt,
+                &item.icon,
+                idx,
+                &item.id,
+                row_icon_px,
+                row_thumb_px,
+                &mut icon_jobs,
+            );
             let sec = if resp.mode.is_root() {
                 if idx < resp.favorite_count {
                     "Favorites"
@@ -591,9 +612,18 @@ pub fn apply_query_response(
             } else {
                 section_for_provider(item.provider_id, &item.badge)
             };
-            let section = if sec != last_sec { last_sec = sec; sec } else { "" };
+            let section = if sec != last_sec {
+                last_sec = sec;
+                sec
+            } else {
+                ""
+            };
             let is_favorite = settings.is_favorite(&item.id);
-            let alias = settings.aliases.get(&item.id).map(String::as_str).unwrap_or("");
+            let alias = settings
+                .aliases
+                .get(&item.id)
+                .map(String::as_str)
+                .unwrap_or("");
             let (swatch_color, has_swatch) = resolve_row_swatch(item);
             let display_title = if item.provider_id == "calculator" {
                 crate::inspector::format_value_with_commas(&item.title)
@@ -633,13 +663,29 @@ pub fn apply_query_response(
         let crumb = if matches!(resp.mode, ViewMode::AiChat) {
             String::new()
         } else if matches!(resp.mode, ViewMode::Clipboard) {
-            if result_count == 1 { "· 1 item".into() } else { format!("· {result_count} items") }
+            if result_count == 1 {
+                "· 1 item".into()
+            } else {
+                format!("· {result_count} items")
+            }
         } else if matches!(resp.mode, ViewMode::KillProcess) {
-            if result_count == 1 { "· 1 process".into() } else { format!("· {result_count} processes") }
+            if result_count == 1 {
+                "· 1 process".into()
+            } else {
+                format!("· {result_count} processes")
+            }
         } else if matches!(resp.mode, ViewMode::SmartPaste) {
-            if result_count == 1 { "· 1 transform".into() } else { format!("· {result_count} transforms") }
+            if result_count == 1 {
+                "· 1 transform".into()
+            } else {
+                format!("· {result_count} transforms")
+            }
         } else if !resp.is_empty_query && result_count > 0 {
-            if result_count == 1 { "· 1 result".into() } else { format!("· {result_count} results") }
+            if result_count == 1 {
+                "· 1 result".into()
+            } else {
+                format!("· {result_count} results")
+            }
         } else {
             String::new()
         };
@@ -655,7 +701,11 @@ pub fn apply_query_response(
     for job in pending {
         let w_weak = win_weak.clone();
         match job {
-            PendingIconJob::Shell { row_idx, key, expected_id } => {
+            PendingIconJob::Shell {
+                row_idx,
+                key,
+                expected_id,
+            } => {
                 rt.icons.request(
                     key,
                     Box::new(move |maybe_rgba| {
@@ -672,7 +722,8 @@ pub fn apply_query_response(
                                     .read()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .compact_density;
-                                let row_px = physical_icon_px(if compact { 24.0 } else { 28.0 }, dpr);
+                                let row_px =
+                                    physical_icon_px(if compact { 24.0 } else { 28.0 }, dpr);
                                 let row_img = rgba_to_image_sized(&rgba, row_px);
                                 let model = w.get_results();
                                 if let Some(mut row) = model.row_data(row_idx)
@@ -702,7 +753,11 @@ pub fn apply_query_response(
                     }),
                 );
             }
-            PendingIconJob::PngThumb { row_idx, path, expected_id } => {
+            PendingIconJob::PngThumb {
+                row_idx,
+                path,
+                expected_id,
+            } => {
                 rt.icons.request_png_thumb(
                     path,
                     Box::new(move |maybe_rgba| {
@@ -719,7 +774,8 @@ pub fn apply_query_response(
                                     .read()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .compact_density;
-                                let thumb_px = physical_icon_px(if compact { 20.0 } else { 24.0 }, dpr);
+                                let thumb_px =
+                                    physical_icon_px(if compact { 20.0 } else { 24.0 }, dpr);
                                 let model = w.get_results();
                                 if let Some(mut row) = model.row_data(row_idx)
                                     && row.id.as_str() == expected_id
@@ -728,7 +784,9 @@ pub fn apply_query_response(
                                     row.has_icon = true;
                                     model.set_row_data(row_idx, row);
                                 }
-                                if ui_ctx.borrow().selected_index == row_idx && w.get_action_panel_open() {
+                                if ui_ctx.borrow().selected_index == row_idx
+                                    && w.get_action_panel_open()
+                                {
                                     let target_px = physical_icon_px(28.0, dpr);
                                     w.set_action_target_icon(rgba_to_image_sized(&rgba, target_px));
                                     w.set_action_target_has_icon(true);
@@ -758,8 +816,10 @@ fn apply_custom_keybinds(kb: &Keybinds, actions: &[ActionItem]) -> Vec<ActionIte
 }
 
 fn supports_pin_and_hotkey(item: &ResultItem) -> bool {
-    matches!(item.provider_id, "apps" | "system_commands" | "window_commands" | "quicklinks")
-        && !matches!(item.id.as_str(), "ql:manage" | "snip:manage")
+    matches!(
+        item.provider_id,
+        "apps" | "system_commands" | "window_commands" | "quicklinks"
+    ) && !matches!(item.id.as_str(), "ql:manage" | "snip:manage")
 }
 
 pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
@@ -779,7 +839,11 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
                     base.push(ActionItem::new("toggle_favorite", fav_title, "Ctrl+D"));
                 }
                 if !base.iter().any(|a| a.id == "assign_hotkey") {
-                    base.push(ActionItem::new("assign_hotkey", "Assign Global Hotkey", "Ctrl+H"));
+                    base.push(ActionItem::new(
+                        "assign_hotkey",
+                        "Assign Global Hotkey",
+                        "Ctrl+H",
+                    ));
                 }
                 if !base.iter().any(|a| a.id == "set_alias") {
                     base.push(ActionItem::new("set_alias", "Set Custom Alias", ""));
@@ -805,7 +869,10 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
         return;
     };
 
-    let primary = resolved_actions.first().map(|a| a.title.as_str()).unwrap_or("Open");
+    let primary = resolved_actions
+        .first()
+        .map(|a| a.title.as_str())
+        .unwrap_or("Open");
     win.set_primary_action_label(SharedString::from(primary));
     set_actions_model(win, &resolved_actions, "");
     sync_action_target_header(rt, win, &item);
@@ -901,9 +968,7 @@ fn set_actions_model(win: &AppWindow, actions: &[ActionItem], filter: &str) {
     let rows: Vec<UiActionItem> = actions
         .iter()
         .filter(|a| {
-            q.is_empty()
-                || a.title.to_lowercase().contains(&q)
-                || a.id.to_lowercase().contains(&q)
+            q.is_empty() || a.title.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)
         })
         .map(|a| UiActionItem {
             id: a.id.as_str().into(),
@@ -936,13 +1001,17 @@ pub fn execute_selected_action(
     win_weak: &Weak<AppWindow>,
     action_override: Option<String>,
 ) {
-    let Some(win) = win_weak.upgrade() else { return };
+    let Some(win) = win_weak.upgrade() else {
+        return;
+    };
     if is_simple_collapsed(rt, &win) {
         return;
     }
     let (item, action_id) = {
         let st = ui.borrow();
-        let Some(item) = st.results.get(st.selected_index).cloned() else { return };
+        let Some(item) = st.results.get(st.selected_index).cloned() else {
+            return;
+        };
         let act = action_override
             .or_else(|| item.actions.first().map(|a| a.id.clone()))
             .unwrap_or_else(|| "default".to_string());
@@ -953,7 +1022,11 @@ pub fn execute_selected_action(
 
     if action_id == "toggle_favorite" {
         let added = {
-            let mut next = rt.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let added = next.toggle_favorite(&item.id);
             let saved = {
                 let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
@@ -961,7 +1034,8 @@ pub fn execute_selected_action(
             };
             if saved.is_ok() {
                 *rt.settings.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
-                rt.engine.update_prefs(|p| p.favorites = next.favorites.clone());
+                rt.engine
+                    .update_prefs(|p| p.favorites = next.favorites.clone());
             }
             added
         };
@@ -1017,14 +1091,18 @@ pub fn execute_selected_action(
         let item_id = item.id;
         let w_bg = win_weak.clone();
         std::thread::spawn(move || {
-            let res = rt_bg.engine.execute(provider_id, &item_id, &action_id, &env);
+            let res = rt_bg
+                .engine
+                .execute(provider_id, &item_id, &action_id, &env);
             let _ = slint::invoke_from_event_loop(move || {
                 crate::with_ui_ctx(|rt_ui, ui_ctx, _| {
                     let Some(win_up) = w_bg.upgrade() else { return };
                     win_up.set_is_loading(false);
                     match res {
                         Ok(outcome) => handle_outcome(rt_ui, ui_ctx, &w_bg, &win_up, outcome),
-                        Err(err) => show_toast(ui_ctx, &w_bg, &win_up, &format!("Error: {err}"), true),
+                        Err(err) => {
+                            show_toast(ui_ctx, &w_bg, &win_up, &format!("Error: {err}"), true)
+                        }
                     }
                 });
             });
@@ -1032,7 +1110,10 @@ pub fn execute_selected_action(
         return;
     }
 
-    match rt.engine.execute(item.provider_id, &item.id, &action_id, &env) {
+    match rt
+        .engine
+        .execute(item.provider_id, &item.id, &action_id, &env)
+    {
         Ok(outcome) => handle_outcome(rt, ui, win_weak, &win, outcome),
         Err(err) => show_toast(ui, win_weak, &win, &format!("Error: {err}"), true),
     }
@@ -1077,12 +1158,22 @@ pub(crate) fn handle_outcome(
         ExecOutcome::PauseClipboard { minutes } => {
             if minutes == 0 {
                 ui.borrow().clipboard_resume_timer.stop();
-                if let Some(h) = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if let Some(h) = rt
+                    .msg_loop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
                     h.send(LoopCommand::SetClipboardPaused(false));
                 }
                 show_toast(ui, win_weak, win, "Clipboard history resumed", false);
             } else {
-                if let Some(h) = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if let Some(h) = rt
+                    .msg_loop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
                     h.send(LoopCommand::SetClipboardPaused(true));
                 }
                 let rt_resume = Arc::clone(rt);
@@ -1158,7 +1249,9 @@ pub(crate) fn handle_outcome(
                 match res {
                     Ok(removed) => {
                         crate::providers::smart_paste::clear_translation_cache();
-                        let _ = rt.clip_tx.try_send(ClipboardPersistJob::CleanupAndVacuum(removed));
+                        let _ = rt
+                            .clip_tx
+                            .try_send(ClipboardPersistJob::CleanupAndVacuum(removed));
                         submit_query(rt, ui, win, win.get_query().to_string());
                         show_toast(
                             ui,
@@ -1174,7 +1267,11 @@ pub(crate) fn handle_outcome(
                 }
             }
         }
-        ExecOutcome::ShowPreview(PreviewContent::AiStream { prompt, loading: true, .. }) => {
+        ExecOutcome::ShowPreview(PreviewContent::AiStream {
+            prompt,
+            loading: true,
+            ..
+        }) => {
             start_ai_canvas_stream(rt, win_weak, win, prompt);
         }
         ExecOutcome::ShowPreview(other) => {
@@ -1192,7 +1289,13 @@ pub(crate) fn handle_outcome(
                     snap.is_code = true;
                 }
                 PreviewContent::ImagePath(p) => snap.image_path = Some(p),
-                PreviewContent::Rich { title, text, is_code, image_path, meta } => {
+                PreviewContent::Rich {
+                    title,
+                    text,
+                    is_code,
+                    image_path,
+                    meta,
+                } => {
                     snap.title = title;
                     snap.text = text;
                     snap.is_code = is_code;
@@ -1345,13 +1448,9 @@ pub fn handle_tab(
     let selected_action = {
         let st = ui.borrow();
         st.results.get(st.selected_index).and_then(|item| {
-            if matches!(mode, ViewMode::Files)
-                && item.actions.iter().any(|a| a.id == "browse")
-            {
+            if matches!(mode, ViewMode::Files) && item.actions.iter().any(|a| a.id == "browse") {
                 Some("browse".to_string())
-            } else if mode.is_root()
-                && item.actions.iter().any(|a| a.id == "show_in_files")
-            {
+            } else if mode.is_root() && item.actions.iter().any(|a| a.id == "show_in_files") {
                 Some("show_in_files".to_string())
             } else {
                 None
@@ -1384,18 +1483,18 @@ pub fn handle_cycle_file_filter(
     submit_query(rt, ui, win, win.get_query().to_string());
 }
 
-pub fn handle_copy_preview(
-    ui: &Rc<RefCell<UiState>>,
-    win_weak: &Weak<AppWindow>,
-    win: &AppWindow,
-) {
+pub fn handle_copy_preview(ui: &Rc<RefCell<UiState>>, win_weak: &Weak<AppWindow>, win: &AppWindow) {
     let text = {
         let t = win.get_preview_text().to_string();
         if !t.trim().is_empty() {
             t
         } else {
             let big = win.get_preview_big_value().to_string();
-            if !big.trim().is_empty() { big } else { win.get_preview_title().to_string() }
+            if !big.trim().is_empty() {
+                big
+            } else {
+                win.get_preview_title().to_string()
+            }
         }
     };
     if text.trim().is_empty() {
@@ -1435,7 +1534,9 @@ pub fn handle_dispatch_key_chord(
     win_weak: &Weak<AppWindow>,
     chord: &str,
 ) -> bool {
-    let Some(win) = win_weak.upgrade() else { return false };
+    let Some(win) = win_weak.upgrade() else {
+        return false;
+    };
     let want = normalize_keybind(chord);
     if want.is_empty() {
         return false;
@@ -1482,8 +1583,10 @@ pub fn handle_dispatch_key_chord(
             Some(ChordAction::CycleFileFilter)
         } else {
             // Preserve native TextInput editing chords unless the user explicitly bound a configurable action to them.
-            let is_native_edit =
-                matches!(want.as_str(), "ctrl+a" | "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z");
+            let is_native_edit = matches!(
+                want.as_str(),
+                "ctrl+a" | "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z"
+            );
             let st = ui.borrow();
             st.all_actions.iter().find_map(|a| {
                 let is_configurable = kb.shortcut_for_action(&a.id).is_some();
@@ -1537,7 +1640,9 @@ pub fn handle_platform_event(
     win_weak: &Weak<AppWindow>,
     event: PlatformEvent,
 ) {
-    let Some(win) = win_weak.upgrade() else { return };
+    let Some(win) = win_weak.upgrade() else {
+        return;
+    };
     match event {
         PlatformEvent::ToggleLauncher => {
             if rt.host.is_logical_open() {
@@ -1568,7 +1673,11 @@ pub fn handle_platform_event(
             let _ = slint::quit_event_loop();
         }
         PlatformEvent::ThemeChanged(sys_dark) => {
-            let mode = rt.settings.read().unwrap_or_else(|e| e.into_inner()).theme_mode;
+            let mode = rt
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .theme_mode;
             let dark = mode.resolve_dark(sys_dark);
             win.set_dark_mode(dark);
             set_dark_mode(rt.host.launcher_hwnd(), dark);
@@ -1584,7 +1693,9 @@ pub fn handle_platform_event(
                 ui.borrow_mut().pending_hotkey_error_toast = Some(msg);
             }
         }
-        PlatformEvent::ClipboardText { text, source_app, .. } => {
+        PlatformEvent::ClipboardText {
+            text, source_app, ..
+        } => {
             let (allowed, limit) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
                 (
@@ -1600,7 +1711,13 @@ pub fn handle_platform_event(
                 });
             }
         }
-        PlatformEvent::ClipboardImage { hash, png_bytes, width, height, source_app } => {
+        PlatformEvent::ClipboardImage {
+            hash,
+            png_bytes,
+            width,
+            height,
+            source_app,
+        } => {
             let (allowed, limit, max_image_mb) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
                 (
@@ -1621,7 +1738,11 @@ pub fn handle_platform_event(
                 });
             }
         }
-        PlatformEvent::ClipboardFiles { hash, paths, source_app } => {
+        PlatformEvent::ClipboardFiles {
+            hash,
+            paths,
+            source_app,
+        } => {
             let (allowed, limit) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
                 (
@@ -1670,9 +1791,13 @@ fn dispatch_custom_hotkey(
     let Some(b) = binding else { return };
     match b.target_type.as_str() {
         "app" => {
-            let _ = rt.apps.toggle_or_launch(&b.target_id, rt.host.current_target_monitor());
+            let _ = rt
+                .apps
+                .toggle_or_launch(&b.target_id, rt.host.current_target_monitor());
         }
-        "window" => { let _ = execute_snap_by_id(&b.target_id, rt.host.snapshot_previous_window()); }
+        "window" => {
+            let _ = execute_snap_by_id(&b.target_id, rt.host.snapshot_previous_window());
+        }
         "command" => {
             let mode = match b.target_id.as_str() {
                 "mode:clipboard" => Some(ViewMode::Clipboard),
@@ -1706,7 +1831,9 @@ fn dispatch_custom_hotkey(
                             Storage::data_dir(),
                         )
                         .with_target_monitor(monitor);
-                        let res = rt_bg.engine.execute("system_commands", &target_id, "run", &env);
+                        let res = rt_bg
+                            .engine
+                            .execute("system_commands", &target_id, "run", &env);
                         if let Ok(outcome) = res {
                             let _ = slint::invoke_from_event_loop(move || {
                                 crate::with_ui_ctx(|rt, ui, weak| {
@@ -1724,7 +1851,9 @@ fn dispatch_custom_hotkey(
                     Storage::data_dir(),
                 )
                 .with_target_monitor(rt.host.current_target_monitor());
-                if let Ok(outcome) = rt.engine.execute("system_commands", &b.target_id, "run", &env)
+                if let Ok(outcome) = rt
+                    .engine
+                    .execute("system_commands", &b.target_id, "run", &env)
                     && let Some(win) = win_weak.upgrade()
                 {
                     handle_outcome(rt, ui, win_weak, &win, outcome);
@@ -1741,7 +1870,10 @@ fn dispatch_custom_hotkey(
                 .and_then(|v| v.into_iter().find(|sn| sn.id == b.target_id))
                 .map(|sn| sn.body);
             if let Some(body) = body {
-                let clip = body.contains("{clipboard}").then(read_clipboard_text).flatten();
+                let clip = body
+                    .contains("{clipboard}")
+                    .then(read_clipboard_text)
+                    .flatten();
                 let _ = paste_text_to_window(
                     &expand_snippet(&body, clip.as_deref()),
                     rt.host.snapshot_previous_window(),
@@ -1830,7 +1962,13 @@ fn resolve_icon(
                 };
                 (Image::default(), false, SharedString::from(fallback))
             },
-            |hit| (rgba_to_image_sized(&hit, row_icon_px), true, SharedString::new()),
+            |hit| {
+                (
+                    rgba_to_image_sized(&hit, row_icon_px),
+                    true,
+                    SharedString::new(),
+                )
+            },
         ),
         IconSource::PngPath(p) => rt.icons.get_cached_png_thumb(p).map_or_else(
             || {
@@ -1841,7 +1979,13 @@ fn resolve_icon(
                 });
                 (Image::default(), false, SharedString::from("image"))
             },
-            |hit| (rgba_to_image_sized(&hit, row_thumb_px), true, SharedString::new()),
+            |hit| {
+                (
+                    rgba_to_image_sized(&hit, row_thumb_px),
+                    true,
+                    SharedString::new(),
+                )
+            },
         ),
     }
 }

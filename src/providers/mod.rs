@@ -25,5 +25,6 @@ pub trait Provider: Send + Sync {
 
     fn query(&self, ctx: &QueryContext) -> Vec<ResultItem>;
 
-    fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> anyhow::Result<ExecOutcome>;
+    fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv)
+    -> anyhow::Result<ExecOutcome>;
 }

@@ -45,25 +45,49 @@ struct IndexerConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexBackendStatus {
-    NtfsService { count: u64, volumes: Vec<char>, ready: bool },
-    LocalIndexing { indexed_so_far: usize, cached_count: usize },
-    LocalReady { count: usize, roots: Vec<String> },
+    NtfsService {
+        count: u64,
+        volumes: Vec<char>,
+        ready: bool,
+    },
+    LocalIndexing {
+        indexed_so_far: usize,
+        cached_count: usize,
+    },
+    LocalReady {
+        count: usize,
+        roots: Vec<String>,
+    },
 }
 
 impl IndexBackendStatus {
     pub fn short_label(&self) -> String {
         match self {
-            Self::NtfsService { count, volumes, ready } => {
-                let vols: String = volumes.iter().map(|c| format!("{c}:")).collect::<Vec<_>>().join(" ");
+            Self::NtfsService {
+                count,
+                volumes,
+                ready,
+            } => {
+                let vols: String = volumes
+                    .iter()
+                    .map(|c| format!("{c}:"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if *ready {
                     format!("NTFS Live ({vols}) · {} items", format_count(*count))
                 } else {
                     "NTFS Service scanning…".into()
                 }
             }
-            Self::LocalIndexing { indexed_so_far, cached_count } => {
+            Self::LocalIndexing {
+                indexed_so_far,
+                cached_count,
+            } => {
                 let shown = (*indexed_so_far).max(*cached_count);
-                format!("Indexing local drives… ({} items)", format_count(shown as u64))
+                format!(
+                    "Indexing local drives… ({} items)",
+                    format_count(shown as u64)
+                )
             }
             Self::LocalReady { count, .. } => {
                 format!("Native Index · {} items", format_count(*count as u64))
@@ -116,7 +140,10 @@ impl FileIndexManager {
         enable_service_probe: bool,
     ) -> Self {
         let arena = Arc::new(RwLock::new(FileArena::new()));
-        let config = Arc::new(RwLock::new(IndexerConfig { custom_roots, extra_excludes }));
+        let config = Arc::new(RwLock::new(IndexerConfig {
+            custom_roots,
+            extra_excludes,
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let rebuild_requested = Arc::new(AtomicBool::new(false));
         let indexing = Arc::new(AtomicBool::new(false));
@@ -182,7 +209,12 @@ impl FileIndexManager {
         self.trigger_rebuild();
     }
 
-    pub fn search<F>(&self, query: &str, limit: usize, is_cancelled: F) -> (Vec<FileHit>, IndexBackendStatus)
+    pub fn search<F>(
+        &self,
+        query: &str,
+        limit: usize,
+        is_cancelled: F,
+    ) -> (Vec<FileHit>, IndexBackendStatus)
     where
         F: Fn() -> bool,
     {
@@ -244,14 +276,15 @@ impl FileIndexManager {
                 is_ntfs_service: true,
                 is_indexing: !ready,
             },
-            IndexBackendStatus::LocalIndexing { indexed_so_far, cached_count } => {
-                IndexStatusSummary {
-                    status_text,
-                    file_count: indexed_so_far.max(cached_count) as u64,
-                    is_ntfs_service: false,
-                    is_indexing: true,
-                }
-            }
+            IndexBackendStatus::LocalIndexing {
+                indexed_so_far,
+                cached_count,
+            } => IndexStatusSummary {
+                status_text,
+                file_count: indexed_so_far.max(cached_count) as u64,
+                is_ntfs_service: false,
+                is_indexing: true,
+            },
             IndexBackendStatus::LocalReady { count, .. } => IndexStatusSummary {
                 status_text,
                 file_count: count as u64,
@@ -304,10 +337,11 @@ impl FileIndexManager {
         }
         if !force
             && let Ok(guard) = self.service_cache.lock()
-                && let Some(checked_at) = guard.checked_at
-                    && checked_at.elapsed() < SERVICE_PROBE_INTERVAL {
-                        return guard.status.clone();
-                    }
+            && let Some(checked_at) = guard.checked_at
+            && checked_at.elapsed() < SERVICE_PROBE_INTERVAL
+        {
+            return guard.status.clone();
+        }
         let fresh = query_service_status();
         update_service_cache(
             self.service_cache.as_ref(),
@@ -357,17 +391,11 @@ fn local_indexer_loop(
         let fresh = query_service_status();
         last_service_probe = Some(Instant::now());
         service_active = fresh.is_some();
-        update_service_cache(
-            service_cache.as_ref(),
-            ntfs_active_cached.as_ref(),
-            fresh,
-        );
+        update_service_cache(service_cache.as_ref(), ntfs_active_cached.as_ref(), fresh);
     }
 
     // Only load the local snapshot into RAM if the NTFS service is NOT active.
-    if !service_active
-        && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path)
-    {
+    if !service_active && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path) {
         if cached.total_slots() > cached.alive_count() {
             cached.compact();
         }
@@ -392,11 +420,7 @@ fn local_indexer_loop(
                 let fresh = query_service_status();
                 last_service_probe = Some(Instant::now());
                 let now_active = fresh.is_some();
-                update_service_cache(
-                    service_cache.as_ref(),
-                    ntfs_active_cached.as_ref(),
-                    fresh,
-                );
+                update_service_cache(service_cache.as_ref(), ntfs_active_cached.as_ref(), fresh);
                 if now_active != service_active {
                     service_active = now_active;
                     if service_active {
@@ -430,7 +454,9 @@ fn local_indexer_loop(
                 .read()
                 .map(|c| {
                     (
-                        c.custom_roots.clone().unwrap_or_else(discover_default_roots),
+                        c.custom_roots
+                            .clone()
+                            .unwrap_or_else(discover_default_roots),
                         c.extra_excludes.clone(),
                     )
                 })
@@ -513,15 +539,13 @@ fn save_snapshot_now(arena: &Arc<RwLock<FileArena>>, path: &Path, dirty: &Atomic
     }
 }
 
-fn wait_for_wake(
-    wake: &(Mutex<u64>, Condvar),
-    seen_generation: &mut u64,
-    timeout: Duration,
-) {
+fn wait_for_wake(wake: &(Mutex<u64>, Condvar), seen_generation: &mut u64, timeout: Duration) {
     let (lock, cvar) = wake;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if *guard == *seen_generation {
-        let (guard, _) = cvar.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
         *seen_generation = *guard;
     } else {
         *seen_generation = *guard;

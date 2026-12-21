@@ -30,7 +30,10 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_START_MENU_DEPTH: usize = 16;
 
 #[derive(Debug, Clone)]
-pub enum AppLaunchTarget { FilePath(PathBuf), AppsFolderAumid(String) }
+pub enum AppLaunchTarget {
+    FilePath(PathBuf),
+    AppsFolderAumid(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct AppEntry {
@@ -55,11 +58,19 @@ impl AppsProvider {
         let refreshing = Arc::new(AtomicBool::new(false));
         let bg_entries = Arc::clone(&entries);
         let bg_refreshing = Arc::clone(&refreshing);
-        let _ = std::thread::Builder::new().name("wincast-apps-scan".into()).spawn(move || loop {
-            let _ = refresh_entries(&bg_entries, &bg_refreshing);
-            std::thread::sleep(REFRESH_INTERVAL);
-        });
-        Self { entries, refreshing, on_assign_hotkey: None }
+        let _ = std::thread::Builder::new()
+            .name("wincast-apps-scan".into())
+            .spawn(move || {
+                loop {
+                    let _ = refresh_entries(&bg_entries, &bg_refreshing);
+                    std::thread::sleep(REFRESH_INTERVAL);
+                }
+            });
+        Self {
+            entries,
+            refreshing,
+            on_assign_hotkey: None,
+        }
     }
 
     pub fn with_hotkey_callback(mut self, cb: HotkeyAssignCallback) -> Self {
@@ -68,9 +79,8 @@ impl AppsProvider {
     }
 
     pub fn refresh_now(&self) -> usize {
-        refresh_entries(&self.entries, &self.refreshing).unwrap_or_else(|| {
-            self.entries.read().map(|guard| guard.len()).unwrap_or(0)
-        })
+        refresh_entries(&self.entries, &self.refreshing)
+            .unwrap_or_else(|| self.entries.read().map(|guard| guard.len()).unwrap_or(0))
     }
 
     pub fn refresh_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -82,7 +92,10 @@ impl AppsProvider {
     }
 
     pub fn toggle_or_launch(&self, app_id: &str, target_monitor: isize) -> Result<ExecOutcome> {
-        let entry = self.entries.read().ok()
+        let entry = self
+            .entries
+            .read()
+            .ok()
             .and_then(|list| list.iter().find(|e| e.id == app_id).cloned())
             .ok_or_else(|| anyhow!("App not found: {app_id}"))?;
         if let Some(hwnd) = find_window_for_app(&entry.name) {
@@ -90,7 +103,9 @@ impl AppsProvider {
                 if GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 } else {
-                    if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
                     let _ = SetForegroundWindow(hwnd);
                 }
             }
@@ -122,7 +137,9 @@ impl RefreshGuard {
     fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self { flag: Arc::clone(flag) })
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
     }
 }
 
@@ -147,7 +164,11 @@ fn refresh_entries(
     Some(len)
 }
 
-impl Default for AppsProvider { fn default() -> Self { Self::new() } }
+impl Default for AppsProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Provider for AppsProvider {
     fn id(&self) -> &'static str {
@@ -165,11 +186,19 @@ impl Provider for AppsProvider {
         let q = ctx.query.trim().to_lowercase();
         let limit = if q.is_empty() { 15 } else { 40 };
         let has_hotkey_cb = self.on_assign_hotkey.is_some();
-        let Ok(guard) = self.entries.read() else { return Vec::new() };
+        let Ok(guard) = self.entries.read() else {
+            return Vec::new();
+        };
         let mut matches: Vec<(i64, &AppEntry)> = Vec::new();
         for entry in guard.iter() {
-            if ctx.is_cancelled() { break; }
-            let Some(score) = (if q.is_empty() { Some(100) } else { match_score(&q, &entry.name, &entry.keywords) }) else {
+            if ctx.is_cancelled() {
+                break;
+            }
+            let Some(score) = (if q.is_empty() {
+                Some(100)
+            } else {
+                match_score(&q, &entry.name, &entry.keywords)
+            }) else {
                 continue;
             };
             matches.push((score, entry));
@@ -186,9 +215,16 @@ impl Provider for AppsProvider {
         for (score, entry) in selected {
             let (icon, actions) = entry_icon_and_actions(&entry.target, has_hotkey_cb);
             results.push(ResultItem {
-                id: entry.id, provider_id: self.id(), title: entry.name,
-                subtitle: entry.subtitle, badge: "Application".into(), icon, score,
-                preview: PreviewContent::None, actions, keywords: entry.keywords,
+                id: entry.id,
+                provider_id: self.id(),
+                title: entry.name,
+                subtitle: entry.subtitle,
+                badge: "Application".into(),
+                icon,
+                score,
+                preview: PreviewContent::None,
+                actions,
+                keywords: entry.keywords,
             });
         }
         results
@@ -196,29 +232,52 @@ impl Provider for AppsProvider {
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         if item_id == "apps:refresh" {
-            return Ok(ExecOutcome::Toast(format!("Indexed {} applications", self.refresh_now())));
+            return Ok(ExecOutcome::Toast(format!(
+                "Indexed {} applications",
+                self.refresh_now()
+            )));
         }
-        let entry = self.entries.read().ok()
+        let entry = self
+            .entries
+            .read()
+            .ok()
             .and_then(|list| list.iter().find(|e| e.id == item_id).cloned())
             .ok_or_else(|| anyhow!("Application entry not found"))?;
         match action_id {
-            "" | "open" => { launch_target(&entry.target, false, env.target_monitor)?; Ok(ExecOutcome::Hide) }
-            "run_admin" => { launch_target(&entry.target, true, env.target_monitor)?; Ok(ExecOutcome::Hide) }
+            "" | "open" => {
+                launch_target(&entry.target, false, env.target_monitor)?;
+                Ok(ExecOutcome::Hide)
+            }
+            "run_admin" => {
+                launch_target(&entry.target, true, env.target_monitor)?;
+                Ok(ExecOutcome::Hide)
+            }
             "reveal" => match &entry.target {
-                AppLaunchTarget::FilePath(p) => { reveal_in_explorer(p, env.target_monitor)?; Ok(ExecOutcome::Hide) }
-                AppLaunchTarget::AppsFolderAumid(_) => Ok(ExecOutcome::Toast("Store apps cannot be revealed in Explorer".into())),
+                AppLaunchTarget::FilePath(p) => {
+                    reveal_in_explorer(p, env.target_monitor)?;
+                    Ok(ExecOutcome::Hide)
+                }
+                AppLaunchTarget::AppsFolderAumid(_) => Ok(ExecOutcome::Toast(
+                    "Store apps cannot be revealed in Explorer".into(),
+                )),
             },
             "copy_path" => {
                 let text = match &entry.target {
                     AppLaunchTarget::FilePath(p) => p.to_string_lossy().into_owned(),
                     AppLaunchTarget::AppsFolderAumid(a) => format!("shell:AppsFolder\\{a}"),
                 };
-                Ok(ExecOutcome::CopyAndToast { text, toast: format!("Copied path for {}", entry.name) })
+                Ok(ExecOutcome::CopyAndToast {
+                    text,
+                    toast: format!("Copied path for {}", entry.name),
+                })
             }
             "assign_hotkey" => {
                 if let Some(cb) = &self.on_assign_hotkey {
                     cb(&entry.id);
-                    Ok(ExecOutcome::Toast(format!("Hotkey target selected: {}", entry.name)))
+                    Ok(ExecOutcome::Toast(format!(
+                        "Hotkey target selected: {}",
+                        entry.name
+                    )))
                 } else {
                     Ok(ExecOutcome::OpenSettings)
                 }
@@ -228,7 +287,10 @@ impl Provider for AppsProvider {
     }
 }
 
-fn entry_icon_and_actions(target: &AppLaunchTarget, include_hotkey: bool) -> (IconSource, Vec<ActionItem>) {
+fn entry_icon_and_actions(
+    target: &AppLaunchTarget,
+    include_hotkey: bool,
+) -> (IconSource, Vec<ActionItem>) {
     match target {
         AppLaunchTarget::FilePath(p) => {
             let mut actions = vec![
@@ -238,9 +300,16 @@ fn entry_icon_and_actions(target: &AppLaunchTarget, include_hotkey: bool) -> (Ic
                 ActionItem::new("copy_path", "Copy Path", "Ctrl+C"),
             ];
             if include_hotkey {
-                actions.push(ActionItem::new("assign_hotkey", "Assign Global Hotkey", "Ctrl+H"));
+                actions.push(ActionItem::new(
+                    "assign_hotkey",
+                    "Assign Global Hotkey",
+                    "Ctrl+H",
+                ));
             }
-            (IconSource::ShellPath(p.to_string_lossy().into_owned()), actions)
+            (
+                IconSource::ShellPath(p.to_string_lossy().into_owned()),
+                actions,
+            )
         }
         AppLaunchTarget::AppsFolderAumid(aumid) => {
             let mut actions = vec![
@@ -248,9 +317,16 @@ fn entry_icon_and_actions(target: &AppLaunchTarget, include_hotkey: bool) -> (Ic
                 ActionItem::new("copy_path", "Copy Path", "Ctrl+C"),
             ];
             if include_hotkey {
-                actions.push(ActionItem::new("assign_hotkey", "Assign Global Hotkey", "Ctrl+H"));
+                actions.push(ActionItem::new(
+                    "assign_hotkey",
+                    "Assign Global Hotkey",
+                    "Ctrl+H",
+                ));
             }
-            (IconSource::ShellPath(format!("shell:AppsFolder\\{aumid}")), actions)
+            (
+                IconSource::ShellPath(format!("shell:AppsFolder\\{aumid}")),
+                actions,
+            )
         }
     }
 }
@@ -288,10 +364,14 @@ fn walk_start_menu_inner(
     if depth >= MAX_START_MENU_DEPTH {
         return;
     }
-    let Ok(read_dir) = std::fs::read_dir(dir) else { return };
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in read_dir.flatten() {
         let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         let file_type = metadata.file_type();
         if file_type.is_symlink() {
             continue;
@@ -308,11 +388,15 @@ fn walk_start_menu_inner(
             walk_start_menu_inner(&path, out, seen, depth + 1);
             continue;
         }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
         if !matches!(ext.to_ascii_lowercase().as_str(), "lnk" | "exe" | "url") {
             continue;
         }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) else { continue };
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) else {
+            continue;
+        };
         if name.is_empty() || is_skipped_shortcut(name) {
             continue;
         }
@@ -321,7 +405,10 @@ fn walk_start_menu_inner(
             continue;
         }
         out.push(AppEntry {
-            id: format!("app:{}", blake3::hash(path.to_string_lossy().as_bytes()).to_hex()),
+            id: format!(
+                "app:{}",
+                blake3::hash(path.to_string_lossy().as_bytes()).to_hex()
+            ),
             name: name.to_string(),
             subtitle: String::new(),
             target: AppLaunchTarget::FilePath(path),
@@ -333,8 +420,18 @@ fn walk_start_menu_inner(
 fn is_skipped_shortcut(name: &str) -> bool {
     let lower = name.to_lowercase();
     const SKIP: &[&str] = &[
-        "uninstall", "unins0", "readme", "help", "documentation", "manual",
-        "release notes", "license", "changelog", "website", "visit ", "web site",
+        "uninstall",
+        "unins0",
+        "readme",
+        "help",
+        "documentation",
+        "manual",
+        "release notes",
+        "license",
+        "changelog",
+        "website",
+        "visit ",
+        "web site",
     ];
     SKIP.iter().any(|needle| lower.contains(needle))
 }
@@ -354,11 +451,15 @@ fn enumerate_apps_folder() -> Vec<AppEntry> {
                 break;
             }
             for item in batch.into_iter().take(fetched as usize).flatten() {
-                let Some(name) = shell_display_name(&item, SIGDN_NORMALDISPLAY) else { continue };
+                let Some(name) = shell_display_name(&item, SIGDN_NORMALDISPLAY) else {
+                    continue;
+                };
                 if name.is_empty() || is_skipped_shortcut(&name) {
                     continue;
                 }
-                let Some(aumid) = shell_display_name(&item, SIGDN_PARENTRELATIVEPARSING) else { continue };
+                let Some(aumid) = shell_display_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
+                    continue;
+                };
                 if aumid.is_empty() {
                     continue;
                 }
@@ -386,7 +487,11 @@ unsafe fn shell_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> 
     text.map(|s| s.trim().to_string())
 }
 
-fn launch_target(target: &AppLaunchTarget, run_as_admin: bool, target_monitor: isize) -> Result<()> {
+fn launch_target(
+    target: &AppLaunchTarget,
+    run_as_admin: bool,
+    target_monitor: isize,
+) -> Result<()> {
     let verb = if run_as_admin { "runas" } else { "open" };
     let (file, dir) = match target {
         AppLaunchTarget::FilePath(p) => (
@@ -419,7 +524,10 @@ fn reveal_in_explorer(path: &Path, target_monitor: isize) -> Result<()> {
 }
 
 fn find_window_for_app(app_name: &str) -> Option<HWND> {
-    struct Search { needle: String, found: Option<HWND> }
+    struct Search {
+        needle: String,
+        found: Option<HWND>,
+    }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             let state = &mut *(lparam.0 as *mut Search);
@@ -428,23 +536,38 @@ fn find_window_for_app(app_name: &str) -> Option<HWND> {
             }
             let mut buf = [0u16; 256];
             let len = GetWindowTextW(hwnd, &mut buf);
-            if len > 0 && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase().contains(&state.needle) {
+            if len > 0
+                && String::from_utf16_lossy(&buf[..len as usize])
+                    .to_lowercase()
+                    .contains(&state.needle)
+            {
                 state.found = Some(hwnd);
                 return BOOL(0);
             }
             BOOL(1)
         }
     }
-    let mut state = Search { needle: app_name.to_lowercase(), found: None };
-    unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut Search as isize)); }
+    let mut state = Search {
+        needle: app_name.to_lowercase(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut Search as isize));
+    }
     state.found
 }
 
 fn match_score(query: &str, name: &str, keywords: &[String]) -> Option<i64> {
     let lower = name.to_lowercase();
-    if lower == query { return Some(1_000); }
-    if lower.starts_with(query) { return Some(800); }
-    if lower.contains(query) { return Some(600); }
+    if lower == query {
+        return Some(1_000);
+    }
+    if lower.starts_with(query) {
+        return Some(800);
+    }
+    if lower.contains(query) {
+        return Some(600);
+    }
     let mut h_chars = lower.chars();
     if query.chars().all(|nc| h_chars.any(|hc| hc == nc)) {
         return Some(400);

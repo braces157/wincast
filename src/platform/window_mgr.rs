@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsWindow, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow,
+    GetWindowRect, IsWindow, IsZoomed, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow,
 };
 use windows::core::{BOOL, HRESULT};
 
@@ -52,7 +52,12 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     pub fn width(self) -> i32 {
@@ -172,34 +177,8 @@ pub fn move_window_to_monitor(target_hwnd: isize, target_monitor: isize) -> Resu
         return Ok(SnapOutcome::Snapped);
     }
 
-    let src_work = monitor_work_rect(current_mon);
-    let dst_mon = HMONITOR(target_monitor as *mut c_void);
-    let dst_work = monitor_work_rect(dst_mon);
-
-    // SAFETY: `IsZoomed` and `ShowWindow` operate on a validated window handle.
-    let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
-    if was_maximized {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-    }
-
-    let insets = query_frame_insets(hwnd);
-    let desired = if was_maximized {
-        dst_work
-    } else {
-        transfer_rect_to_monitor(query_visible_rect(hwnd).unwrap_or(src_work), src_work, dst_work)
-    };
-
-    if let Err(err) = position_visible_rect(hwnd, desired, insets, !was_maximized) {
-        if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
-            return Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()));
-        }
-        return Err(err.into());
-    }
-    if was_maximized {
-        // SAFETY: Re-maximize onto the destination monitor after repositioning.
-        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
-    }
-    Ok(SnapOutcome::Snapped)
+    let dst_work = monitor_work_rect(HMONITOR(target_monitor as *mut c_void));
+    position_window(hwnd, current_mon, dst_work, None)
 }
 
 pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome> {
@@ -219,57 +198,97 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
     }
 
     let current_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let (target_mon, target_work) = match action {
+    let (target_work, snap) = match action {
         SnapAction::NextMonitor | SnapAction::PrevMonitor => {
             let monitors = enumerate_monitors();
             if monitors.len() <= 1 {
                 return Ok(SnapOutcome::Snapped);
             }
-            let idx = monitors.iter().position(|(h, _)| h.0 == current_mon.0).unwrap_or(0);
+            let idx = monitors
+                .iter()
+                .position(|(h, _)| h.0 == current_mon.0)
+                .unwrap_or(0);
             let next = if action == SnapAction::NextMonitor {
                 (idx + 1) % monitors.len()
             } else {
                 (idx + monitors.len() - 1) % monitors.len()
             };
-            (monitors[next].0, monitors[next].1)
+            (monitors[next].1, None)
         }
-        _ => (current_mon, monitor_work_rect(current_mon)),
+        _ => (monitor_work_rect(current_mon), Some(action)),
     };
-    let is_cross_monitor = target_mon.0 != current_mon.0;
+    position_window(hwnd, current_mon, target_work, snap)
+}
 
-    let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
-    if was_maximized {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+fn position_window(
+    hwnd: HWND,
+    current_mon: HMONITOR,
+    target_work: Rect,
+    snap: Option<SnapAction>,
+) -> Result<SnapOutcome> {
+    let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    position_with_zoom(
+        maximized,
+        snap.is_none(),
+        |cmd| {
+            // SAFETY: Both callers validate the HWND before requesting a move.
+            let _ = unsafe { ShowWindow(hwnd, cmd) };
+        },
+        || {
+            let insets = query_frame_insets(hwnd);
+            let desired = match snap {
+                Some(action) => compute_snap_rect(target_work, action),
+                None if maximized => target_work,
+                None => {
+                    let src_work = monitor_work_rect(current_mon);
+                    transfer_rect_to_monitor(
+                        query_visible_rect(hwnd).unwrap_or(src_work),
+                        src_work,
+                        target_work,
+                    )
+                }
+            };
+            position_visible_rect(hwnd, desired, insets, snap.is_none() && !maximized)
+        },
+    )
+}
+
+fn position_with_zoom(
+    maximized: bool,
+    preserve_zoom: bool,
+    mut show: impl FnMut(SHOW_WINDOW_CMD),
+    position: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<SnapOutcome> {
+    if maximized {
+        show(SW_RESTORE);
     }
-
-    let insets = query_frame_insets(hwnd);
-    let desired = match action {
-        SnapAction::NextMonitor | SnapAction::PrevMonitor if !was_maximized => {
-            let src_work = monitor_work_rect(current_mon);
-            transfer_rect_to_monitor(query_visible_rect(hwnd).unwrap_or(src_work), src_work, target_work)
+    let result = position();
+    // Only a successful resize may leave a maximized window restored.
+    if maximized && (preserve_zoom || result.is_err()) {
+        show(SW_MAXIMIZE);
+    }
+    match result {
+        Ok(()) => Ok(SnapOutcome::Snapped),
+        Err(err) if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
+            Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()))
         }
-        _ => compute_snap_rect(target_work, action),
-    };
-
-    if let Err(err) =
-        position_visible_rect(hwnd, desired, insets, is_cross_monitor && !was_maximized)
-    {
-        if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
-            return Ok(SnapOutcome::AdminBlocked(ADMIN_SNAP_MSG.to_string()));
-        }
-        return Err(err.into());
+        Err(err) => Err(err.into()),
     }
-    if was_maximized && matches!(action, SnapAction::NextMonitor | SnapAction::PrevMonitor) {
-        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
-    }
-    Ok(SnapOutcome::Snapped)
 }
 
 fn transfer_rect_to_monitor(win: Rect, src: Rect, dst: Rect) -> Rect {
     let w = win.width().min(dst.width()).max(200);
     let h = win.height().min(dst.height()).max(150);
-    let rel_x = if src.width() > 0 { (win.left - src.left) as f64 / src.width() as f64 } else { 0.1 };
-    let rel_y = if src.height() > 0 { (win.top - src.top) as f64 / src.height() as f64 } else { 0.1 };
+    let rel_x = if src.width() > 0 {
+        (win.left - src.left) as f64 / src.width() as f64
+    } else {
+        0.1
+    };
+    let rel_y = if src.height() > 0 {
+        (win.top - src.top) as f64 / src.height() as f64
+    } else {
+        0.1
+    };
     let left = (dst.left + (rel_x * dst.width() as f64).round() as i32)
         .clamp(dst.left, (dst.right - w).max(dst.left));
     let top = (dst.top + (rel_y * dst.height() as f64).round() as i32)
@@ -318,7 +337,10 @@ fn query_visible_rect(hwnd: HWND) -> Option<Rect> {
 }
 
 fn monitor_work_rect(hmon: HMONITOR) -> Rect {
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
         let r = info.rcWork;
         Rect::new(r.left, r.top, r.right, r.bottom)
@@ -350,23 +372,78 @@ unsafe extern "system" fn monitor_enum_proc(
 mod tests {
     use super::*;
 
+    #[test]
+    fn monitor_move_failure_restores_zoom() {
+        for preserve_zoom in [false, true] {
+            let mut commands = Vec::new();
+            let result = position_with_zoom(
+                true,
+                preserve_zoom,
+                |cmd| commands.push(cmd),
+                || Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0).into()),
+            );
+            assert_eq!(commands, [SW_RESTORE, SW_MAXIMIZE]);
+            assert!(matches!(result, Ok(SnapOutcome::AdminBlocked(_))));
+
+            commands.clear();
+            let result =
+                position_with_zoom(true, preserve_zoom, |cmd| commands.push(cmd), || Ok(()));
+            assert_eq!(result.unwrap(), SnapOutcome::Snapped);
+            assert_eq!(
+                commands,
+                if preserve_zoom {
+                    vec![SW_RESTORE, SW_MAXIMIZE]
+                } else {
+                    vec![SW_RESTORE]
+                }
+            );
+        }
+    }
+
     const WORK: Rect = Rect::new(0, 0, 1920, 1040);
 
     #[test]
     fn halves_cover_work_area() {
-        assert_eq!(compute_snap_rect(WORK, SnapAction::LeftHalf), Rect::new(0, 0, 960, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::RightHalf), Rect::new(960, 0, 1920, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::TopHalf), Rect::new(0, 0, 1920, 520));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::BottomHalf), Rect::new(0, 520, 1920, 1040));
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::LeftHalf),
+            Rect::new(0, 0, 960, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::RightHalf),
+            Rect::new(960, 0, 1920, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::TopHalf),
+            Rect::new(0, 0, 1920, 520)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::BottomHalf),
+            Rect::new(0, 520, 1920, 1040)
+        );
     }
 
     #[test]
     fn thirds_and_two_thirds() {
-        assert_eq!(compute_snap_rect(WORK, SnapAction::FirstThird), Rect::new(0, 0, 640, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::CenterThird), Rect::new(640, 0, 1280, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::LastThird), Rect::new(1280, 0, 1920, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::FirstTwoThirds), Rect::new(0, 0, 1280, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::LastTwoThirds), Rect::new(640, 0, 1920, 1040));
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::FirstThird),
+            Rect::new(0, 0, 640, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::CenterThird),
+            Rect::new(640, 0, 1280, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::LastThird),
+            Rect::new(1280, 0, 1920, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::FirstTwoThirds),
+            Rect::new(0, 0, 1280, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::LastTwoThirds),
+            Rect::new(640, 0, 1920, 1040)
+        );
     }
 
     #[test]
@@ -376,16 +453,35 @@ mod tests {
         assert_eq!(c.height(), (1040.0_f64 * 0.70).round() as i32);
 
         let left_mon = Rect::new(-1920, -100, 0, 980);
-        assert_eq!(compute_snap_rect(left_mon, SnapAction::RightHalf), Rect::new(-960, -100, 0, 980));
+        assert_eq!(
+            compute_snap_rect(left_mon, SnapAction::RightHalf),
+            Rect::new(-960, -100, 0, 980)
+        );
     }
 
     #[test]
     fn dwm_shadow_inset_compensation_100_and_150_dpi() {
         let target = compute_snap_rect(WORK, SnapAction::LeftHalf);
-        let adj_100 = compensate_frame_insets(target, FrameInsets { left: 7, top: 0, right: 7, bottom: 7 });
+        let adj_100 = compensate_frame_insets(
+            target,
+            FrameInsets {
+                left: 7,
+                top: 0,
+                right: 7,
+                bottom: 7,
+            },
+        );
         assert_eq!(adj_100, Rect::new(-7, 0, 967, 1047));
 
-        let adj_150 = compensate_frame_insets(target, FrameInsets { left: 11, top: 0, right: 11, bottom: 11 });
+        let adj_150 = compensate_frame_insets(
+            target,
+            FrameInsets {
+                left: 11,
+                top: 0,
+                right: 11,
+                bottom: 11,
+            },
+        );
         assert_eq!(adj_150, Rect::new(-11, 0, 971, 1051));
     }
 

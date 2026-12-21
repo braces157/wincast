@@ -6,7 +6,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_HANDLE_EOF, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
@@ -15,8 +17,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
-    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_FILE_CREATE,
-    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
+    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+    USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 use windows::core::PCWSTR;
 
@@ -68,7 +70,10 @@ pub fn discover_ntfs_volumes() -> Vec<char> {
             )
         };
         if ok.is_ok() {
-            let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+            let len = fs_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fs_name.len());
             let fs = String::from_utf16_lossy(&fs_name[..len]);
             if fs.eq_ignore_ascii_case("NTFS") {
                 out.push(letter);
@@ -169,7 +174,8 @@ fn scan_single_ntfs_volume(
             if unsafe { GetLastError() } == ERROR_HANDLE_EOF {
                 break;
             }
-            return Err(err).with_context(|| format!("FSCTL_ENUM_USN_DATA pass 1 failed on {letter}:"));
+            return Err(err)
+                .with_context(|| format!("FSCTL_ENUM_USN_DATA pass 1 failed on {letter}:"));
         }
         if bytes_returned < 8 {
             break;
@@ -311,7 +317,8 @@ fn scan_single_ntfs_volume(
             if unsafe { GetLastError() } == ERROR_HANDLE_EOF {
                 break;
             }
-            return Err(err).with_context(|| format!("FSCTL_ENUM_USN_DATA pass 2 failed on {letter}:"));
+            return Err(err)
+                .with_context(|| format!("FSCTL_ENUM_USN_DATA pass 2 failed on {letter}:"));
         }
         if bytes_returned < 8 {
             break;
@@ -590,11 +597,7 @@ fn apply_paired_rename(
 }
 
 pub fn apply_usn_record(arena: &mut FileArena, volume_id: u8, rec: &UsnRecord) {
-    if rec.name.is_empty()
-        || rec.name == "."
-        || rec.name == ".."
-        || rec.parent_frn == rec.frn
-    {
+    if rec.name.is_empty() || rec.name == "." || rec.name == ".." || rec.parent_frn == rec.frn {
         return;
     }
     if (rec.reason & USN_REASON_FILE_DELETE) != 0 {
@@ -760,7 +763,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
-    fn build_usn_v2(frn: u64, parent_frn: u64, usn: i64, reason: u32, attrs: u32, name: &str) -> Vec<u8> {
+    fn build_usn_v2(
+        frn: u64,
+        parent_frn: u64,
+        usn: i64,
+        reason: u32,
+        attrs: u32,
+        name: &str,
+    ) -> Vec<u8> {
         let units: Vec<u16> = name.encode_utf16().collect();
         let name_bytes = units.len() * 2;
         let rec_len = (60 + name_bytes + 7) & !7;
@@ -783,8 +793,22 @@ mod tests {
     #[test]
     fn parses_usn_v2_records_and_applies_create_rename_delete() {
         let mut raw = Vec::new();
-        raw.extend_from_slice(&build_usn_v2(10, 5, 100, USN_REASON_FILE_CREATE, FILE_ATTRIBUTE_DIRECTORY.0, "Dev"));
-        raw.extend_from_slice(&build_usn_v2(11, 10, 108, USN_REASON_FILE_CREATE, 0, "app.rs"));
+        raw.extend_from_slice(&build_usn_v2(
+            10,
+            5,
+            100,
+            USN_REASON_FILE_CREATE,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+            "Dev",
+        ));
+        raw.extend_from_slice(&build_usn_v2(
+            11,
+            10,
+            108,
+            USN_REASON_FILE_CREATE,
+            0,
+            "app.rs",
+        ));
         let recs = parse_usn_records_v2(&raw);
         assert_eq!(recs.len(), 2);
         assert!(recs[0].is_dir() && recs[0].name == "Dev");
@@ -795,9 +819,19 @@ mod tests {
         for r in &recs {
             apply_usn_record(&mut arena, 0, r);
         }
-        assert_eq!(arena.search("app.rs", 10, || false)[0].path, r"C:\Dev\app.rs");
+        assert_eq!(
+            arena.search("app.rs", 10, || false)[0].path,
+            r"C:\Dev\app.rs"
+        );
 
-        let del = parse_usn_records_v2(&build_usn_v2(11, 10, 120, USN_REASON_FILE_DELETE, 0, "app.rs"));
+        let del = parse_usn_records_v2(&build_usn_v2(
+            11,
+            10,
+            120,
+            USN_REASON_FILE_DELETE,
+            0,
+            "app.rs",
+        ));
         apply_usn_record(&mut arena, 0, &del[0]);
         assert!(arena.search("app.rs", 10, || false).is_empty());
     }
