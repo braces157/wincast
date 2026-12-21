@@ -604,19 +604,45 @@ mod tests {
         );
     }
 
+    fn context(raw: &str) -> QueryContext {
+        use std::sync::Arc;
+        QueryContext {
+            query: raw.into(),
+            raw_query: raw.into(),
+            mode: ViewMode::Root,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn color_and_timestamp_actions_keep_their_payloads_and_order() {
+        let provider = UtilitiesProvider::new();
+        let items = provider.query(&context("#ff0000"));
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [
+                "util:copy:#FF0000",
+                "util:copy:rgb(255, 0, 0)",
+                "util:copy:hsl(0, 100%, 50%)"
+            ]
+        );
+        assert_eq!(items[0].actions[2].id, "copy_rgb");
+        let items = provider.query(&context("timestamp"));
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item.id, format!("util:copy:{}", item.title));
+            assert_eq!(item.actions[1].id, "paste");
+        }
+    }
+
     #[test]
     fn password_ids_are_opaque_bounded_and_resolve_the_selected_secret() {
         use crate::core::storage::Storage;
         use std::sync::Arc;
         let provider = UtilitiesProvider::new();
-        let ctx = QueryContext {
-            query: "pw 32".into(),
-            raw_query: "pw 32".into(),
-            mode: ViewMode::Root,
-            generation: 1,
-            cancel_gen: Arc::new(AtomicU64::new(1)),
-            prefs: Default::default(),
-        };
+        let ctx = context("pw 32");
         let env = ExecEnv::new(
             0,
             Arc::new(Mutex::new(Storage::open_in_memory().unwrap())),

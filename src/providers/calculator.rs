@@ -472,4 +472,20 @@ mod tests {
             "abort took too long: {elapsed:?}"
         );
     }
+
+    #[test]
+    fn currency_queries_require_exactly_one_supported_pair_and_a_finite_amount() {
+        let parsed = parse_currency_query(" 1,250.25  usd IN Eur ").unwrap();
+        assert_eq!(parsed.amount, 1250.25);
+        assert_eq!((parsed.from.as_str(), parsed.to.as_str()), ("USD", "EUR"));
+        for invalid in [
+            "1 USD to",
+            "1 USD to EUR extra",
+            "1 USD for EUR",
+            "NaN USD to EUR",
+            "1 XYZ to USD",
+        ] {
+            assert!(parse_currency_query(invalid).is_none());
+        }
+    }
 }
