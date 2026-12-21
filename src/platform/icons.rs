@@ -328,15 +328,6 @@ impl IconLoader {
         self.preview_cache.lock().ok()?.get(&key)
     }
 
-    pub fn get_cached_png_preview_arc(&self, path: &Path, max_dim: u32) -> Option<Arc<RgbaIcon>> {
-        let key = preview_cache_key(path, max_dim);
-        self.preview_cache
-            .lock()
-            .ok()?
-            .get(&key)
-            .map(|bmp| Arc::clone(&bmp.icon))
-    }
-
     pub fn request_png_preview(
         &self,
         generation: u64,

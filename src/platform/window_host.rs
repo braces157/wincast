@@ -81,20 +81,43 @@ pub enum BackdropMode {
     Solid,
 }
 
-pub struct WindowHost {
-    launcher_hwnd: AtomicIsize,
-    previous_hwnd: Mutex<Option<(isize, u32, u32)>>,
-    active_monitor: AtomicIsize,
-    current_dpi: AtomicU32,
+#[derive(Default)]
+struct LauncherVisibility {
     logical_open: AtomicBool,
     focus_received_since_show: AtomicBool,
     pause_blur_hide: AtomicBool,
     cloaked: AtomicBool,
     pending_uncloak: AtomicBool,
-    fixed_size: Mutex<(i32, i32, i32)>,
-    monitor_target: Mutex<MonitorTarget>,
     last_blur_hide: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
+}
+
+impl LauncherVisibility {
+    fn begin_show(&self, already_focused: bool) {
+        self.logical_open.store(true, Ordering::SeqCst);
+        self.focus_received_since_show
+            .store(already_focused, Ordering::SeqCst);
+        if let Ok(mut shown) = self.last_shown_at.lock() {
+            *shown = Some(Instant::now());
+        }
+    }
+
+    fn begin_hide(&self) {
+        self.logical_open.store(false, Ordering::SeqCst);
+        self.focus_received_since_show
+            .store(false, Ordering::SeqCst);
+        self.pending_uncloak.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct WindowHost {
+    launcher_hwnd: AtomicIsize,
+    previous_hwnd: Mutex<Option<(isize, u32, u32)>>,
+    active_monitor: AtomicIsize,
+    current_dpi: AtomicU32,
+    visibility: LauncherVisibility,
+    fixed_size: Mutex<(i32, i32, i32)>,
+    monitor_target: Mutex<MonitorTarget>,
 }
 
 impl WindowHost {
@@ -104,15 +127,9 @@ impl WindowHost {
             previous_hwnd: Mutex::new(None),
             active_monitor: AtomicIsize::new(0),
             current_dpi: AtomicU32::new(0),
-            logical_open: AtomicBool::new(false),
-            focus_received_since_show: AtomicBool::new(false),
-            pause_blur_hide: AtomicBool::new(false),
-            cloaked: AtomicBool::new(false),
-            pending_uncloak: AtomicBool::new(false),
+            visibility: LauncherVisibility::default(),
             fixed_size: Mutex::new((DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_HEIGHT)),
             monitor_target: Mutex::new(MonitorTarget::FocusedWindow),
-            last_blur_hide: Mutex::new(None),
-            last_shown_at: Mutex::new(None),
         }
     }
 
@@ -206,36 +223,44 @@ impl WindowHost {
     }
 
     pub fn set_logical_open(&self, open: bool) {
-        self.logical_open.store(open, Ordering::SeqCst);
+        self.visibility.logical_open.store(open, Ordering::SeqCst);
     }
 
     pub fn is_logical_open(&self) -> bool {
-        self.logical_open.load(Ordering::SeqCst)
+        self.visibility.logical_open.load(Ordering::SeqCst)
     }
 
     pub fn set_pause_blur_hide(&self, paused: bool) {
-        self.pause_blur_hide.store(paused, Ordering::SeqCst);
+        self.visibility
+            .pause_blur_hide
+            .store(paused, Ordering::SeqCst);
     }
 
     pub fn is_blur_hide_paused(&self) -> bool {
-        self.pause_blur_hide.load(Ordering::SeqCst)
+        self.visibility.pause_blur_hide.load(Ordering::SeqCst)
     }
 
     pub fn set_cloaked(&self, cloaked: bool) {
-        self.cloaked.store(cloaked, Ordering::SeqCst);
+        self.visibility.cloaked.store(cloaked, Ordering::SeqCst);
         if !cloaked {
-            self.pending_uncloak.store(false, Ordering::SeqCst);
+            self.visibility
+                .pending_uncloak
+                .store(false, Ordering::SeqCst);
         }
         set_window_cloaked(self.launcher_hwnd(), cloaked);
     }
 
     pub fn take_pending_uncloak(&self) -> bool {
-        self.pending_uncloak.swap(false, Ordering::SeqCst)
+        self.visibility
+            .pending_uncloak
+            .swap(false, Ordering::SeqCst)
     }
 
     pub fn uncloak_if_open(&self) {
-        self.pending_uncloak.store(false, Ordering::SeqCst);
-        if self.is_logical_open() && self.cloaked.swap(false, Ordering::SeqCst) {
+        self.visibility
+            .pending_uncloak
+            .store(false, Ordering::SeqCst);
+        if self.is_logical_open() && self.visibility.cloaked.swap(false, Ordering::SeqCst) {
             // SAFETY: DwmFlush takes no pointers or handles and safely returns an HRESULT
             // (ignored if DWM composition is unavailable). Waiting here ensures DWM has
             // latched the freshly presented software framebuffer before uncloaking.
@@ -248,12 +273,16 @@ impl WindowHost {
 
     pub fn mark_focused(&self) {
         if self.is_logical_open() {
-            self.focus_received_since_show.store(true, Ordering::SeqCst);
+            self.visibility
+                .focus_received_since_show
+                .store(true, Ordering::SeqCst);
         }
     }
 
     pub fn has_received_focus_since_show(&self) -> bool {
-        self.focus_received_since_show.load(Ordering::SeqCst)
+        self.visibility
+            .focus_received_since_show
+            .load(Ordering::SeqCst)
     }
 
     pub fn should_hide_on_blur(&self) -> bool {
@@ -312,20 +341,20 @@ impl WindowHost {
     }
 
     pub fn mark_blur_hide(&self) {
-        if let Ok(mut guard) = self.last_blur_hide.lock() {
+        if let Ok(mut guard) = self.visibility.last_blur_hide.lock() {
             *guard = Some(Instant::now());
         }
     }
 
     pub fn should_ignore_tray_open(&self) -> bool {
-        let Ok(guard) = self.last_blur_hide.lock() else {
+        let Ok(guard) = self.visibility.last_blur_hide.lock() else {
             return false;
         };
         guard.is_some_and(|t| t.elapsed() < TRAY_DEBOUNCE)
     }
 
     pub fn recently_shown(&self) -> bool {
-        let Ok(guard) = self.last_shown_at.lock() else {
+        let Ok(guard) = self.visibility.last_shown_at.lock() else {
             return false;
         };
         guard.is_some_and(|t| t.elapsed() < SHOW_BLUR_GRACE)
@@ -381,15 +410,10 @@ impl WindowHost {
         let (logical_w, logical_h, anchor_h) = self.launcher_geometry();
         let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
 
-        self.logical_open.store(true, Ordering::SeqCst);
-        self.focus_received_since_show
-            .store(fg_raw == hwnd_raw, Ordering::SeqCst);
-        if let Ok(mut guard) = self.last_shown_at.lock() {
-            *guard = Some(Instant::now());
-        }
-        let needs_cloak = !self.is_visible() || self.cloaked.load(Ordering::SeqCst);
+        self.visibility.begin_show(fg_raw == hwnd_raw);
+        let needs_cloak = !self.is_visible() || self.visibility.cloaked.load(Ordering::SeqCst);
         if needs_cloak {
-            self.cloaked.store(true, Ordering::SeqCst);
+            self.visibility.cloaked.store(true, Ordering::SeqCst);
             set_window_cloaked(hwnd_raw, true);
         }
         unsafe {
@@ -402,16 +426,16 @@ impl WindowHost {
             let _ = ShowWindow(hwnd, SW_SHOW);
             force_foreground(hwnd);
             if GetForegroundWindow() == hwnd {
-                self.focus_received_since_show.store(true, Ordering::SeqCst);
+                self.visibility
+                    .focus_received_since_show
+                    .store(true, Ordering::SeqCst);
             }
         }
         if needs_cloak {
-            self.pending_uncloak.store(true, Ordering::SeqCst);
+            self.visibility
+                .pending_uncloak
+                .store(true, Ordering::SeqCst);
         }
-    }
-
-    pub fn show_on_focused_monitor(&self, _size: LauncherSize) {
-        self.show_launcher();
     }
 
     pub fn resize_launcher(&self, size: LauncherSize) {
@@ -429,15 +453,12 @@ impl WindowHost {
     }
 
     pub fn hide_launcher(&self) {
-        self.logical_open.store(false, Ordering::SeqCst);
-        self.focus_received_since_show
-            .store(false, Ordering::SeqCst);
-        self.pending_uncloak.store(false, Ordering::SeqCst);
+        self.visibility.begin_hide();
         let hwnd_raw = self.launcher_hwnd();
         if hwnd_raw == 0 {
             return;
         }
-        self.cloaked.store(true, Ordering::SeqCst);
+        self.visibility.cloaked.store(true, Ordering::SeqCst);
         set_window_cloaked(hwnd_raw, true);
         unsafe {
             let _ = ShowWindow(HWND(hwnd_raw as *mut c_void), SW_HIDE);
@@ -550,10 +571,6 @@ pub fn set_backdrop_mode(hwnd: isize, mode: BackdropMode) {
     }
 }
 
-pub fn apply_backdrop_opacity(hwnd: isize, mode: BackdropMode) {
-    set_backdrop_mode(hwnd, mode);
-}
-
 pub fn set_dark_mode(hwnd: isize, dark_mode: bool) {
     if hwnd == 0 {
         return;
@@ -585,12 +602,6 @@ pub fn system_uses_dark_mode() -> bool {
         )
     };
     if err.is_ok() { value == 0 } else { true }
-}
-
-pub fn bring_to_foreground(hwnd: isize) {
-    if hwnd != 0 {
-        unsafe { force_foreground(HWND(hwnd as *mut c_void)) };
-    }
 }
 
 pub fn compute_centered_rect(
@@ -835,6 +846,20 @@ mod tests {
         assert_eq!((w, h), (975, 613));
         assert_eq!(x, -1080 + (1080 - 975) / 2);
         assert_eq!(y, 48 + (1872 - 613) / 2);
+    }
+
+    #[test]
+    fn hiding_clears_focus_and_pending_uncloak() {
+        let host = WindowHost::new(0);
+        host.visibility.begin_show(true);
+        host.visibility
+            .pending_uncloak
+            .store(true, Ordering::SeqCst);
+        assert!(host.has_received_focus_since_show());
+        host.hide_launcher();
+        assert!(!host.is_logical_open());
+        assert!(!host.has_received_focus_since_show());
+        assert!(!host.take_pending_uncloak());
     }
 
     #[test]
