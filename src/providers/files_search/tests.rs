@@ -219,3 +219,29 @@ fn index_constraints_apply_before_the_candidate_limit() {
     let folders = index_query("main", None, FileFilter::Folders);
     assert_eq!(ParsedQuery::parse(&folders).kind, KindFilter::FoldersOnly);
 }
+
+#[test]
+fn scoped_code_match_survives_more_than_1500_higher_ranked_hits() {
+    use crate::indexer::arena::FileArena;
+    let mut arena = FileArena::new();
+    let root = arena.add_root(r"C:\Projects", 1, None);
+    let inside = arena.add_child(root, "Work tree", true, 1, None, false);
+    let other = arena.add_child(root, "Work tree backup", true, 1, None, false);
+    for i in 0..1600 {
+        arena.add_child(other, &format!("engine{i}.rs"), false, 1, None, false);
+        arena.add_child(inside, &format!("engine{i}.txt"), false, 1, None, false);
+    }
+    let name = "different_engine_implementation.rs";
+    arena.add_child(inside, name, false, 1, None, false);
+    assert!(
+        !arena
+            .search("engine", 1500, || false)
+            .iter()
+            .any(|h| h.name == name)
+    );
+    let scope = normalize_dir_prefix(r"C:\Projects\Work tree");
+    let query = index_query("engine", Some(&scope), FileFilter::Code);
+    let hits = arena.search(&query, MAX_RESULTS, || false);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, name);
+}
