@@ -664,6 +664,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_a_missing_window_reports_the_identity_error() {
+        use crate::core::storage::Storage;
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let env = ExecEnv::new(0, storage, std::env::temp_dir());
+        let provider = OpenWindowsProvider::new();
+        let outcome = provider.execute("win:0:7:123", "close", &env).unwrap();
+        assert!(
+            matches!(outcome, ExecOutcome::Toast(msg) if msg == "Cannot close window: window no longer exists")
+        );
+    }
+
+    #[test]
     fn window_item_id_parses_creation_time_and_legacy_format() {
         assert_eq!(parse_window_item_id("win:42:7").unwrap(), (42, 7, None));
         assert_eq!(

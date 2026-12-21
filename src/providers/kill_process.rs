@@ -292,14 +292,29 @@ fn kill_app_group_and_trees(
     exe_hash: Option<&str>,
     expected_identity: Option<(u32, Option<u64>)>,
 ) -> Result<ExecOutcome> {
+    kill_group_with(
+        name,
+        exe_hash,
+        expected_identity,
+        try_enumerate_running_processes,
+        terminate_pid,
+    )
+}
+
+fn kill_group_with(
+    name: &str,
+    exe_hash: Option<&str>,
+    expected_identity: Option<(u32, Option<u64>)>,
+    mut enumerate: impl FnMut() -> Result<Vec<ProcessInfo>>,
+    mut terminate: impl FnMut(u32, Option<u64>, u32) -> TerminateOutcome,
+) -> Result<ExecOutcome> {
     if is_critical_process(name) {
         return Ok(ExecOutcome::Toast(format!(
             "Refused to kill protected process {name}"
         )));
     }
     let self_pid = current_pid();
-    let snapshot =
-        try_enumerate_running_processes().context("Failed to enumerate running processes")?;
+    let snapshot = enumerate().context("Failed to enumerate running processes")?;
     if let Some((primary_pid, Some(expected_ct))) = expected_identity {
         let identity_matches = snapshot.iter().any(|p| {
             p.creation_time == Some(expected_ct)
@@ -354,7 +369,7 @@ fn kill_app_group_and_trees(
     for (idx, &target_pid) in ordered.iter().enumerate() {
         let expected_ct = targeted_identities.get(&target_pid).copied().flatten();
         let wait_ms = if idx < 3 { 150 } else { 40 };
-        match terminate_pid(target_pid, expected_ct, wait_ms) {
+        match terminate(target_pid, expected_ct, wait_ms) {
             TerminateOutcome::Terminated | TerminateOutcome::AlreadyExited => {
                 confirmed_exited += 1;
             }
@@ -371,7 +386,7 @@ fn kill_app_group_and_trees(
     // Brief settle + mop-up pass for any straggler matching the app group OR late-spawned
     // descendant whose original parent already exited during pass 1.
     std::thread::sleep(Duration::from_millis(80));
-    if let Ok(follow_up) = try_enumerate_running_processes() {
+    if let Ok(follow_up) = enumerate() {
         let explorer_pids: HashSet<u32> = snapshot
             .iter()
             .filter(|p| p.name.eq_ignore_ascii_case("explorer.exe"))
@@ -404,7 +419,7 @@ fn kill_app_group_and_trees(
                     continue;
                 };
                 targeted_identities.insert(pid, Some(ct));
-                match terminate_pid(pid, Some(ct), 100) {
+                match terminate(pid, Some(ct), 100) {
                     TerminateOutcome::Terminated | TerminateOutcome::AlreadyExited => {
                         confirmed_exited += 1;
                     }
@@ -421,7 +436,7 @@ fn kill_app_group_and_trees(
     }
 
     let total_targeted = targeted_identities.len();
-    let final_snap = match try_enumerate_running_processes() {
+    let final_snap = match enumerate() {
         Ok(s) => s,
         Err(_) => {
             if confirmed_exited == 0 && pending_exit == 0 {
@@ -1726,6 +1741,105 @@ mod tests {
         assert_eq!(
             terminate_pid(u32::MAX, None, 0),
             TerminateOutcome::IdentityMismatch
+        );
+    }
+
+    #[test]
+    fn numeric_results_distinguish_same_name_processes_with_unknown_paths() {
+        let snapshot = [
+            mk_proc(101, 1, "app.exe", None, None, 0, None),
+            mk_proc(103, 1, "app.exe", None, Some(20), 0, None),
+        ];
+        let rows = build_process_results("kill_process", &snapshot, "10", || false);
+        assert_eq!(rows[0].id, "proc:101:0:app.exe");
+        assert_eq!(rows[1].id, "proc:103:20:app.exe");
+        assert!(
+            rows.iter()
+                .all(|r| r.actions.iter().all(|a| a.id != "reveal"))
+        );
+    }
+
+    fn app(pid: u32, ct: Option<u64>) -> ProcessInfo {
+        mk_proc(pid, 1, "app.exe", Some(r"C:\app.exe"), ct, 0, None)
+    }
+
+    fn run_group(
+        snapshots: impl IntoIterator<Item = Vec<ProcessInfo>>,
+        mut terminate: impl FnMut(u32, Option<u64>) -> TerminateOutcome,
+    ) -> ExecOutcome {
+        let mut snapshots = snapshots.into_iter();
+        kill_group_with(
+            "app.exe",
+            Some(&hash_exe_path(r"C:\app.exe")),
+            Some((101, Some(10))),
+            || Ok(snapshots.next().expect("unexpected snapshot")),
+            |pid, ct, _| terminate(pid, ct),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn group_rejects_missing_or_reassigned_primary_in_snapshot() {
+        for ct in [None, Some(11)] {
+            let outcome = run_group([vec![app(101, ct), app(103, Some(20))]], |_, _| panic!());
+            assert!(
+                matches!(outcome, ExecOutcome::RefreshAndToast(msg) if msg.contains("changed"))
+            );
+        }
+    }
+
+    #[test]
+    fn group_does_not_retry_access_denied_and_reports_pending_exits() {
+        let snapshot = vec![app(101, Some(10))];
+        for status in [
+            TerminateOutcome::AccessDenied,
+            TerminateOutcome::PendingExit,
+        ] {
+            let mut attempts = Vec::new();
+            let outcome = run_group(
+                [snapshot.clone(), snapshot.clone(), snapshot.clone()],
+                |pid, ct| {
+                    attempts.push((pid, ct));
+                    status
+                },
+            );
+            if status == TerminateOutcome::AccessDenied {
+                assert_eq!(attempts, [(101, Some(10))]);
+                assert!(
+                    matches!(outcome, ExecOutcome::Toast(msg) if msg.contains("access denied"))
+                );
+            } else {
+                assert_eq!(attempts, [(101, Some(10)); 2]);
+                assert!(
+                    matches!(outcome, ExecOutcome::RefreshAndToast(msg) if msg.contains("1 still exiting"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn group_followup_includes_late_helpers_but_stops_at_explorer() {
+        let initial = vec![
+            app(101, Some(10)),
+            mk_proc(103, 101, "Explorer.exe", None, Some(11), 0, None),
+            app(105, None),
+        ];
+        let followup = vec![
+            mk_proc(107, 103, "unrelated.exe", None, Some(20), 0, None),
+            mk_proc(109, 101, "helper.exe", None, Some(21), 0, None),
+            mk_proc(111, 101, "unverified.exe", None, None, 0, None),
+        ];
+        let mut attempts = Vec::new();
+        let outcome = run_group([initial, followup, vec![]], |pid, ct| {
+            attempts.push((pid, ct));
+            TerminateOutcome::Terminated
+        });
+        assert_eq!(
+            attempts,
+            [(101, Some(10)), (103, Some(11)), (109, Some(21))]
+        );
+        assert!(
+            matches!(outcome, ExecOutcome::RefreshAndToast(msg) if msg.contains("3 processes"))
         );
     }
 

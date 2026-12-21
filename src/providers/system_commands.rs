@@ -789,6 +789,32 @@ mod tests {
     use crate::core::types::SearchPrefs;
 
     #[test]
+    fn ntfs_service_queries_offer_only_the_applicable_action() {
+        for active in [false, true] {
+            let provider =
+                SystemCommandsProvider::default().with_ntfs_status(Arc::new(move || active));
+            for query in ["ntfs", "service", "index"] {
+                let rows = provider.query(&QueryContext {
+                    raw_query: query.into(),
+                    query: query.into(),
+                    mode: ViewMode::Root,
+                    generation: 1,
+                    cancel_gen: Arc::new(AtomicU64::new(1)),
+                    prefs: SearchPrefs::default(),
+                });
+                assert_eq!(
+                    rows.iter().any(|r| r.id == "sys:enable_ntfs_index"),
+                    !active
+                );
+                assert_eq!(
+                    rows.iter().any(|r| r.id == "sys:disable_ntfs_index"),
+                    active
+                );
+            }
+        }
+    }
+
+    #[test]
     fn disabling_system_commands_keeps_settings_and_modes_only() {
         let provider = SystemCommandsProvider::new(None, None);
         let mut prefs = SearchPrefs::default();
