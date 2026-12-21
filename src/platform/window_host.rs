@@ -750,6 +750,10 @@ unsafe fn force_foreground(hwnd: HWND) {
 }
 
 fn send_alt_keyup_nudge() {
+    send_alt_pair(|inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) });
+}
+
+fn send_alt_pair(mut send: impl FnMut(&[INPUT]) -> u32) {
     let mk = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -764,14 +768,36 @@ fn send_alt_keyup_nudge() {
         mk(KEYEVENTF_EXTENDEDKEY),
         mk(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
     ];
-    unsafe {
-        let _ = SendInput(&input, size_of::<INPUT>() as i32);
+    if send(&input) == 1 {
+        // Only Alt-down reached the input queue. Retry just its matching release.
+        send(&input[1..]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_alt_nudge_retries_only_keyup() {
+        for sent in [0, 1, 2] {
+            let mut calls = 0;
+            send_alt_pair(|inputs| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(inputs.len(), 2);
+                    return sent;
+                }
+                assert_eq!(inputs.len(), 1);
+                // SAFETY: The nudge builds only keyboard inputs.
+                let key = unsafe { inputs[0].Anonymous.ki };
+                assert_eq!(key.wVk, VK_MENU);
+                assert_eq!(key.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+                1
+            });
+            assert_eq!(calls, if sent == 1 { 2 } else { 1 });
+        }
+    }
 
     #[test]
     fn centered_rect_100_dpi_dead_center() {

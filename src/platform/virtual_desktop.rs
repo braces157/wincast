@@ -565,20 +565,43 @@ fn focus_moved_window(hwnd: HWND) {
 }
 
 fn apply_via_shortcut_fallback(action: DesktopAction) -> DesktopOutcome {
+    send_shortcut(
+        action,
+        Duration::from_millis(120),
+        any_modifier_down,
+        |inputs| {
+            // SAFETY: The slice contains initialized keyboard events.
+            unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
+        },
+    )
+}
+
+fn send_shortcut(
+    action: DesktopAction,
+    timeout: Duration,
+    mut modifier_down: impl FnMut() -> bool,
+    mut send: impl FnMut(&[INPUT]) -> u32,
+) -> DesktopOutcome {
     let Some((vk, extended)) = fallback_chord_key(action) else {
         return DesktopOutcome::Unsupported(
             "Moving windows across virtual desktops requires a supported Windows 11 build".into(),
         );
     };
 
-    wait_for_modifiers_release(Duration::from_millis(120));
+    let deadline = Instant::now() + timeout;
+    while modifier_down() {
+        if Instant::now() >= deadline {
+            return DesktopOutcome::Unsupported(
+                "Release modifier keys and try the virtual desktop command again".into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let inputs = build_ctrl_win_shortcut_inputs(vk, extended);
-    // SAFETY: `inputs` is a valid contiguous array of `INPUT` structs.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    let sent = send(&inputs);
     if sent != inputs.len() as u32 {
         let cleanup = build_shortcut_cleanup_inputs(vk, extended);
-        // SAFETY: `cleanup` is a valid contiguous array of `INPUT` structs.
-        let _ = unsafe { SendInput(&cleanup, size_of::<INPUT>() as i32) };
+        send(&cleanup);
         return DesktopOutcome::Unsupported(format!(
             "Could not send virtual desktop shortcut ({sent}/{} inputs)",
             inputs.len()
@@ -594,13 +617,6 @@ fn fallback_chord_key(action: DesktopAction) -> Option<(VIRTUAL_KEY, bool)> {
         DesktopAction::NewDesktop => Some((VK_D, false)),
         DesktopAction::CloseDesktop => Some((VK_F4, false)),
         DesktopAction::MoveWindowNextDesktop | DesktopAction::MoveWindowPrevDesktop => None,
-    }
-}
-
-fn wait_for_modifiers_release(timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline && any_modifier_down() {
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -664,6 +680,17 @@ fn build_shortcut_cleanup_inputs(vk: VIRTUAL_KEY, extended: bool) -> [INPUT; 3] 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_modifier_timeout_sends_no_shortcut_or_cleanup() {
+        let result = send_shortcut(
+            DesktopAction::CloseDesktop,
+            Duration::ZERO,
+            || true,
+            |_| panic!("held modifier must prevent input injection"),
+        );
+        assert!(matches!(result, DesktopOutcome::Unsupported(_)));
+    }
 
     #[test]
     fn vdm_layout_slots_match_win11_23h2_and_24h2_contracts() {
