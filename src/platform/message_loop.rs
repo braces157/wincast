@@ -95,12 +95,48 @@ struct LowLevelHotkeyState {
     bindings: HashMap<i32, (u32, u32)>,
     held_vks: HashSet<u32>,
     last_delivery: HashMap<i32, Instant>,
-    win_tap: Option<WinTapState>,
+    win_tap: WinTapState,
 }
 
-struct WinTapState {
-    vk: u32,
-    interrupted: bool,
+#[derive(Default, Clone, Copy)]
+enum WinTapState {
+    #[default]
+    Idle,
+    Armed(u32),
+    Interrupted(u32),
+}
+
+impl WinTapState {
+    fn key(self) -> Option<u32> {
+        match self {
+            Self::Idle => None,
+            Self::Armed(key) | Self::Interrupted(key) => Some(key),
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Self::Armed(key) = *self {
+            *self = Self::Interrupted(key);
+        }
+    }
+
+    fn press(&mut self, vk: u32, held: &HashSet<u32>) {
+        match self.key().filter(|key| held.contains(key)) {
+            Some(key) if key == vk => {}
+            Some(_) => self.interrupt(),
+            None if held.contains(&vk) => *self = Self::Idle,
+            None if held.is_empty() => *self = Self::Armed(vk),
+            None => *self = Self::Interrupted(vk),
+        }
+    }
+
+    fn release(&mut self, vk: u32) -> bool {
+        if self.key() != Some(vk) {
+            self.interrupt();
+            return false;
+        }
+        matches!(std::mem::take(self), Self::Armed(_))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -197,6 +233,12 @@ fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) 
 }
 
 impl LowLevelHotkeyState {
+    fn recent(&self, id: i32, now: Instant) -> bool {
+        self.last_delivery
+            .get(&id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW)
+    }
+
     fn match_fallback_hotkeys(&mut self, vk: u32, flags: u32, now: Instant) -> HookAction {
         if !self.held_vks.insert(vk) {
             return HookAction::Pass;
@@ -207,11 +249,7 @@ impl LowLevelHotkeyState {
             if bound_vk != vk || !fallback_modifiers_match(mods, flags, &self.held_vks) {
                 continue;
             }
-            let recent = self
-                .last_delivery
-                .get(&id)
-                .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
-            if recent {
+            if self.recent(id, now) {
                 continue;
             }
             self.last_delivery.insert(id, now);
@@ -238,76 +276,26 @@ impl LowLevelHotkeyState {
         is_physically_down: impl Fn(u32) -> bool,
     ) -> HookAction {
         let injected = (flags & LLKHF_INJECTED.0) != 0;
-        if injected {
-            if extra == WINCAST_INJECTED_TAG {
-                return HookAction::Pass;
-            }
-            if !is_down {
-                self.held_vks.remove(&vk);
-                if is_win_vk(vk) && self.win_tap.as_ref().is_some_and(|tap| tap.vk == vk) {
-                    self.win_tap = None;
-                } else if let Some(tap) = self.win_tap.as_mut() {
-                    tap.interrupted = true;
-                }
-                return HookAction::Pass;
-            }
-            if let Some(tap) = self.win_tap.as_mut() {
-                tap.interrupted = true;
-            }
-            return self.match_fallback_hotkeys(vk, flags, now);
+        if injected && extra == WINCAST_INJECTED_TAG {
+            return HookAction::Pass;
         }
-
         if !is_down {
             self.held_vks.remove(&vk);
-            if is_win_vk(vk) {
-                if self.win_tap.as_ref().is_some_and(|tap| tap.vk == vk) {
-                    let tap = self.win_tap.take().expect("win tap state was checked");
-                    if !tap.interrupted {
-                        let recent = self
-                            .last_delivery
-                            .get(&WIN_TAP_HOTKEY_ID)
-                            .is_some_and(|at| {
-                                now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW
-                            });
-                        return HookAction::BareWinTap {
-                            hwnd: self.hwnd,
-                            vk: tap.vk,
-                            should_deliver: !recent,
-                        };
-                    }
-                } else if let Some(tap) = self.win_tap.as_mut() {
-                    tap.interrupted = true;
-                }
-            } else if let Some(tap) = self.win_tap.as_mut() {
-                tap.interrupted = true;
+            if self.win_tap.release(vk) && !injected {
+                return HookAction::BareWinTap {
+                    hwnd: self.hwnd,
+                    vk,
+                    should_deliver: !self.recent(WIN_TAP_HOTKEY_ID, now),
+                };
             }
             return HookAction::Pass;
         }
-
-        if is_win_vk(vk) {
-            self.held_vks.retain(|&held_vk| is_physically_down(held_vk));
-            if self
-                .win_tap
-                .as_ref()
-                .is_some_and(|tap| !self.held_vks.contains(&tap.vk))
-            {
-                self.win_tap = None;
-            }
-            if let Some(tap) = self.win_tap.as_mut() {
-                if tap.vk != vk {
-                    tap.interrupted = true;
-                }
-            } else if !self.held_vks.contains(&vk) {
-                let other_held = self.held_vks.iter().any(|&held_vk| held_vk != vk);
-                self.win_tap = Some(WinTapState {
-                    vk,
-                    interrupted: other_held,
-                });
-            }
-        } else if let Some(tap) = self.win_tap.as_mut() {
-            tap.interrupted = true;
+        if !injected && is_win_vk(vk) {
+            self.held_vks.retain(|&key| is_physically_down(key));
+            self.win_tap.press(vk, &self.held_vks);
+        } else {
+            self.win_tap.interrupt();
         }
-
         self.match_fallback_hotkeys(vk, flags, now)
     }
 }
@@ -426,11 +414,7 @@ fn accept_native_hotkey(id: i32, now: Instant) -> bool {
         let Some(state) = guard.as_mut() else {
             return true;
         };
-        if state
-            .last_delivery
-            .get(&id)
-            .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW)
-        {
+        if state.recent(id, now) {
             return false;
         }
         state.last_delivery.insert(id, now);
@@ -860,24 +844,35 @@ struct Bindings {
 
 #[derive(Clone, Copy)]
 struct ClipboardMonitor {
-    paused: bool,
+    mode: MonitorMode,
     last_seq: u32,
-    retries: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MonitorMode {
+    Paused,
+    Idle,
+    Retrying { count: u8 },
 }
 
 impl ClipboardMonitor {
     fn should_read(&self, seq: u32) -> bool {
-        !self.paused && (seq == 0 || seq != self.last_seq)
+        self.mode != MonitorMode::Paused && (seq == 0 || seq != self.last_seq)
     }
+
     fn success(&mut self, seq: u32) {
         self.last_seq = seq;
-        self.retries = 0;
+        self.mode = MonitorMode::Idle;
     }
+
     fn retry(&mut self) -> bool {
-        if self.retries >= MAX_CLIPBOARD_RETRIES {
-            return false;
-        }
-        self.retries += 1;
+        let count = match self.mode {
+            MonitorMode::Paused => return false,
+            MonitorMode::Idle => 0,
+            MonitorMode::Retrying { count } if count < MAX_CLIPBOARD_RETRIES => count,
+            MonitorMode::Retrying { .. } => return false,
+        };
+        self.mode = MonitorMode::Retrying { count: count + 1 };
         true
     }
 }
@@ -995,9 +990,8 @@ fn run_loop(
         last_external_trigger: Cell::new(None),
         formats: ClipFormats::register(),
         monitor: Cell::new(ClipboardMonitor {
-            paused: false,
+            mode: MonitorMode::Idle,
             last_seq: unsafe { GetClipboardSequenceNumber() },
-            retries: 0,
         }),
     });
     let mut bindings = Bindings {
@@ -1026,7 +1020,7 @@ fn run_loop(
                 bindings: bindings.registered_hotkeys.clone(),
                 held_vks: HashSet::new(),
                 last_delivery: HashMap::new(),
-                win_tap: None,
+                win_tap: WinTapState::Idle,
             });
         });
         // SAFETY: Installs a process-wide low-level keyboard hook on this thread, which pumps
@@ -1232,8 +1226,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLIPBOARDUPDATE => {
             let mut monitor = state.monitor.get();
-            if !monitor.paused {
-                monitor.retries = 0;
+            if monitor.mode != MonitorMode::Paused {
+                monitor.mode = MonitorMode::Idle;
                 state.monitor.set(monitor);
                 unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
             }
@@ -1241,7 +1235,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam.0 == CLIPBOARD_TIMER_ID {
                 let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
-                if !state.monitor.get().paused {
+                if state.monitor.get().mode != MonitorMode::Paused {
                     handle_debounced_clipboard(hwnd, state);
                 }
             }
@@ -1379,7 +1373,11 @@ fn handle_commands(
             }
             LoopCommand::SetClipboardPaused(paused) => {
                 let mut monitor = state.monitor.get();
-                monitor.paused = paused;
+                monitor.mode = if paused {
+                    MonitorMode::Paused
+                } else {
+                    MonitorMode::Idle
+                };
                 state.monitor.set(monitor);
                 if paused {
                     state.image_encoder.cancel();
@@ -1899,7 +1897,7 @@ mod tests {
             bindings: HashMap::new(),
             held_vks: HashSet::new(),
             last_delivery: HashMap::new(),
-            win_tap: None,
+            win_tap: WinTapState::Idle,
         };
         let t0 = Instant::now();
         let lwin = u32::from(VK_LWIN.0);
@@ -1969,7 +1967,7 @@ mod tests {
             bindings: HashMap::new(),
             held_vks: HashSet::new(),
             last_delivery: HashMap::new(),
-            win_tap: None,
+            win_tap: WinTapState::Idle,
         };
         let t0 = Instant::now();
         let lwin = u32::from(VK_LWIN.0);
@@ -2026,7 +2024,7 @@ mod tests {
             HookAction::Pass
         );
         assert!(!state.held_vks.contains(&lwin));
-        assert!(state.win_tap.is_none());
+        assert!(matches!(state.win_tap, WinTapState::Idle));
 
         // Non-matching foreign injected Win-up (RWin up while LWin is down) interrupts LWin tap.
         let rwin = u32::from(VK_RWIN.0);
@@ -2079,13 +2077,13 @@ mod tests {
             HookAction::Pass
         );
         assert!(state.held_vks.is_empty());
-        assert!(state.win_tap.is_none());
+        assert!(matches!(state.win_tap, WinTapState::Idle));
         // Injected Win-down does not start a bare-Win tap candidate.
         assert_eq!(
             state.process_key_event(lwin, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
             HookAction::Pass
         );
-        assert!(state.win_tap.is_none());
+        assert!(matches!(state.win_tap, WinTapState::Idle));
         assert_eq!(
             state.process_key_event(lwin, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
             HookAction::Pass
@@ -2430,20 +2428,20 @@ mod tests {
     #[test]
     fn clipboard_retry_and_pause() {
         let mut monitor = ClipboardMonitor {
-            paused: false,
+            mode: MonitorMode::Idle,
             last_seq: 0,
-            retries: 0,
         };
         assert!(monitor.retry());
         assert!(monitor.retry());
         assert!(!monitor.retry());
         monitor.success(42);
-        assert_eq!(monitor.retries, 0);
+        assert_eq!(monitor.mode, MonitorMode::Idle);
         assert!(!monitor.should_read(42));
         assert!(monitor.should_read(43));
         monitor.success(0);
         assert!(monitor.should_read(0));
-        monitor.paused = true;
+        monitor.mode = MonitorMode::Paused;
+        assert!(!monitor.retry());
         assert!(!monitor.should_read(0));
         assert!(!monitor.should_read(43));
     }
