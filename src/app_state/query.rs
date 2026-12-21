@@ -1,11 +1,11 @@
 use super::icons::{PendingIconJob, request_icons, resolve_icon};
 use super::{
     SharedRuntime, UiState, effective_scale_factor, physical_icon_px,
-    sync_window_geometry_for_window, sync_window_geometry_with_settings,
+    sync_window_geometry_with_settings,
 };
 use crate::core::engine::QueryResponse;
 use crate::core::section_for_provider;
-use crate::core::settings::Keybinds;
+use crate::core::settings::AppSettings;
 use crate::core::types::{ActionItem, ResultItem, ViewMode};
 use crate::inspector::build_inspector_for_item;
 use crate::ui_bridge::{
@@ -73,6 +73,91 @@ fn breadcrumb(mode: &ViewMode, empty: bool, count: usize) -> SharedString {
     format!("· {count} {label}").into()
 }
 
+fn section_for_row(resp: &QueryResponse, idx: usize, item: &ResultItem) -> &'static str {
+    if resp.mode.is_root() {
+        if idx < resp.favorite_count {
+            return "Favorites";
+        }
+        if idx < resp.favorite_count + resp.suggestion_count {
+            return "Suggestions";
+        }
+        if !resp.is_empty_query {
+            return match item.provider_id {
+                "calculator" => "Calculator",
+                "files" => "Files",
+                _ => "Results",
+            };
+        }
+    }
+    section_for_provider(item.provider_id, &item.badge)
+}
+
+fn project_rows(
+    rt: &Arc<SharedRuntime>,
+    settings: &AppSettings,
+    resp: &QueryResponse,
+    dpr: f32,
+) -> (Vec<UiResultItem>, Vec<PendingIconJob>) {
+    let row_icon_px = physical_icon_px(if settings.compact_density { 24.0 } else { 28.0 }, dpr);
+    let row_thumb_px = physical_icon_px(if settings.compact_density { 20.0 } else { 24.0 }, dpr);
+    let mut rows = Vec::with_capacity(resp.results.len());
+    let mut icon_jobs = Vec::new();
+    let mut last_sec = "";
+    let mut section_count_before: i32 = 0;
+    for (idx, item) in resp.results.iter().enumerate() {
+        let (icon, has_icon, icon_text) = resolve_icon(
+            rt,
+            &item.icon,
+            idx,
+            &item.id,
+            row_icon_px,
+            row_thumb_px,
+            &mut icon_jobs,
+        );
+        let sec = section_for_row(resp, idx, item);
+        let section = if sec != last_sec {
+            last_sec = sec;
+            sec
+        } else {
+            ""
+        };
+        let is_favorite = settings.is_favorite(&item.id);
+        let alias = settings
+            .aliases
+            .get(&item.id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let (swatch_color, has_swatch) = resolve_row_swatch(item);
+        let display_title = if item.provider_id == "calculator" {
+            crate::inspector::format_value_with_commas(&item.title)
+        } else {
+            item.title.clone()
+        };
+        rows.push(UiResultItem {
+            id: item.id.as_str().into(),
+            title: display_title.as_str().into(),
+            subtitle: item.subtitle.as_str().into(),
+            badge: item.badge.as_str().into(),
+            section: section.into(),
+            section_count_before,
+            icon,
+            has_icon,
+            icon_text,
+            provider_id: item.provider_id.into(),
+            is_calculator: item.provider_id == "calculator",
+            is_favorite,
+            alias: alias.into(),
+            swatch_color,
+            has_swatch,
+        });
+        if !section.is_empty() {
+            section_count_before += 1;
+        }
+    }
+
+    (rows, icon_jobs)
+}
+
 pub fn apply_query_response(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
@@ -82,142 +167,52 @@ pub fn apply_query_response(
     let Some(win) = win_weak.upgrade() else {
         return;
     };
-    let expected_gen = resp.generation;
-    let pending: Vec<PendingIconJob>;
     {
         let st = ui.borrow();
         if !st.accept_responses || resp.generation < st.current_gen {
             return;
         }
-        drop(st);
-        let settings = rt.settings_snapshot();
-        if settings.simple_mode
-            && resp.mode.is_root()
-            && resp.is_empty_query
-            && win.get_query().is_empty()
-        {
-            clear_results(ui, &win);
-            win.set_mode_label(SharedString::from(resp.mode.label()));
-            win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
-            win.set_is_split_mode(false);
-            win.set_show_file_filter(false);
-            sync_window_geometry_with_settings(rt, &win, &settings);
-            return;
-        }
-        let dpr = effective_scale_factor(rt, &win);
-        let row_icon_px = physical_icon_px(if settings.compact_density { 24.0 } else { 28.0 }, dpr);
-        let row_thumb_px =
-            physical_icon_px(if settings.compact_density { 20.0 } else { 24.0 }, dpr);
-        let mut rows = Vec::with_capacity(resp.results.len());
-        let mut icon_jobs = Vec::new();
-        let mut last_sec = "";
-        let mut section_count_before: i32 = 0;
-        for (idx, item) in resp.results.iter().enumerate() {
-            let (icon, has_icon, icon_text) = resolve_icon(
-                rt,
-                &item.icon,
-                idx,
-                &item.id,
-                row_icon_px,
-                row_thumb_px,
-                &mut icon_jobs,
-            );
-            let sec = if resp.mode.is_root() {
-                if idx < resp.favorite_count {
-                    "Favorites"
-                } else if idx < resp.favorite_count + resp.suggestion_count {
-                    "Suggestions"
-                } else if !resp.is_empty_query {
-                    match item.provider_id {
-                        "calculator" => "Calculator",
-                        "files" => "Files",
-                        _ => "Results",
-                    }
-                } else {
-                    section_for_provider(item.provider_id, &item.badge)
-                }
-            } else {
-                section_for_provider(item.provider_id, &item.badge)
-            };
-            let section = if sec != last_sec {
-                last_sec = sec;
-                sec
-            } else {
-                ""
-            };
-            let is_favorite = settings.is_favorite(&item.id);
-            let alias = settings
-                .aliases
-                .get(&item.id)
-                .map(String::as_str)
-                .unwrap_or("");
-            let (swatch_color, has_swatch) = resolve_row_swatch(item);
-            let display_title = if item.provider_id == "calculator" {
-                crate::inspector::format_value_with_commas(&item.title)
-            } else {
-                item.title.clone()
-            };
-            rows.push(UiResultItem {
-                id: item.id.as_str().into(),
-                title: display_title.as_str().into(),
-                subtitle: item.subtitle.as_str().into(),
-                badge: item.badge.as_str().into(),
-                section: section.into(),
-                section_count_before,
-                icon,
-                has_icon,
-                icon_text,
-                provider_id: item.provider_id.into(),
-                is_calculator: item.provider_id == "calculator",
-                is_favorite,
-                alias: alias.into(),
-                swatch_color,
-                has_swatch,
-            });
-            if !section.is_empty() {
-                section_count_before += 1;
-            }
-        }
-        let result_count = rows.len();
-        let model = {
-            let mut st = ui.borrow_mut();
-            st.results = resp.results;
-            st.selected_index = 0;
-            st.result_model.clone()
-        };
-        model.set_vec(rows);
-        win.set_results(ModelRc::from(model));
-        win.set_selected_index(0);
-        win.set_is_loading(false);
+    }
+    let settings = rt.settings_snapshot();
+    if settings.simple_mode
+        && resp.mode.is_root()
+        && resp.is_empty_query
+        && win.get_query().is_empty()
+    {
+        clear_results(ui, &win);
         win.set_mode_label(SharedString::from(resp.mode.label()));
         win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
-        win.set_is_split_mode(resp.mode.is_split_mode());
-        win.set_show_file_filter(matches!(resp.mode, ViewMode::Files));
-        win.set_breadcrumb_text(breadcrumb(&resp.mode, resp.is_empty_query, result_count));
-        pending = icon_jobs;
+        win.set_is_split_mode(false);
+        win.set_show_file_filter(false);
+        sync_window_geometry_with_settings(rt, &win, &settings);
+        return;
     }
+    let (rows, pending) = project_rows(rt, &settings, &resp, effective_scale_factor(rt, &win));
+    let result_count = rows.len();
+    let model = {
+        let mut st = ui.borrow_mut();
+        st.results = resp.results;
+        st.selected_index = 0;
+        st.result_model.clone()
+    };
+    model.set_vec(rows);
+    win.set_results(ModelRc::from(model));
+    win.set_selected_index(0);
+    win.set_is_loading(false);
+    win.set_mode_label(SharedString::from(resp.mode.label()));
+    win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
+    win.set_is_split_mode(resp.mode.is_split_mode());
+    win.set_show_file_filter(matches!(resp.mode, ViewMode::Files));
+    win.set_breadcrumb_text(breadcrumb(&resp.mode, resp.is_empty_query, result_count));
 
     if resp.mode.is_root() && resp.is_empty_query {
         refresh_favorites_dock(rt, ui, &win, win_weak);
     }
-    sync_window_geometry_for_window(rt, &win);
+    sync_window_geometry_with_settings(rt, &win, &settings);
 
-    request_icons(rt, win_weak, expected_gen, pending);
+    request_icons(rt, win_weak, resp.generation, pending);
 
-    sync_selection_ui(rt, ui, &win);
-}
-
-fn apply_custom_keybinds(kb: &Keybinds, actions: &[ActionItem]) -> Vec<ActionItem> {
-    actions
-        .iter()
-        .cloned()
-        .map(|mut a| {
-            if let Some(custom) = kb.shortcut_for_action(&a.id) {
-                a.shortcut = custom.to_string();
-            }
-            a
-        })
-        .collect()
+    sync_selection(rt, ui, &win, &settings);
 }
 
 fn supports_pin_and_hotkey(item: &ResultItem) -> bool {
@@ -228,7 +223,15 @@ fn supports_pin_and_hotkey(item: &ResultItem) -> bool {
 }
 
 pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
-    let settings = rt.settings_snapshot();
+    sync_selection(rt, ui, win, &rt.settings_snapshot());
+}
+
+fn sync_selection(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win: &AppWindow,
+    settings: &AppSettings,
+) {
     let (mode, item_opt, resolved_actions) = {
         let mut st = ui.borrow_mut();
         let item_opt = st.results.get(st.selected_index).cloned();
@@ -254,9 +257,13 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
                     base.push(ActionItem::new("set_alias", "Set Custom Alias", ""));
                 }
             }
-            let r = apply_custom_keybinds(&settings.keybinds, &base);
-            st.all_actions = r.clone();
-            r
+            for action in &mut base {
+                if let Some(shortcut) = settings.keybinds.shortcut_for_action(&action.id) {
+                    action.shortcut = shortcut.into();
+                }
+            }
+            st.all_actions = base.clone();
+            base
         } else {
             st.all_actions.clear();
             Vec::new()
@@ -292,7 +299,7 @@ pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win
         return;
     }
 
-    let snap = build_inspector_for_item(rt, &item, &settings);
+    let snap = build_inspector_for_item(rt, &item, settings);
     apply_inspector_snapshot(rt, win, &snap);
     if item.provider_id == "smart_paste"
         && item.id == crate::providers::smart_paste::ITEM_TRANSLATE_FAST

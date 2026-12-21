@@ -16,17 +16,15 @@ pub(crate) fn physical_icon_px(logical_px: f32, dpr: f32) -> u32 {
     (logical_px * dpr.max(1.0)).round().max(16.0) as u32
 }
 
-pub(super) enum PendingIconJob {
-    Shell {
-        row_idx: usize,
-        key: String,
-        expected_id: String,
-    },
-    PngThumb {
-        row_idx: usize,
-        path: PathBuf,
-        expected_id: String,
-    },
+enum IconRequest {
+    Shell(String),
+    PngThumb(PathBuf),
+}
+
+pub(super) struct PendingIconJob {
+    row_idx: usize,
+    expected_id: String,
+    request: IconRequest,
 }
 
 pub(super) fn resolve_icon(
@@ -43,9 +41,9 @@ pub(super) fn resolve_icon(
         IconSource::Symbol(sym) => (Image::default(), false, SharedString::from(sym.as_str())),
         IconSource::ShellPath(p) => rt.icons.get_cached_arc(p).map_or_else(
             || {
-                pending.push(PendingIconJob::Shell {
+                pending.push(PendingIconJob {
                     row_idx: idx,
-                    key: p.clone(),
+                    request: IconRequest::Shell(p.clone()),
                     expected_id: item_id.to_string(),
                 });
                 let fallback = if item_id.starts_with("file:") {
@@ -65,9 +63,9 @@ pub(super) fn resolve_icon(
         ),
         IconSource::PngPath(p) => rt.icons.get_cached_png_thumb(p).map_or_else(
             || {
-                pending.push(PendingIconJob::PngThumb {
+                pending.push(PendingIconJob {
                     row_idx: idx,
-                    path: p.clone(),
+                    request: IconRequest::PngThumb(p.clone()),
                     expected_id: item_id.to_string(),
                 });
                 (Image::default(), false, SharedString::from("image"))
@@ -105,104 +103,71 @@ pub(super) fn request_icons(
     expected_gen: u64,
     pending: Vec<PendingIconJob>,
 ) {
-    for job in pending {
-        let w_weak = win_weak.clone();
-        match job {
-            PendingIconJob::Shell {
-                row_idx,
-                key,
-                expected_id,
-            } => {
-                rt.icons.request(
-                    key,
-                    Box::new(move |maybe_rgba| {
-                        let Some(rgba) = maybe_rgba else { return };
-                        let _ = slint::invoke_from_event_loop(move || {
-                            crate::with_ui_ctx(|rt_ctx, ui_ctx, _| {
-                                if ui_ctx.borrow().current_gen != expected_gen {
-                                    return;
-                                }
-                                let Some(w) = w_weak.upgrade() else { return };
-                                let dpr = effective_scale_factor(rt_ctx, &w);
-                                let compact = rt_ctx
-                                    .settings
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .compact_density;
-                                let row_px =
-                                    physical_icon_px(if compact { 24.0 } else { 28.0 }, dpr);
-                                let row_img = rgba_to_image_sized(&rgba, row_px);
-                                let model = w.get_results();
-                                if let Some(mut row) = model.row_data(row_idx)
-                                    && row.id.as_str() == expected_id
-                                {
-                                    row.icon = row_img.clone();
-                                    row.has_icon = true;
-                                    model.set_row_data(row_idx, row);
-                                }
-                                if ui_ctx.borrow().selected_index == row_idx {
-                                    let hero_px = physical_icon_px(48.0, dpr);
-                                    w.set_preview_icon(rgba_to_image_sized(&rgba, hero_px));
-                                    w.set_preview_has_icon(true);
-                                    if w.get_action_panel_open() {
-                                        let target_px = physical_icon_px(28.0, dpr);
-                                        let target_img = if target_px == row_px {
-                                            row_img
-                                        } else {
-                                            rgba_to_image_sized(&rgba, target_px)
-                                        };
-                                        w.set_action_target_icon(target_img);
-                                        w.set_action_target_has_icon(true);
-                                    }
-                                }
-                            });
-                        });
-                    }),
-                );
-            }
-            PendingIconJob::PngThumb {
-                row_idx,
-                path,
-                expected_id,
-            } => {
-                rt.icons.request_png_thumb(
-                    path,
-                    Box::new(move |maybe_rgba| {
-                        let Some(rgba) = maybe_rgba else { return };
-                        let _ = slint::invoke_from_event_loop(move || {
-                            crate::with_ui_ctx(|rt_ctx, ui_ctx, _| {
-                                if ui_ctx.borrow().current_gen != expected_gen {
-                                    return;
-                                }
-                                let Some(w) = w_weak.upgrade() else { return };
-                                let dpr = effective_scale_factor(rt_ctx, &w);
-                                let compact = rt_ctx
-                                    .settings
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .compact_density;
-                                let thumb_px =
-                                    physical_icon_px(if compact { 20.0 } else { 24.0 }, dpr);
-                                let model = w.get_results();
-                                if let Some(mut row) = model.row_data(row_idx)
-                                    && row.id.as_str() == expected_id
-                                {
-                                    row.icon = rgba_to_image_sized(&rgba, thumb_px);
-                                    row.has_icon = true;
-                                    model.set_row_data(row_idx, row);
-                                }
-                                if ui_ctx.borrow().selected_index == row_idx
-                                    && w.get_action_panel_open()
-                                {
-                                    let target_px = physical_icon_px(28.0, dpr);
-                                    w.set_action_target_icon(rgba_to_image_sized(&rgba, target_px));
-                                    w.set_action_target_has_icon(true);
-                                }
-                            });
-                        });
-                    }),
-                );
-            }
+    for PendingIconJob {
+        row_idx,
+        expected_id,
+        request,
+    } in pending
+    {
+        let weak = win_weak.clone();
+        let shell = matches!(request, IconRequest::Shell(_));
+        let ready = Box::new(move |icon: Option<RgbaIcon>| {
+            let Some(icon) = icon else { return };
+            let _ = slint::invoke_from_event_loop(move || {
+                crate::with_ui_ctx(|rt, ui, _| {
+                    if ui.borrow().current_gen != expected_gen {
+                        return;
+                    }
+                    let Some(win) = weak.upgrade() else { return };
+                    let model = win.get_results();
+                    let Some(mut row) = model.row_data(row_idx) else {
+                        return;
+                    };
+                    if row.id.as_str() != expected_id {
+                        return;
+                    }
+                    let dpr = effective_scale_factor(rt, &win);
+                    let compact = rt
+                        .settings
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .compact_density;
+                    let logical_px = match (shell, compact) {
+                        (true, false) => 28.0,
+                        (false, true) => 20.0,
+                        _ => 24.0,
+                    };
+                    let row_px = physical_icon_px(logical_px, dpr);
+                    let image = rgba_to_image_sized(&icon, row_px);
+                    row.icon = image.clone();
+                    row.has_icon = true;
+                    model.set_row_data(row_idx, row);
+                    if ui.borrow().selected_index != row_idx {
+                        return;
+                    }
+                    if shell {
+                        win.set_preview_icon(rgba_to_image_sized(
+                            &icon,
+                            physical_icon_px(48.0, dpr),
+                        ));
+                        win.set_preview_has_icon(true);
+                    }
+                    if win.get_action_panel_open() {
+                        let target_px = physical_icon_px(28.0, dpr);
+                        let target = if target_px == row_px {
+                            image
+                        } else {
+                            rgba_to_image_sized(&icon, target_px)
+                        };
+                        win.set_action_target_icon(target);
+                        win.set_action_target_has_icon(true);
+                    }
+                });
+            });
+        });
+        match request {
+            IconRequest::Shell(key) => rt.icons.request(key, ready),
+            IconRequest::PngThumb(path) => rt.icons.request_png_thumb(path, ready),
         }
     }
 }
