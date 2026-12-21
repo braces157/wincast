@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
-use crate::core::storage::{Storage, now_epoch_secs};
+use crate::core::storage::{Storage, frecency_identity, now_epoch_secs};
 use crate::core::types::{
     ExecEnv, ExecOutcome, PreviewContent, QueryContext, ResultItem, SearchPrefs, ViewMode,
 };
@@ -323,9 +323,10 @@ impl SearchEngine {
             .ok_or_else(|| anyhow::anyhow!("unknown provider: {provider_id}"))?;
         let outcome = provider.execute(item_id, action_id, env)?;
         if !matches!(provider_id, "kill_process" | "smart_paste")
+            && let Some(key) = frecency_identity(item_id)
             && let Ok(storage) = env.storage.lock()
         {
-            let _ = storage.record_launch(item_id);
+            let _ = storage.record_launch(key);
             self.invalidate_frecency_cache();
         }
         Ok(outcome)
@@ -521,7 +522,6 @@ fn rank_results(
     let mut acronym_scratch = String::new();
     let mut kw_scratch = String::new();
     let mut scoped_key_scratch = String::new();
-    let has_scoped_frecency = frecency.keys().any(|key| key.contains(':'));
     let mut ranked = Vec::with_capacity(items.len());
     let mut fav_hits: Vec<(usize, RankedCandidate)> = Vec::new();
     let mut frecency_hits: Vec<(RankedCandidate, i64)> = Vec::new();
@@ -571,25 +571,22 @@ fn rank_results(
         if !q.is_empty() && item.score <= 0 && match_bonus == 0 {
             continue;
         }
-        let (f_direct, f_scoped) = if frecency.is_empty() {
-            (0.0, 0.0)
-        } else {
-            let f_direct = frecency.get(item.id.as_str()).copied().unwrap_or(0.0);
-            let f_scoped = if has_scoped_frecency {
+        let frequency = frecency_identity(&item.id)
+            .filter(|_| !frecency.is_empty())
+            .map_or(0.0, |key| {
                 scoped_key_scratch.clear();
                 scoped_key_scratch.push_str(item.provider_id);
                 scoped_key_scratch.push(':');
-                scoped_key_scratch.push_str(&item.id);
-                frecency
-                    .get(scoped_key_scratch.as_str())
-                    .copied()
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            (f_direct, f_scoped)
-        };
-        let frecency_bonus = (f_direct.max(f_scoped) * 1_500.0) as i64;
+                scoped_key_scratch.push_str(key);
+                let direct = frecency.get(key).copied().unwrap_or_default();
+                direct.max(
+                    frecency
+                        .get(scoped_key_scratch.as_str())
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            });
+        let frecency_bonus = (frequency * 1_500.0) as i64;
         let fav_tie_bonus = if fav_pos.is_some() { 800 } else { 0 };
         let effective_bonus = if ctx.mode.is_root() && item.provider_id == "files" {
             match_bonus.min(12_000)
@@ -811,6 +808,40 @@ mod tests {
             actions: Vec::new(),
             keywords: Vec::new(),
         }
+    }
+
+    #[test]
+    fn dynamic_execution_payload_is_not_frecency_identity() {
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let provider = Arc::new(StaticProvider {
+            id: "test",
+            mode: ViewMode::Root,
+            abort_check: false,
+            items: vec![item("app:a", "Alpha"), item("script:x::arg=other", "Zulu")],
+        });
+        let engine = SearchEngine::new(vec![provider], storage.clone());
+        let env = ExecEnv::new(0, storage.clone(), Default::default());
+        assert_eq!(engine.query("", ViewMode::Root)[0].id, "app:a");
+        for id in [
+            "util:copy:private",
+            "util:secret:private",
+            "ai:ask:private",
+            "ai:private",
+            "script:x::arg=private",
+        ] {
+            engine.execute("test", id, "run", &env).unwrap();
+        }
+        assert_eq!(
+            engine.query("", ViewMode::Root)[0].id,
+            "script:x::arg=other"
+        );
+        let scores = storage
+            .lock()
+            .unwrap()
+            .all_frecency_scores(now_epoch_secs())
+            .unwrap();
+        assert_eq!(scores.len(), 2);
+        assert!(scores.contains_key("ai:ask") && scores.contains_key("script:x"));
     }
 
     #[test]

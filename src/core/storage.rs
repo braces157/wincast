@@ -50,6 +50,29 @@ CREATE TABLE IF NOT EXISTS currency_rates (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
+// Execution IDs can carry arbitrary user text. Keep this policy shared by
+// ranking and every write path, including direct storage callers.
+pub(super) fn frecency_identity(id: &str) -> Option<&str> {
+    if id.starts_with("util:copy:") || id.starts_with("util:secret:") {
+        return None;
+    }
+    if id.starts_with("ai:ask:") {
+        return Some("ai:ask");
+    }
+    if id.starts_with("ai:")
+        && !matches!(
+            id,
+            "ai:ask" | "ai:fix_grammar" | "ai:summarize_clipboard" | "ai:explain_code"
+        )
+    {
+        return None;
+    }
+    if id.starts_with("script:") {
+        return Some(id.split_once("::arg=").map_or(id, |(base, _)| base));
+    }
+    Some(id)
+}
+
 pub struct Storage {
     conn: Connection,
     clipboard_limit: usize,
@@ -114,6 +137,13 @@ impl Storage {
             self.conn
                 .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
         }
+        self.conn.execute(
+            "DELETE FROM frecency WHERE item_key GLOB 'util:copy:*'
+             OR item_key GLOB 'util:secret:*' OR item_key GLOB 'script:*::arg=*'
+             OR (item_key GLOB 'ai:*' AND item_key NOT IN
+                 ('ai:ask', 'ai:fix_grammar', 'ai:summarize_clipboard', 'ai:explain_code'))",
+            [],
+        )?;
         self.migrate_clipboard_history()?;
         self.seed_default_quicklinks()
     }
@@ -209,6 +239,9 @@ impl Storage {
     }
 
     pub fn record_launch_at(&self, item_key: &str, epoch_secs: i64) -> Result<()> {
+        let Some(item_key) = frecency_identity(item_key) else {
+            return Ok(());
+        };
         self.conn.execute(
             "INSERT INTO frecency (item_key, launches, last_used_epoch) VALUES (?1, 1, ?2)
              ON CONFLICT(item_key) DO UPDATE SET launches = launches + 1, last_used_epoch = excluded.last_used_epoch",
@@ -1051,6 +1084,29 @@ mod tests {
         );
         drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_scrubs_legacy_payloads_and_direct_writes_are_safe() {
+        let s = Storage::open_in_memory().unwrap();
+        for key in [
+            "util:copy:Password1!",
+            "util:secret:private",
+            "ai:ask:private",
+            "script:x::arg=private",
+        ] {
+            s.conn
+                .execute("INSERT INTO frecency VALUES (?1, 1, 100)", [key])
+                .unwrap();
+            s.record_launch_at(key, 101).unwrap();
+        }
+        s.record_launch_at("app:keep", 101).unwrap();
+        s.init().unwrap();
+        let scores = s.all_frecency_scores(101).unwrap();
+        assert_eq!(scores.len(), 3);
+        for key in ["app:keep", "ai:ask", "script:x"] {
+            assert_eq!(scores[key], 1.0);
+        }
     }
 
     #[test]
