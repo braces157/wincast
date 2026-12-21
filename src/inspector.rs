@@ -1,4 +1,7 @@
+use crate::core::storage::Storage;
+use crate::providers::apps::AppEntry;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::app_state::SharedRuntime;
 use crate::core::settings::AppSettings;
@@ -37,6 +40,12 @@ pub struct DockCandidate {
     pub title: String,
     pub icon_source: IconSource,
     pub slot_hint: String,
+}
+
+impl DockCandidate {
+    pub(crate) fn into_launch_target(self) -> (String, &'static str) {
+        (self.id, self.provider_id)
+    }
 }
 
 pub fn classify_clipboard_entry(entry: &ClipboardEntry) -> ClipboardFilter {
@@ -131,15 +140,22 @@ pub fn truncate_dock_title(title: &str) -> String {
 }
 
 pub fn build_favorites_dock(rt: &SharedRuntime, settings: &AppSettings) -> Vec<DockCandidate> {
+    dock_candidates(&settings.favorites, |id| rt.apps.find_entry_by_id(id))
+}
+
+fn dock_candidates(
+    favorites: &[String],
+    find_app: impl Fn(&str) -> Option<AppEntry>,
+) -> Vec<DockCandidate> {
     const MAX_DOCK: usize = 5;
     let mut out: Vec<DockCandidate> = Vec::with_capacity(MAX_DOCK);
     let mut seen: Vec<String> = Vec::new();
 
-    for fav_id in &settings.favorites {
+    for fav_id in favorites {
         if out.len() >= MAX_DOCK {
             break;
         }
-        if let Some(mut cand) = resolve_dock_candidate(rt, fav_id) {
+        if let Some(mut cand) = resolve_dock_candidate(find_app(fav_id), fav_id) {
             cand.title = truncate_dock_title(&cand.title);
             cand.slot_hint = format!("Alt {}", out.len() + 1);
             seen.push(cand.id.clone());
@@ -162,7 +178,7 @@ pub fn build_favorites_dock(rt: &SharedRuntime, settings: &AppSettings) -> Vec<D
         if seen.iter().any(|s| s == id) {
             continue;
         }
-        if let Some(mut cand) = resolve_dock_candidate(rt, id) {
+        if let Some(mut cand) = resolve_dock_candidate(find_app(id), id) {
             cand.title = truncate_dock_title(&cand.title);
             cand.slot_hint = format!("Alt {}", out.len() + 1);
             seen.push(cand.id.clone());
@@ -173,8 +189,8 @@ pub fn build_favorites_dock(rt: &SharedRuntime, settings: &AppSettings) -> Vec<D
     out
 }
 
-fn resolve_dock_candidate(rt: &SharedRuntime, id: &str) -> Option<DockCandidate> {
-    if let Some(app) = rt.apps.find_entry_by_id(id) {
+fn resolve_dock_candidate(app: Option<AppEntry>, id: &str) -> Option<DockCandidate> {
+    if let Some(app) = app {
         let icon_source = match app.target {
             AppLaunchTarget::FilePath(p) => IconSource::ShellPath(p.to_string_lossy().into_owned()),
             AppLaunchTarget::AppsFolderAumid(a) => {
@@ -221,10 +237,17 @@ pub fn build_inspector_for_item(
     settings: &AppSettings,
 ) -> InspectorSnapshot {
     match item.provider_id {
-        "calculator" => build_calculator_inspector(rt, item),
+        "calculator" => build_calculator_inspector(&rt.storage, item),
         "clipboard" => build_clipboard_inspector(item),
-        "files" => build_file_inspector(rt, item),
-        "apps" => build_app_inspector(rt, item, settings),
+        "files" => {
+            build_file_inspector(item, || rt.engine.build_preview(item.provider_id, &item.id))
+        }
+        "apps" => build_app_inspector(
+            &rt.storage,
+            rt.apps.find_entry_by_id(&item.id),
+            item,
+            settings,
+        ),
         "system_commands" => build_command_inspector(rt, item, settings),
         "utilities" => build_utility_inspector(item),
         "quicklinks" => build_quicklink_snippet_inspector(item),
@@ -237,7 +260,7 @@ pub fn build_inspector_for_item(
     }
 }
 
-fn build_calculator_inspector(rt: &SharedRuntime, item: &ResultItem) -> InspectorSnapshot {
+fn build_calculator_inspector(storage: &Mutex<Storage>, item: &ResultItem) -> InspectorSnapshot {
     let pretty_big = format_value_with_commas(&item.title);
     let mut snap = InspectorSnapshot {
         title: item.title.clone(),
@@ -258,7 +281,7 @@ fn build_calculator_inspector(rt: &SharedRuntime, item: &ResultItem) -> Inspecto
     {
         let target_code = parts[1].to_ascii_uppercase();
         snap.eyebrow = "Currency".into();
-        if let Ok(guard) = rt.storage.lock()
+        if let Ok(guard) = storage.lock()
             && let Ok(rates) = guard.get_currency_rates()
             && let Some(target_rate) = rates
                 .iter()
@@ -457,9 +480,12 @@ fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot {
     snap
 }
 
-fn build_file_inspector(rt: &SharedRuntime, item: &ResultItem) -> InspectorSnapshot {
+fn build_file_inspector(
+    item: &ResultItem,
+    load: impl FnOnce() -> PreviewContent,
+) -> InspectorSnapshot {
     let preview = if matches!(item.preview, PreviewContent::None) {
-        rt.engine.build_preview(item.provider_id, &item.id)
+        load()
     } else {
         item.preview.clone()
     };
@@ -513,12 +539,12 @@ fn build_file_inspector(rt: &SharedRuntime, item: &ResultItem) -> InspectorSnaps
 }
 
 fn build_app_inspector(
-    rt: &SharedRuntime,
+    storage: &Mutex<Storage>,
+    entry: Option<AppEntry>,
     item: &ResultItem,
     settings: &AppSettings,
 ) -> InspectorSnapshot {
-    let (launches, last_opened, hotkey) = rt
-        .storage
+    let (launches, last_opened, hotkey) = storage
         .lock()
         .ok()
         .map(|s| {
@@ -553,7 +579,7 @@ fn build_app_inspector(
         ..Default::default()
     };
 
-    if let Some(entry) = rt.apps.find_entry_by_id(&item.id) {
+    if let Some(entry) = entry {
         match entry.target {
             AppLaunchTarget::FilePath(p) => {
                 snap.meta.push(PreviewMetaRow::new("Kind", "Desktop App"));
@@ -1154,6 +1180,257 @@ fn format_count_compact(n: u64) -> String {
 mod tests {
     use super::*;
 
+    use crate::core::types::{ActionItem, QueryContext, ViewMode};
+    use crate::extensions::ai_chat::{AiBackend, AiConfig};
+    use crate::providers::{Provider, smart_paste};
+    use std::sync::{Arc, RwLock, atomic::AtomicU64};
+
+    fn item(provider_id: &'static str, title: &str, preview: PreviewContent) -> ResultItem {
+        ResultItem {
+            id: format!("{provider_id}:1"),
+            provider_id,
+            title: title.into(),
+            subtitle: "detail".into(),
+            badge: String::new(),
+            icon: IconSource::None,
+            score: 0,
+            preview,
+            actions: vec![],
+            keywords: vec![],
+        }
+    }
+
+    fn rich(text: &str, rows: &[(&str, &str)]) -> PreviewContent {
+        PreviewContent::Rich {
+            title: "Preview".into(),
+            text: text.into(),
+            is_code: true,
+            image_path: None,
+            meta: rows
+                .iter()
+                .map(|&(k, v)| PreviewMetaRow::new(k, v))
+                .collect(),
+        }
+    }
+
+    fn app(id: &str) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: "Example App".into(),
+            subtitle: String::new(),
+            target: AppLaunchTarget::AppsFolderAumid("Store!Example".into()),
+            keywords: vec![],
+        }
+    }
+
+    fn actions(snap: &InspectorSnapshot) -> Vec<&str> {
+        snap.chips
+            .iter()
+            .map(|(_, kind, payload)| {
+                assert_eq!(kind, "action");
+                payload.as_str()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dock_preserves_starter_order_target_ids_and_slot_hints() {
+        let starters = dock_candidates(&[], |_| None);
+        assert_eq!(
+            starters.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            [
+                "mode:ai_chat",
+                "mode:files",
+                "mode:clipboard",
+                "mode:window_mgr",
+                "sys:settings"
+            ]
+        );
+        let favorites = ["missing", "apps:1", "mode:files"].map(String::from);
+        let rows = dock_candidates(&favorites, |id| (id == "apps:1").then(|| app(id)));
+        assert_eq!(
+            rows.iter()
+                .map(|c| c.slot_hint.as_str())
+                .collect::<Vec<_>>(),
+            ["Alt 1", "Alt 2", "Alt 3", "Alt 4", "Alt 5"]
+        );
+        assert!(
+            matches!(&rows[0].icon_source, IconSource::ShellPath(p) if p == r"shell:AppsFolder\Store!Example")
+        );
+        assert_eq!(
+            rows.into_iter()
+                .map(DockCandidate::into_launch_target)
+                .collect::<Vec<_>>(),
+            [
+                ("apps:1".into(), "apps"),
+                ("mode:files".into(), "system_commands"),
+                ("mode:ai_chat".into(), "system_commands"),
+                ("mode:clipboard".into(), "system_commands"),
+                ("mode:window_mgr".into(), "system_commands")
+            ]
+        );
+        let full = [
+            "sys:lock",
+            "sys:sleep",
+            "mode:snippets",
+            "mode:quicklinks",
+            "mode:kill_process",
+            "sys:settings",
+        ]
+        .map(String::from);
+        let rows = dock_candidates(&full, |_| None);
+        assert_eq!(
+            rows.into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            full[..5]
+        );
+    }
+
+    #[test]
+    fn application_snapshot_shows_usage_alias_favorite_and_available_actions() {
+        let mut result = item("apps", "Example", PreviewContent::None);
+        result.actions.push(ActionItem::new("reveal", "Show", ""));
+        let storage = Storage::open_in_memory().unwrap();
+        storage.record_launch(&result.id).unwrap();
+        let mut settings = AppSettings::default();
+        settings.aliases.insert(result.id.clone(), "ex".into());
+        settings.favorites.push(result.id.clone());
+        let snap = build_app_inspector(
+            &Mutex::new(storage),
+            Some(app(&result.id)),
+            &result,
+            &settings,
+        );
+        assert_eq!(snap.eyebrow, "Application");
+        assert_eq!(snap.stats[0].0, "1×");
+        assert_eq!(snap.stats[2].0, "—");
+        assert_eq!(
+            snap.meta
+                .iter()
+                .map(|r| (r.label.as_str(), r.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Kind", "Microsoft Store"),
+                ("App ID", "Store!Example"),
+                ("Alias", "ex"),
+                ("Pinned", "In Favorites")
+            ]
+        );
+        assert_eq!(actions(&snap), ["open", "reveal"]);
+    }
+
+    #[test]
+    fn files_prefer_embedded_preview_and_load_missing_content() {
+        let mut result = item("files", "a.rs", rich("fn main() {}", &[("Size", "12 B")]));
+        let snap = build_file_inspector(&result, || panic!("unexpected file read"));
+        assert_eq!(snap.title, "Preview");
+        assert_eq!(snap.text, "fn main() {}");
+        assert!(snap.copyable && snap.is_code);
+        assert_eq!(snap.meta[0].value, "12 B");
+        result.preview = PreviewContent::None;
+        let snap = build_file_inspector(&result, || PreviewContent::ImagePath("a.png".into()));
+        assert_eq!(snap.image_path, Some("a.png".into()));
+        assert!(!snap.copyable);
+        let snap = build_file_inspector(&result, || PreviewContent::None);
+        assert_eq!(snap.icon_key, "files");
+        assert_eq!(snap.meta[1].value, result.subtitle);
+    }
+
+    #[test]
+    fn calculator_preserves_raw_copy_text_numeric_breakdown_and_cached_rates() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_currency_rates_batch(&[("EUR", 0.5), ("JPY", 150.0)], 0)
+            .unwrap();
+        let storage = Mutex::new(storage);
+        let calculate = |title| {
+            build_calculator_inspector(&storage, &item("calculator", title, PreviewContent::None))
+        };
+        let number = calculate("4096");
+        assert_eq!(number.big_value, "4,096");
+        assert_eq!(number.text, "4096");
+        assert!(number.copyable);
+        assert_eq!(number.meta[0].value, "0x1000");
+        assert_eq!(number.meta[1].value, "1000000000000");
+        assert_eq!(actions(&number), ["copy", "paste"]);
+        let currency = calculate("1000 EUR");
+        assert_eq!(currency.eyebrow, "Currency");
+        assert_eq!(currency.big_value, "1,000 EUR");
+        assert_eq!(
+            currency
+                .meta
+                .iter()
+                .map(|r| r.value.as_str())
+                .collect::<Vec<_>>(),
+            ["2,000.00", "300,000", "Cached FX rates"]
+        );
+        assert_eq!(actions(&currency), ["copy", "paste"]);
+    }
+
+    #[test]
+    fn smart_paste_uses_provider_preview_and_keeps_full_translation_input() {
+        let provider = smart_paste::SmartPasteProvider::new(Arc::new(RwLock::new(
+            AiConfig::for_backend(AiBackend::Ollama),
+        )));
+        let query = "試".repeat(2049);
+        let results = provider.query(&QueryContext {
+            raw_query: format!("sp {query}"),
+            query: query.clone(),
+            mode: ViewMode::SmartPaste,
+            generation: 1,
+            cancel_gen: Arc::new(AtomicU64::new(1)),
+            prefs: Default::default(),
+        });
+        let preview =
+            |id: &str| build_smart_paste_inspector(results.iter().find(|i| i.id == id).unwrap());
+        let fast = preview(smart_paste::ITEM_TRANSLATE_FAST);
+        assert_eq!(fast.text, query);
+        assert!(fast.loading && fast.is_hero_text && !fast.copyable);
+        assert_eq!(actions(&fast), ["paste", "copy"]);
+        let clean = preview(smart_paste::ITEM_CLEAN_TEXT);
+        assert_eq!(clean.eyebrow, "Smart Paste · Offline");
+        assert!(clean.copyable && !clean.loading);
+        assert!(clean.text.ends_with('…'));
+        assert_eq!(
+            preview(smart_paste::ITEM_TRANSLATE_AI).eyebrow,
+            "Smart Paste · AI"
+        );
+    }
+
+    #[test]
+    fn kill_process_promotes_stats_and_preserves_group_actions() {
+        let mut result = item(
+            "kill_process",
+            "Editor",
+            rich(
+                "Active document",
+                &[
+                    ("Memory", "80 MB"),
+                    ("Path", "editor.exe"),
+                    ("Processes", "3"),
+                    ("PID", "42"),
+                ],
+            ),
+        );
+        result.actions = ["kill", "kill_single", "kill_all", "reveal"]
+            .map(|id| ActionItem::new(id, id, ""))
+            .into();
+        let snap = build_process_inspector(&result);
+        assert_eq!(snap.text, "Active document");
+        assert_eq!(
+            snap.stats
+                .iter()
+                .map(|(v, _)| v.as_str())
+                .collect::<Vec<_>>(),
+            ["80 MB", "3", "42"]
+        );
+        assert_eq!(snap.meta.len(), 1);
+        assert_eq!(snap.meta[0].value, "editor.exe");
+        assert_eq!(
+            actions(&snap),
+            ["kill", "kill_all", "kill_single", "copy_pid", "reveal"]
+        );
+    }
+
     fn clip(kind: &str, text: &str) -> ClipboardEntry {
         ClipboardEntry {
             id: 1,
@@ -1203,8 +1480,6 @@ mod tests {
 
     #[test]
     fn builds_context_aware_clipboard_inspector_chips() {
-        use crate::core::types::ActionItem;
-
         let mk_item =
             |preview: PreviewContent, icon: IconSource, badge: &str, pinned: bool| ResultItem {
                 id: "clip:1".into(),
@@ -1229,6 +1504,8 @@ mod tests {
             "Link",
             false,
         ));
+        assert_eq!(link.eyebrow, "Copied Link");
+        assert_eq!(link.text, "https://example.com");
         assert!(
             link.chips
                 .iter()
@@ -1251,6 +1528,8 @@ mod tests {
             "Color",
             true,
         ));
+        assert_eq!(color.swatch_rgb, Some((96, 205, 255)));
+        assert_eq!(color.text, "#60CDFF");
         assert!(
             color
                 .chips
@@ -1282,6 +1561,16 @@ mod tests {
             "Image",
             false,
         ));
+        assert_eq!(img.image_path, Some("a.png".into()));
+        let missing = build_clipboard_inspector(&mk_item(
+            PreviewContent::ImagePath(PathBuf::new()),
+            IconSource::None,
+            "Image",
+            false,
+        ));
+        assert!(missing.image_path.is_none());
+        assert_eq!(missing.meta[0].value, "PNG Image (Missing)");
+        assert!(!actions(&missing).contains(&"open_image"));
         assert!(
             img.chips
                 .iter()

@@ -230,7 +230,6 @@ pub fn refresh_favorites_dock(
             IconSource::Symbol(s) => (Image::default(), false, s.clone()),
             _ => (Image::default(), false, "script".to_string()),
         };
-        targets.push((c.id.clone(), c.provider_id));
         rows.push(UiDockItem {
             id: SharedString::from(c.id.as_str()),
             provider_id: SharedString::from(c.provider_id),
@@ -240,6 +239,7 @@ pub fn refresh_favorites_dock(
             icon_key: SharedString::from(icon_key),
             slot_hint: SharedString::from(c.slot_hint.as_str()),
         });
+        targets.push(c.into_launch_target());
     }
 
     ui.borrow_mut().dock_targets = targets;
@@ -410,11 +410,43 @@ pub fn set_ai_response_with_blocks(win: &AppWindow, text: &str) {
     win.set_ai_blocks(ModelRc::new(VecModel::from(blocks)));
 }
 
+#[derive(Default)]
 struct AiStreamAcc {
     text: String,
     done: bool,
     cancelled: bool,
     flush_scheduled: bool,
+}
+
+struct AiFlush {
+    text: Option<String>,
+    done: bool,
+}
+
+impl AiStreamAcc {
+    fn push(&mut self, event: AiStreamEvent) -> bool {
+        match event {
+            AiStreamEvent::Delta(chunk) => self.text.push_str(&chunk),
+            AiStreamEvent::Done => self.done = true,
+            AiStreamEvent::Error(e) => {
+                self.text.push_str(&format!("\n\n[Error: {e}]"));
+                self.done = true;
+            }
+            AiStreamEvent::Cancelled => {
+                self.cancelled = true;
+                self.done = true;
+            }
+        }
+        !std::mem::replace(&mut self.flush_scheduled, true)
+    }
+
+    fn flush(&mut self, stream_gen: u64, current_gen: u64) -> Option<AiFlush> {
+        self.flush_scheduled = false;
+        (stream_gen == current_gen).then(|| AiFlush {
+            text: (!self.cancelled).then(|| self.text.clone()),
+            done: self.done,
+        })
+    }
 }
 
 pub fn start_ai_canvas_stream(
@@ -446,62 +478,31 @@ pub fn start_ai_canvas_stream(
 
     let w_weak = win_weak.clone();
     let rt_cb = Arc::clone(rt);
-    let acc = Arc::new(Mutex::new(AiStreamAcc {
-        text: String::new(),
-        done: false,
-        cancelled: false,
-        flush_scheduled: false,
-    }));
+    let acc = Arc::new(Mutex::new(AiStreamAcc::default()));
     let handle = start_stream(
         config,
         prompt,
         Box::new(move |evt| {
-            let should_schedule = {
-                let mut state = acc.lock().unwrap_or_else(|e| e.into_inner());
-                match evt {
-                    AiStreamEvent::Delta(chunk) => {
-                        state.text.push_str(&chunk);
-                    }
-                    AiStreamEvent::Done => {
-                        state.done = true;
-                    }
-                    AiStreamEvent::Error(e) => {
-                        state.text.push_str(&format!("\n\n[Error: {e}]"));
-                        state.done = true;
-                    }
-                    AiStreamEvent::Cancelled => {
-                        state.cancelled = true;
-                        state.done = true;
-                    }
-                }
-                if state.flush_scheduled {
-                    false
-                } else {
-                    state.flush_scheduled = true;
-                    true
-                }
-            };
-            if !should_schedule {
+            if !acc.lock().unwrap_or_else(|e| e.into_inner()).push(evt) {
                 return;
             }
             let w_inner = w_weak.clone();
             let acc_inner = Arc::clone(&acc);
             let rt_inner = Arc::clone(&rt_cb);
             let _ = slint::invoke_from_event_loop(move || {
-                let (snapshot, done, cancelled) = {
-                    let mut state = acc_inner.lock().unwrap_or_else(|e| e.into_inner());
-                    state.flush_scheduled = false;
-                    (state.text.clone(), state.done, state.cancelled)
-                };
-                if rt_inner.ai_stream_gen.load(Ordering::SeqCst) != stream_gen {
+                let Some(AiFlush { text, done }) = acc_inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .flush(stream_gen, rt_inner.ai_stream_gen.load(Ordering::SeqCst))
+                else {
                     return;
-                }
+                };
                 if done {
                     let mut slot = rt_inner.ai_stream.lock().unwrap_or_else(|e| e.into_inner());
                     *slot = None;
                 }
                 if let Some(w) = w_inner.upgrade() {
-                    if !cancelled {
+                    if let Some(snapshot) = text {
                         set_ai_response_with_blocks(&w, &snapshot);
                     }
                     w.set_ai_streaming(!done);
@@ -595,5 +596,54 @@ fn resolve_static_icon(
                 )
             },
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use AiStreamEvent::*;
+
+    #[test]
+    fn ai_stream_coalesces_deltas_and_rejects_cancelled_generation() {
+        let mut old = AiStreamAcc::default();
+        assert!(old.push(Delta("Start\n```rs\n  let ".into())));
+        assert!(!old.push(Delta("x = 1;".into())));
+        let partial = old.flush(1, 1).unwrap();
+        assert!(!partial.done);
+        assert_eq!(
+            parse_ai_markdown_blocks(&partial.text.unwrap()),
+            [("Start".into(), false), ("  let x = 1;".into(), true)]
+        );
+        assert!(old.push(Delta("\n```\nEnd".into())));
+        assert!(!old.push(Cancelled));
+        assert!(old.flush(1, 2).is_none());
+
+        let mut cancelled = AiStreamAcc::default();
+        assert!(cancelled.push(Delta("discard".into())));
+        assert!(!cancelled.push(Cancelled));
+        let stopped = cancelled.flush(2, 2).unwrap();
+        assert!(stopped.done && stopped.text.is_none());
+
+        let mut current = AiStreamAcc::default();
+        assert!(current.push(Delta("New\n```".into())));
+        assert!(!current.push(Delta("js\n  run();\n```\nOK".into())));
+        assert!(!current.push(Done));
+        let answer = current.flush(3, 3).unwrap();
+        assert!(answer.done);
+        assert_eq!(
+            parse_ai_markdown_blocks(&answer.text.unwrap()),
+            [
+                ("New".into(), false),
+                ("  run();".into(), true),
+                ("OK".into(), false)
+            ]
+        );
+        let mut failed = AiStreamAcc::default();
+        assert!(failed.push(Delta("Partial".into())));
+        assert!(!failed.push(Error("offline".into())));
+        let failure = failed.flush(4, 4).unwrap();
+        assert!(failure.done);
+        assert_eq!(failure.text.as_deref(), Some("Partial\n\n[Error: offline]"));
     }
 }
