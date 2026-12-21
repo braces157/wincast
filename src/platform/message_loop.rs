@@ -522,7 +522,7 @@ impl MessageLoopHandle {
         // SAFETY: CreateEventW returned a fresh handle and transfers ownership to us.
         let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
         let image_encoder = ImageEncoder::spawn(Arc::clone(&wake))?;
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let th_commands = Arc::clone(&commands);
         let th_wake = Arc::clone(&wake);
         let join = std::thread::Builder::new()
@@ -573,10 +573,6 @@ impl Drop for MessageLoopHandle {
 pub enum ExistingInstanceAction {
     Show,
     Toggle,
-}
-
-pub fn notify_existing_instance() -> bool {
-    signal_existing_instance(ExistingInstanceAction::Show)
 }
 
 pub fn signal_existing_instance(action: ExistingInstanceAction) -> bool {
@@ -837,10 +833,7 @@ struct LoopState {
 }
 
 // Owned only by the outer pump. Nested window messages cannot mutate registrations.
-struct Bindings {
-    registered_hotkeys: HashMap<i32, (u32, u32)>,
-    current_toggle_hotkey: (u32, u32, String),
-}
+type Bindings = HashMap<i32, Binding>;
 
 #[derive(Clone, Copy)]
 struct ClipboardMonitor {
@@ -936,7 +929,7 @@ fn run_loop(
     commands: Arc<Commands>,
     wake: Arc<OwnedHandle>,
     image_encoder: ImageEncoder,
-    ready_tx: mpsc::Sender<Result<isize>>,
+    ready_tx: mpsc::Sender<Result<()>>,
 ) {
     let hinstance = unsafe { GetModuleHandleW(None) }.map(HINSTANCE::from).ok();
     let wc = WNDCLASSW {
@@ -994,30 +987,18 @@ fn run_loop(
             last_seq: unsafe { GetClipboardSequenceNumber() },
         }),
     });
-    let mut bindings = Bindings {
-        registered_hotkeys: HashMap::new(),
-        current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
-    };
-
-    if unsafe {
-        RegisterHotKey(
-            Some(hwnd),
-            DEFAULT_TOGGLE_HOTKEY_ID,
-            HOT_KEY_MODIFIERS(default_mods),
-            default_vk,
-        )
-    }
-    .is_ok()
-    {
-        bindings
-            .registered_hotkeys
-            .insert(DEFAULT_TOGGLE_HOTKEY_ID, (default_mods, default_vk));
-    }
+    let mut bindings = Bindings::new();
+    register_binding(
+        hwnd,
+        &mut bindings,
+        DEFAULT_TOGGLE_HOTKEY_ID,
+        (default_mods, default_vk),
+    );
     let low_level_hotkey_hook = {
         LOW_LEVEL_HOTKEY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(LowLevelHotkeyState {
                 hwnd,
-                bindings: bindings.registered_hotkeys.clone(),
+                bindings: bindings.clone(),
                 held_vks: HashSet::new(),
                 last_delivery: HashMap::new(),
                 win_tap: WinTapState::Idle,
@@ -1046,7 +1027,7 @@ fn run_loop(
 
     let _tray: Option<TrayIcon> = init_tray(Arc::clone(&on_event));
     MESSAGE_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    let _ = ready_tx.send(Ok(hwnd.0 as isize));
+    let _ = ready_tx.send(Ok(()));
 
     let handles = [HANDLE(wake.as_raw_handle())];
     while !commands.stopped.load(Ordering::Acquire) && state.window_alive.get() {
@@ -1059,7 +1040,10 @@ fn run_loop(
             break;
         }
         if result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT {
-            handle_commands(hwnd, &state, &mut bindings, commands.take());
+            let pending = commands.take();
+            if !pending.is_empty() {
+                handle_commands(hwnd, &state, &mut bindings, pending);
+            }
             // Deliver on this thread so pause and callbacks are serialized.
             if !commands.stopped.load(Ordering::Acquire)
                 && let Some(event) = state.image_encoder.take_completed()
@@ -1091,7 +1075,7 @@ fn run_loop(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
             let _ = RemoveClipboardFormatListener(hwnd);
-            for &id in bindings.registered_hotkeys.keys() {
+            for &id in bindings.keys() {
                 let _ = UnregisterHotKey(Some(hwnd), id);
             }
             let _ = DestroyWindow(hwnd);
@@ -1164,6 +1148,23 @@ fn dispatch_external_launcher_message(state: &LoopState, msg: u32, event: Platfo
     });
 }
 
+unsafe fn handle_shared_message(state: &LoopState, msg: u32, lparam: LPARAM) -> bool {
+    if let Some(event) = state.launcher_messages.event(msg) {
+        dispatch_external_launcher_message(state, msg, event);
+        return true;
+    }
+    if msg != WM_SETTINGCHANGE {
+        return false;
+    }
+    if lparam.0 != 0
+        && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
+            == Some("ImmersiveColorSet")
+    {
+        (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
+    }
+    true
+}
+
 unsafe extern "system" fn broadcast_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1176,21 +1177,11 @@ unsafe extern "system" fn broadcast_wnd_proc(
     }
     let state = unsafe { &*ptr };
 
-    if let Some(event) = state.launcher_messages.event(msg) {
-        dispatch_external_launcher_message(state, msg, event);
+    if unsafe { handle_shared_message(state, msg, lparam) } {
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
         state.broadcast_hwnd.set(None);
-    }
-    if msg == WM_SETTINGCHANGE {
-        if lparam.0 != 0
-            && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
-                == Some("ImmersiveColorSet")
-        {
-            (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
-        }
-        return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -1207,8 +1198,7 @@ unsafe extern "system" fn wnd_proc(
     }
 
     let state = unsafe { &*ptr };
-    if let Some(event) = state.launcher_messages.event(msg) {
-        dispatch_external_launcher_message(state, msg, event);
+    if unsafe { handle_shared_message(state, msg, lparam) } {
         return LRESULT(0);
     }
     match msg {
@@ -1238,14 +1228,6 @@ unsafe extern "system" fn wnd_proc(
                 if state.monitor.get().mode != MonitorMode::Paused {
                     handle_debounced_clipboard(hwnd, state);
                 }
-            }
-        }
-        WM_SETTINGCHANGE => {
-            if lparam.0 != 0
-                && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
-                    == Some("ImmersiveColorSet")
-            {
-                (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
             }
         }
         WM_DESTROY => unsafe {
@@ -1280,6 +1262,25 @@ fn replace_hotkey(
     }
 }
 
+fn register_binding(hwnd: HWND, bindings: &mut Bindings, id: i32, requested: Binding) -> bool {
+    let active = replace_hotkey(
+        bindings.get(&id).copied(),
+        requested,
+        || {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
+        },
+        |(mods, key)| {
+            unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods), key) }.is_ok()
+        },
+    );
+    if let Some(binding) = active {
+        bindings.insert(id, binding);
+    } else {
+        bindings.remove(&id);
+    }
+    active == Some(requested)
+}
+
 fn handle_commands(
     hwnd: HWND,
     state: &LoopState,
@@ -1288,84 +1289,24 @@ fn handle_commands(
 ) {
     for cmd in pending {
         match cmd {
-            LoopCommand::RegisterHotkey { id, modifiers, vk } => unsafe {
-                let requested = (modifiers, vk);
-                let active = replace_hotkey(
-                    bindings.registered_hotkeys.get(&id).copied(),
-                    requested,
-                    || {
-                        let _ = UnregisterHotKey(Some(hwnd), id);
-                    },
-                    |(mods, key)| {
-                        RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods), key).is_ok()
-                    },
-                );
-                if let Some(binding) = active {
-                    bindings.registered_hotkeys.insert(id, binding);
-                } else {
-                    bindings.registered_hotkeys.remove(&id);
-                }
-                if active != Some(requested) {
+            LoopCommand::RegisterHotkey { id, modifiers, vk } => {
+                if !register_binding(hwnd, bindings, id, (modifiers, vk)) {
                     (state.on_event)(PlatformEvent::HotkeyError(format!(
                         "Could not register hotkey #{id} (already in use)"
                     )));
                 }
-            },
+            }
             LoopCommand::UnregisterHotkey { id } => {
                 let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
-                bindings.registered_hotkeys.remove(&id);
+                bindings.remove(&id);
             }
             LoopCommand::UpdateToggleHotkey {
                 modifiers,
                 vk,
                 label,
             } => {
-                let mods = modifiers | MOD_NOREPEAT.0;
-                if bindings.current_toggle_hotkey.0 == mods
-                    && bindings.current_toggle_hotkey.1 == vk
-                    && bindings
-                        .registered_hotkeys
-                        .contains_key(&DEFAULT_TOGGLE_HOTKEY_ID)
-                {
-                    bindings.current_toggle_hotkey.2 = label;
-                    continue;
-                }
-                let prev = bindings.current_toggle_hotkey.clone();
-                let had_prev = bindings
-                    .registered_hotkeys
-                    .remove(&DEFAULT_TOGGLE_HOTKEY_ID)
-                    .is_some();
-                let _ = unsafe { UnregisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID) };
-                if unsafe {
-                    RegisterHotKey(
-                        Some(hwnd),
-                        DEFAULT_TOGGLE_HOTKEY_ID,
-                        HOT_KEY_MODIFIERS(mods),
-                        vk,
-                    )
-                }
-                .is_ok()
-                {
-                    bindings
-                        .registered_hotkeys
-                        .insert(DEFAULT_TOGGLE_HOTKEY_ID, (mods, vk));
-                    bindings.current_toggle_hotkey = (mods, vk, label);
-                } else {
-                    if had_prev
-                        && unsafe {
-                            RegisterHotKey(
-                                Some(hwnd),
-                                DEFAULT_TOGGLE_HOTKEY_ID,
-                                HOT_KEY_MODIFIERS(prev.0),
-                                prev.1,
-                            )
-                        }
-                        .is_ok()
-                    {
-                        bindings
-                            .registered_hotkeys
-                            .insert(DEFAULT_TOGGLE_HOTKEY_ID, (prev.0, prev.1));
-                    }
+                let requested = (modifiers | MOD_NOREPEAT.0, vk);
+                if !register_binding(hwnd, bindings, DEFAULT_TOGGLE_HOTKEY_ID, requested) {
                     (state.on_event)(PlatformEvent::HotkeyError(format!(
                         "Could not register {label} (already in use by another app)"
                     )));
@@ -1387,7 +1328,7 @@ fn handle_commands(
             LoopCommand::Shutdown => return,
         }
     }
-    sync_low_level_hotkey_bindings(&bindings.registered_hotkeys);
+    sync_low_level_hotkey_bindings(bindings);
 }
 
 enum ClipboardReadError {
