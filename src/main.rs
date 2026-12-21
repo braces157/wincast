@@ -11,7 +11,6 @@ pub mod settings_ui;
 pub mod ui_bridge;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
@@ -39,7 +38,7 @@ use crate::app_state::{
 use crate::core::engine::{QueryWorker, SearchEngine};
 use crate::core::settings::AppSettings;
 use crate::core::storage::Storage;
-use crate::core::types::{SearchPrefs, ViewMode};
+use crate::core::types::ViewMode;
 use crate::extensions::ai_chat::AiChatProvider;
 use crate::extensions::host::ExtensionHost;
 use crate::extensions::script_commands::ScriptCommandsProvider;
@@ -74,11 +73,10 @@ use crate::ui_bridge::{
     handle_preview_chip_clicked, handle_reorder_dock_item,
 };
 
-fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
+fn build_runtime(storage: Storage) -> Arc<SharedRuntime> {
     let data_dir = Storage::data_dir();
     let mut settings = AppSettings::load(&storage);
     settings.launch_at_startup = is_launch_at_startup_enabled();
-    let _ = storage.set_clipboard_limit(settings.clipboard_max_items);
 
     let custom_roots: Vec<PathBuf> = settings.indexed_roots.iter().map(PathBuf::from).collect();
     let file_index = Arc::new(FileIndexManager::start_configured(
@@ -120,23 +118,7 @@ fn build_runtime(mut storage: Storage) -> Arc<SharedRuntime> {
     ];
 
     let engine = Arc::new(SearchEngine::new(providers, Arc::clone(&storage)));
-    let disabled_set: HashSet<String> = settings.disabled_providers.iter().cloned().collect();
-    engine.set_prefs(SearchPrefs {
-        root_include_files: settings.root_include_files,
-        root_max_files: settings.root_max_files,
-        disabled_providers: disabled_set,
-        enable_live_currency_rates: settings.enable_live_currency_rates,
-        clipboard_enabled: settings.clipboard_enabled,
-        favorites: settings.favorites.clone(),
-        aliases: settings.aliases.clone(),
-        ..SearchPrefs::default()
-    });
-
     let host = Arc::new(WindowHost::new(0));
-    let (w, h, anchor_h) = settings.target_geometry(true, true, false, false);
-    host.set_launcher_geometry(w, h, anchor_h);
-    host.set_monitor_target(settings.monitor_preference.to_monitor_target());
-
     let clip_tx = spawn_clipboard_persist_worker(Arc::clone(&storage), data_dir.clone());
 
     Arc::new(SharedRuntime {
@@ -213,6 +195,47 @@ pub(crate) fn with_ui_ctx(
     });
 }
 
+fn spawn_clipboard_cleanup(rt: &SharedRuntime, settings: &AppSettings) {
+    let storage_cleanup = Arc::clone(&rt.storage);
+    let clip_dir = Storage::data_dir().join("clipboard");
+    let retention_days = settings.clipboard_retention_days;
+    let max_image_mb = settings.clipboard_max_image_mb;
+    let _ = std::thread::Builder::new()
+        .name("wincast-clip-cleanup".to_string())
+        .spawn(move || {
+            let mut to_delete = Vec::new();
+            if let Ok(storage) = storage_cleanup.lock() {
+                if let Ok(pruned) = storage.prune_expired_clipboard(retention_days) {
+                    to_delete.extend(pruned);
+                }
+                let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
+                if let Ok(pruned) = storage.prune_clipboard_images_to_budget(max_bytes) {
+                    to_delete.extend(pruned);
+                }
+            }
+            let mut pruned_any = !to_delete.is_empty();
+            if pruned_any {
+                crate::core::cleanup_files(&to_delete);
+            }
+            if let Ok(storage) = storage_cleanup.lock()
+                && let Ok(orphans) = storage.cleanup_orphaned_clipboard_images_older_than(
+                    &clip_dir,
+                    Duration::from_secs(60),
+                )
+            {
+                pruned_any |= orphans > 0;
+            }
+            let wal_large = std::fs::metadata(Storage::data_dir().join("wincast.db-wal"))
+                .map(|m| m.len() > 2 * 1024 * 1024)
+                .unwrap_or(false);
+            if (pruned_any || wal_large)
+                && let Ok(storage) = storage_cleanup.lock()
+            {
+                let _ = storage.reclaim_space();
+            }
+        });
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let has_flag = |flag: &str| args.iter().any(|a| a == flag);
@@ -229,11 +252,8 @@ fn main() -> anyhow::Result<()> {
         return crate::indexer::service::uninstall_service();
     }
 
-    let cli_toggle = has_flag("--toggle");
-    let _cli_show = has_flag("--show");
-
     let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
-        let action = if cli_toggle {
+        let action = if has_flag("--toggle") {
             ExistingInstanceAction::Toggle
         } else {
             ExistingInstanceAction::Show
@@ -259,50 +279,6 @@ fn main() -> anyhow::Result<()> {
 
     let storage = Storage::open_default()?;
     let rt = build_runtime(storage);
-    {
-        let storage_cleanup = Arc::clone(&rt.storage);
-        let clip_dir = Storage::data_dir().join("clipboard");
-        let (retention_days, max_image_mb) = {
-            let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
-            (s.clipboard_retention_days, s.clipboard_max_image_mb)
-        };
-        let _ = std::thread::Builder::new()
-            .name("wincast-clip-cleanup".to_string())
-            .spawn(move || {
-                let mut to_delete = Vec::new();
-                let mut pruned_any = false;
-                if let Ok(storage) = storage_cleanup.lock() {
-                    if let Ok(pruned) = storage.prune_expired_clipboard(retention_days) {
-                        pruned_any |= !pruned.is_empty();
-                        to_delete.extend(pruned);
-                    }
-                    let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
-                    if let Ok(pruned) = storage.prune_clipboard_images_to_budget(max_bytes) {
-                        pruned_any |= !pruned.is_empty();
-                        to_delete.extend(pruned);
-                    }
-                }
-                if !to_delete.is_empty() {
-                    crate::core::cleanup_files(&to_delete);
-                }
-                if let Ok(storage) = storage_cleanup.lock()
-                    && let Ok(orphans) = storage.cleanup_orphaned_clipboard_images_older_than(
-                        &clip_dir,
-                        Duration::from_secs(60),
-                    )
-                {
-                    pruned_any |= orphans > 0;
-                }
-                let wal_large = std::fs::metadata(Storage::data_dir().join("wincast.db-wal"))
-                    .map(|m| m.len() > 2 * 1024 * 1024)
-                    .unwrap_or(false);
-                if (pruned_any || wal_large)
-                    && let Ok(storage) = storage_cleanup.lock()
-                {
-                    let _ = storage.reclaim_space();
-                }
-            });
-    }
     let ui = Rc::new(RefCell::new(UiState::new()));
 
     let app = AppWindow::new()?;
@@ -312,8 +288,8 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let sys_dark = system_uses_dark_mode();
-    let dark = initial_settings.theme_mode.resolve_dark(sys_dark);
     apply_settings_to_runtime(&rt, &app, &initial_settings, sys_dark);
+    spawn_clipboard_cleanup(&rt, &initial_settings);
     app.set_settings_state(build_ui_settings_state(&rt, ""));
 
     UI_CTX.with(|cell| {
@@ -337,11 +313,10 @@ fn main() -> anyhow::Result<()> {
         });
     })?;
     apply_initial_loop_settings(&initial_settings, &rt, &msg_handle);
-    register_saved_global_hotkeys(&rt, &msg_handle);
     *rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg_handle);
 
     app.show()?;
-    bind_native_hwnd(&app, &rt, dark);
+    bind_native_hwnd(app.window(), &rt);
     if start_hidden {
         rt.host.hide_launcher();
     }
@@ -349,13 +324,7 @@ fn main() -> anyhow::Result<()> {
     let _ = slint::invoke_from_event_loop(move || {
         with_ui_ctx(|rt, ui, weak| {
             let Some(win) = weak.upgrade() else { return };
-            let cur_dark = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .theme_mode
-                .resolve_dark(system_uses_dark_mode());
-            bind_native_hwnd(&win, rt, cur_dark);
+            bind_native_hwnd(win.window(), rt);
             if start_hidden {
                 hide_immediately(rt, &win);
             } else {
@@ -608,22 +577,7 @@ fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<U
     let ui_blur = Rc::clone(ui);
     let weak = app.as_weak();
     app.window().on_winit_window_event(move |slint_win, event| {
-        if host.launcher_hwnd() == 0 {
-            let hwnd = slint_win.with_winit_window(hwnd_from_winit).unwrap_or(0);
-            if hwnd != 0 {
-                let settings = rt_blur
-                    .settings
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let dark = settings.theme_mode.resolve_dark(system_uses_dark_mode());
-                configure_window(hwnd, dark);
-                set_backdrop_mode(hwnd, settings.surface_opacity.to_backdrop_mode());
-                host.set_launcher_hwnd(hwnd);
-                host.set_cloaked(true);
-                rt_blur.open_windows.set_launcher_hwnd(hwnd);
-            }
-        }
+        bind_native_hwnd(slint_win, &rt_blur);
         if matches!(event, WindowEvent::RedrawRequested) && host.take_pending_uncloak() {
             let host_uncloak = Arc::clone(&host);
             let _ = slint::invoke_from_event_loop(move || {
@@ -663,24 +617,23 @@ fn wire_blur_handler(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<U
     });
 }
 
-fn bind_native_hwnd(app: &AppWindow, rt: &Arc<SharedRuntime>, dark: bool) {
+fn bind_native_hwnd(window: &slint::Window, rt: &SharedRuntime) {
     if rt.host.launcher_hwnd() != 0 {
         return;
     }
-    let hwnd = extract_hwnd(app);
-    if hwnd != 0 {
-        configure_window(hwnd, dark);
-        let opacity = rt
-            .settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .surface_opacity
-            .to_backdrop_mode();
-        set_backdrop_mode(hwnd, opacity);
-        rt.host.set_launcher_hwnd(hwnd);
-        rt.host.set_cloaked(true);
-        rt.open_windows.set_launcher_hwnd(hwnd);
+    let hwnd = window.with_winit_window(hwnd_from_winit).unwrap_or(0);
+    if hwnd == 0 {
+        return;
     }
+    let (theme, opacity) = {
+        let settings = rt.settings.read().unwrap_or_else(|e| e.into_inner());
+        (settings.theme_mode, settings.surface_opacity)
+    };
+    configure_window(hwnd, theme.resolve_dark(system_uses_dark_mode()));
+    set_backdrop_mode(hwnd, opacity.to_backdrop_mode());
+    rt.host.set_launcher_hwnd(hwnd);
+    rt.host.set_cloaked(true);
+    rt.open_windows.set_launcher_hwnd(hwnd);
 }
 
 fn hwnd_from_winit(winit_win: &slint::winit_030::winit::window::Window) -> isize {
@@ -694,10 +647,6 @@ fn hwnd_from_winit(winit_win: &slint::winit_030::winit::window::Window) -> isize
         .unwrap_or(0)
 }
 
-fn extract_hwnd(app: &AppWindow) -> isize {
-    app.window().with_winit_window(hwnd_from_winit).unwrap_or(0)
-}
-
 fn apply_initial_loop_settings(
     settings: &AppSettings,
     rt: &Arc<SharedRuntime>,
@@ -709,18 +658,7 @@ fn apply_initial_loop_settings(
         vk: settings.hotkey_vk,
         label: settings.hotkey_label.clone(),
     });
-    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(hotkeys) = storage.list_hotkeys() {
-        for hk in hotkeys {
-            if let Ok(id) = hk.id.parse::<i32>() {
-                msg_loop.send(LoopCommand::RegisterHotkey {
-                    id,
-                    modifiers: hk.modifiers,
-                    vk: hk.vk,
-                });
-            }
-        }
-    }
+    register_saved_global_hotkeys(rt, msg_loop);
 }
 
 #[cfg(test)]
