@@ -79,3 +79,17 @@ fn general_settings_save_preserves_unmanaged_disabled_providers() {
         next.disabled_providers
     );
 }
+
+#[test]
+fn recording_targets_roundtrip_ids_with_colons() {
+    for input in [
+        "launcher_hotkey",
+        "global:command:mode:files",
+        "global:quicklink:quicklink:docs\x1f",
+        "toggle_actions",
+    ] {
+        assert_eq!(RecordingTarget::parse(input).unwrap().label(), input);
+    }
+    assert_eq!(RecordingTarget::parse("global:app"), None);
+    assert_eq!(RecordingTarget::parse("global:app:"), None);
+}

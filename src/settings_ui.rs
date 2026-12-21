@@ -509,6 +509,34 @@ pub fn open_settings_tab(rt: &Arc<SharedRuntime>, win: &AppWindow, tab: i32) {
     open_settings_view(rt, win);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RecordingTarget<'a> {
+    Launcher,
+    Global { kind: &'a str, id: &'a str },
+    Action(&'a str),
+}
+
+impl<'a> RecordingTarget<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        if raw == "launcher_hotkey" {
+            return Some(Self::Launcher);
+        }
+        if let Some(rest) = raw.strip_prefix("global:") {
+            let (kind, id) = rest.split_once(':')?;
+            return (!kind.is_empty() && !id.is_empty()).then_some(Self::Global { kind, id });
+        }
+        Some(Self::Action(raw))
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Launcher => "launcher_hotkey".into(),
+            Self::Global { kind, id } => format!("global:{kind}:{id}").into(),
+            Self::Action(id) => id.into(),
+        }
+    }
+}
+
 pub fn start_assign_hotkey_for_item(
     rt: &Arc<SharedRuntime>,
     win: &AppWindow,
@@ -520,9 +548,13 @@ pub fn start_assign_hotkey_for_item(
     win.set_pending_alias_item_id(SharedString::new());
     win.set_pending_alias_title(SharedString::new());
     open_settings_tab(rt, win, 2);
-    win.set_recording_keybind(SharedString::from(format!(
-        "global:{target_type}:{target_id}"
-    )));
+    win.set_recording_keybind(
+        RecordingTarget::Global {
+            kind: target_type,
+            id: target_id,
+        }
+        .label(),
+    );
 }
 
 pub fn start_set_alias_for_item(
@@ -681,6 +713,52 @@ fn general_settings(prev: &AppSettings, incoming: &UiSettingsState) -> (AppSetti
     }
 
     (next, provider_changed)
+}
+
+fn save_global_binding(
+    rt: &SharedRuntime,
+    target_type: &str,
+    target_id: &str,
+    mods: u32,
+    vk: u32,
+    display: &str,
+) -> anyhow::Result<i32> {
+    let target_id = if target_type == "quicklink" {
+        quicklink_hotkey_id(target_id)
+    } else {
+        target_id.to_owned()
+    };
+
+    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = storage.list_hotkeys()?;
+    let chosen_id: i32 = existing
+        .iter()
+        .find(|b| {
+            b.target_type == target_type
+                && (b.target_id == target_id
+                    || (target_type == "quicklink"
+                        && quicklink_hotkey_id(&b.target_id) == target_id))
+        })
+        .and_then(|b| b.id.parse::<i32>().ok())
+        .unwrap_or_else(|| {
+            existing
+                .iter()
+                .filter_map(|b| b.id.parse::<i32>().ok())
+                .max()
+                .unwrap_or(99)
+                .max(99)
+                + 1
+        });
+    let binding = HotkeyBinding {
+        id: chosen_id.to_string(),
+        target_type: target_type.to_string(),
+        target_id,
+        modifiers: mods,
+        vk,
+        display: display.into(),
+    };
+    storage.upsert_hotkey(&binding)?;
+    Ok(chosen_id)
 }
 
 pub fn wire_settings_callbacks(
@@ -1035,85 +1113,53 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_record_keybind(move |id, chord| {
             let Some(win) = w.upgrade() else { return };
-            let id_str = id.as_str();
-
-            if id_str == "launcher_hotkey" {
-                let Some((mods, vk, display)) = parse_global_hotkey(chord.as_str()) else {
+            let Some(target) = RecordingTarget::parse(id.as_str()) else {
+                return;
+            };
+            if let RecordingTarget::Action(id_str) = target {
+                let mut next = rt.settings_snapshot();
+                if !next.keybinds.set_by_id(id_str, chord.as_str()) {
                     flash_settings_status(
                         &ui,
                         &w,
                         &win,
-                        "Global hotkey requires Ctrl/Alt/Win + key or F1–F12",
+                        "Use Tab, F1–F12, Shift+Enter, or Ctrl/Alt + key",
                     );
                     return;
-                };
-                let mut next = rt.settings_snapshot();
-                next.hotkey_label = display;
-                next.hotkey_modifiers = mods;
-                next.hotkey_vk = vk;
+                }
                 if let Err(err) = persist_settings(&rt, &next) {
                     show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
                     return;
                 }
-                apply_settings_to_runtime(&rt, &win, &next, system_uses_dark_mode());
-                win.set_settings_state(build_ui_settings_state(&rt, ""));
-                flash_settings_status(&ui, &w, &win, "Launcher hotkey updated");
+                let refreshed =
+                    build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
+                win.set_settings_state(refreshed);
+                crate::app_state::sync_selection_ui(&rt, &ui, &win);
+                flash_settings_status(&ui, &w, &win, "Shortcut saved");
                 return;
             }
-
-            if let Some(rest) = id_str.strip_prefix("global:") {
-                let Some((target_type, target_id)) = rest.split_once(':') else {
-                    return;
-                };
-                let Some((mods, vk, display)) = parse_global_hotkey(chord.as_str()) else {
-                    flash_settings_status(
-                        &ui,
-                        &w,
-                        &win,
-                        "Global hotkey requires Ctrl/Alt/Win + key or F1–F12",
-                    );
-                    return;
-                };
-                let target_id = if target_type == "quicklink" {
-                    quicklink_hotkey_id(target_id)
-                } else {
-                    target_id.to_owned()
-                };
-                let (numeric_id, save_res) = {
-                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    let existing = storage.list_hotkeys().unwrap_or_default();
-                    let chosen_id: i32 = existing
-                        .iter()
-                        .find(|b| {
-                            b.target_type == target_type
-                                && (b.target_id == target_id
-                                    || (target_type == "quicklink"
-                                        && quicklink_hotkey_id(&b.target_id) == target_id))
-                        })
-                        .and_then(|b| b.id.parse::<i32>().ok())
-                        .unwrap_or_else(|| {
-                            existing
-                                .iter()
-                                .filter_map(|b| b.id.parse::<i32>().ok())
-                                .max()
-                                .unwrap_or(99)
-                                .max(99)
-                                + 1
-                        });
-                    let binding = HotkeyBinding {
-                        id: chosen_id.to_string(),
-                        target_type: target_type.to_string(),
-                        target_id,
-                        modifiers: mods,
-                        vk,
-                        display: display.clone(),
+            let Some((mods, vk, display)) = parse_global_hotkey(chord.as_str()) else {
+                flash_settings_status(
+                    &ui,
+                    &w,
+                    &win,
+                    "Global hotkey requires Ctrl/Alt/Win + key or F1–F12",
+                );
+                return;
+            };
+            if let RecordingTarget::Global {
+                kind: target_type,
+                id: target_id,
+            } = target
+            {
+                let numeric_id =
+                    match save_global_binding(&rt, target_type, target_id, mods, vk, &display) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
+                            return;
+                        }
                     };
-                    (chosen_id, storage.upsert_hotkey(&binding))
-                };
-                if let Err(err) = save_res {
-                    show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
-                    return;
-                }
                 if let Some(h) = rt
                     .msg_loop
                     .lock()
@@ -1133,24 +1179,16 @@ pub fn wire_settings_callbacks(
             }
 
             let mut next = rt.settings_snapshot();
-            if !next.keybinds.set_by_id(id_str, chord.as_str()) {
-                flash_settings_status(
-                    &ui,
-                    &w,
-                    &win,
-                    "Use Tab, F1–F12, Shift+Enter, or Ctrl/Alt + key",
-                );
-                return;
-            }
+            next.hotkey_label = display;
+            next.hotkey_modifiers = mods;
+            next.hotkey_vk = vk;
             if let Err(err) = persist_settings(&rt, &next) {
                 show_toast(&ui, &w, &win, &format!("Save failed: {err}"), true);
                 return;
             }
-            let refreshed =
-                build_ui_settings_state(&rt, win.get_settings_state().hotkey_error.as_str());
-            win.set_settings_state(refreshed);
-            crate::app_state::sync_selection_ui(&rt, &ui, &win);
-            flash_settings_status(&ui, &w, &win, "Shortcut saved");
+            apply_settings_to_runtime(&rt, &win, &next, system_uses_dark_mode());
+            win.set_settings_state(build_ui_settings_state(&rt, ""));
+            flash_settings_status(&ui, &w, &win, "Launcher hotkey updated");
         });
     }
     {
