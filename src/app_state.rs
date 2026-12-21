@@ -584,9 +584,8 @@ pub fn reset_to_root_state(
     sync_mode_chrome(rt, ui, win);
     if !requery || is_simple_collapsed(rt, win) {
         let mut st = ui.borrow_mut();
-        if !requery {
-            st.accept_responses = false;
-        }
+        st.current_gen = rt.engine.next_generation();
+        st.accept_responses = false;
         st.results.clear();
         st.selected_index = 0;
         st.all_actions.clear();
@@ -597,7 +596,7 @@ pub fn reset_to_root_state(
         win.set_breadcrumb_text(SharedString::new());
         win.set_actions(ModelRc::default());
         clear_inspector_ui(win);
-    } else if requery {
+    } else {
         submit_query(rt, ui, win, String::new());
     }
 }

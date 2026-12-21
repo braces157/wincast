@@ -293,3 +293,20 @@ fn clear_clipboard_invalidates_pending_capture_and_preserves_pins_when_requested
             .is_empty()
     );
 }
+
+#[test]
+fn collapsed_root_rejects_late_files_response() {
+    with_window(|rt, ui, win| {
+        rt.settings.write().unwrap().simple_mode = true;
+        let mut late = response(ViewMode::Files);
+        late.generation = rt.engine.next_generation();
+        ui.borrow_mut().current_gen = late.generation;
+        ui.borrow_mut().mode = ViewMode::Files;
+        handle_back(rt, ui, win);
+        assert!(ui.borrow().current_gen > late.generation);
+        apply_query_response(rt, ui, &win.as_weak(), late);
+        assert!(ui.borrow().results.is_empty());
+        assert!(is_simple_collapsed(rt, win));
+        assert!(!win.get_show_file_filter());
+    });
+}
