@@ -153,13 +153,11 @@ impl CalculatorProvider {
             guard.get_currency_rates().ok().unwrap_or_default()
         };
         let now = now_epoch_secs();
-        let stale = rows.is_empty()
-            || rows
-                .iter()
-                .map(|r| r.updated_at)
-                .max()
-                .map(|ts| now - ts >= CURRENCY_TTL_SECS)
-                .unwrap_or(true);
+        let stale = rows
+            .iter()
+            .map(|r| r.updated_at)
+            .max()
+            .is_none_or(|ts| now.saturating_sub(ts) >= CURRENCY_TTL_SECS);
         let mut map = HashMap::with_capacity(rows.len() + 1);
         map.insert("USD".to_string(), 1.0_f64);
         for row in rows {
@@ -193,8 +191,7 @@ impl CalculatorProvider {
         }
 
         let storage = Arc::clone(&self.storage);
-        let next_retry_at = Arc::clone(&self.next_retry_at);
-        let retry_for_thread = Arc::clone(&next_retry_at);
+        let retry_for_thread = Arc::clone(&self.next_retry_at);
         let rates_cache = Arc::clone(&self.rates_cache);
         let spawn = std::thread::Builder::new()
             .name("wincast-fx".into())
@@ -216,7 +213,7 @@ impl CalculatorProvider {
                 }
             });
         if spawn.is_err() {
-            let mut retry = next_retry_at.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retry = self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner());
             *retry = Some(Instant::now() + CURRENCY_RETRY_BACKOFF);
         }
     }
@@ -295,20 +292,17 @@ struct CurrencyQuery {
 }
 
 fn parse_currency_query(input: &str) -> Option<CurrencyQuery> {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
-    if tokens.len() != 4 {
+    let mut tokens = input.split_whitespace();
+    let amount: f64 = tokens.next()?.replace(',', "").parse().ok()?;
+    let from = tokens.next()?.to_ascii_uppercase();
+    let prep = tokens.next()?;
+    let to = tokens.next()?.to_ascii_uppercase();
+    if tokens.next().is_some() || !amount.is_finite() {
         return None;
     }
-    let amount: f64 = tokens[0].replace(',', "").parse().ok()?;
-    if !amount.is_finite() {
+    if !prep.eq_ignore_ascii_case("to") && !prep.eq_ignore_ascii_case("in") {
         return None;
     }
-    let prep = tokens[2].to_ascii_lowercase();
-    if prep != "to" && prep != "in" {
-        return None;
-    }
-    let from = tokens[1].to_ascii_uppercase();
-    let to = tokens[3].to_ascii_uppercase();
     if !is_currency_code(&from) || !is_currency_code(&to) {
         return None;
     }
