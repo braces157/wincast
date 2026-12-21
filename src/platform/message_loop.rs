@@ -1007,7 +1007,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let id = wparam.0 as i32;
                 if accept_native_hotkey(id) {
                     let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
-                    let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
+                    let ev = if id == WIN_TAP_HOTKEY_ID {
+                        PlatformEvent::ShowLauncher
+                    } else if id == DEFAULT_TOGGLE_HOTKEY_ID {
                         PlatformEvent::ToggleLauncher
                     } else {
                         PlatformEvent::HotkeyTriggered { id }
@@ -1018,7 +1020,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_APP_HOTKEY_FALLBACK => {
                 let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
                 let id = wparam.0 as i32;
-                let ev = if id == DEFAULT_TOGGLE_HOTKEY_ID || id == WIN_TAP_HOTKEY_ID {
+                let ev = if id == WIN_TAP_HOTKEY_ID {
+                    PlatformEvent::ShowLauncher
+                } else if id == DEFAULT_TOGGLE_HOTKEY_ID {
                     PlatformEvent::ToggleLauncher
                 } else {
                     PlatformEvent::HotkeyTriggered { id }
