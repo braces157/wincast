@@ -190,6 +190,37 @@ fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) 
 }
 
 impl LowLevelHotkeyState {
+    fn match_fallback_hotkeys(&mut self, vk: u32, flags: u32, now: Instant) -> HookAction {
+        if !self.held_vks.insert(vk) {
+            return HookAction::Pass;
+        }
+
+        let mut ids = Vec::new();
+        for (&id, &(mods, bound_vk)) in &self.bindings {
+            if bound_vk != vk || !fallback_modifiers_match(mods, flags, &self.held_vks) {
+                continue;
+            }
+            let recent = self
+                .last_delivery
+                .get(&id)
+                .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
+            if recent {
+                continue;
+            }
+            self.last_delivery.insert(id, now);
+            ids.push(id);
+        }
+
+        if ids.is_empty() {
+            HookAction::Pass
+        } else {
+            HookAction::PostFallbacks {
+                hwnd: self.hwnd,
+                ids,
+            }
+        }
+    }
+
     fn process_key_event(
         &mut self,
         vk: u32,
@@ -204,15 +235,19 @@ impl LowLevelHotkeyState {
             if extra == WINCAST_INJECTED_TAG {
                 return HookAction::Pass;
             }
-            if !is_down && is_win_vk(vk) {
+            if !is_down {
                 self.held_vks.remove(&vk);
-                if self.win_tap.as_ref().is_some_and(|tap| tap.vk == vk) {
+                if is_win_vk(vk) && self.win_tap.as_ref().is_some_and(|tap| tap.vk == vk) {
                     self.win_tap = None;
+                } else if let Some(tap) = self.win_tap.as_mut() {
+                    tap.interrupted = true;
                 }
-            } else if let Some(tap) = self.win_tap.as_mut() {
+                return HookAction::Pass;
+            }
+            if let Some(tap) = self.win_tap.as_mut() {
                 tap.interrupted = true;
             }
-            return HookAction::Pass;
+            return self.match_fallback_hotkeys(vk, flags, now);
         }
 
         if !is_down {
@@ -266,34 +301,7 @@ impl LowLevelHotkeyState {
             tap.interrupted = true;
         }
 
-        if !self.held_vks.insert(vk) {
-            return HookAction::Pass;
-        }
-
-        let mut ids = Vec::new();
-        for (&id, &(mods, bound_vk)) in &self.bindings {
-            if bound_vk != vk || !fallback_modifiers_match(mods, flags, &self.held_vks) {
-                continue;
-            }
-            let recent = self
-                .last_delivery
-                .get(&id)
-                .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW);
-            if recent {
-                continue;
-            }
-            self.last_delivery.insert(id, now);
-            ids.push(id);
-        }
-
-        if ids.is_empty() {
-            HookAction::Pass
-        } else {
-            HookAction::PostFallbacks {
-                hwnd: self.hwnd,
-                ids,
-            }
-        }
+        self.match_fallback_hotkeys(vk, flags, now)
     }
 }
 
@@ -1837,6 +1845,63 @@ mod tests {
         );
         assert!(!state.held_vks.contains(&lwin));
         assert!(state.win_tap.is_none());
+
+        // Non-matching foreign injected Win-up (RWin up while LWin is down) interrupts LWin tap.
+        let rwin = u32::from(VK_RWIN.0);
+        let t2b = t0 + Duration::from_millis(2500);
+        assert_eq!(state.process_key_event(lwin, 0, 0, true, t2b, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(rwin, LLKHF_INJECTED.0, 0x1234, false, t2b, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(state.process_key_event(lwin, 0, 0, false, t2b, |_| false), HookAction::Pass);
+
+        // Foreign injected key-downs still match fallback hotkeys without creating a Win-tap candidate.
+        let alt = u32::from(VK_LMENU.0);
+        let space = u32::from(VK_SPACE.0);
+        state
+            .bindings
+            .insert(DEFAULT_TOGGLE_HOTKEY_ID, ((MOD_ALT | MOD_NOREPEAT).0, space));
+        let t2c = t0 + Duration::from_millis(2800);
+        assert_eq!(
+            state.process_key_event(alt, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(
+                space,
+                LLKHF_INJECTED.0 | LLKHF_ALTDOWN.0,
+                0,
+                true,
+                t2c,
+                |_| false
+            ),
+            HookAction::PostFallbacks {
+                hwnd,
+                ids: vec![DEFAULT_TOGGLE_HOTKEY_ID],
+            }
+        );
+        assert_eq!(
+            state.process_key_event(space, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(alt, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert!(state.held_vks.is_empty());
+        assert!(state.win_tap.is_none());
+        // Injected Win-down does not start a bare-Win tap candidate.
+        assert_eq!(
+            state.process_key_event(lwin, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
+            HookAction::Pass
+        );
+        assert!(state.win_tap.is_none());
+        assert_eq!(
+            state.process_key_event(lwin, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+            HookAction::Pass
+        );
+        state.bindings.clear();
 
         // Holding another physical modifier blocks bare Win tap; stale keys (not physically down) are pruned.
         let t3 = t0 + Duration::from_secs(3);
