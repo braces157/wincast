@@ -10,7 +10,7 @@ mod tests;
 
 use std::sync::Arc;
 
-pub(crate) use dib::{dib_to_png, dib_to_png as dibv5_to_png};
+pub(crate) use dib::dib_to_png;
 pub(crate) use disk::prune_disk_cache;
 pub use resample::resample_rgba_lanczos3;
 pub use worker::IconLoader;

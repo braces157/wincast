@@ -81,7 +81,38 @@ pub fn is_launch_at_startup_enabled() -> bool {
     let Ok(current_exe) = std::env::current_exe() else {
         return false;
     };
-    startup_command_matches_exe(&command, &current_exe)
+    startup_value_matches_exe(&command, value_type, &current_exe)
+}
+
+fn startup_value_matches_exe(command: &str, kind: REG_VALUE_TYPE, exe: &Path) -> bool {
+    match kind {
+        REG_SZ => startup_command_matches_exe(command, exe),
+        REG_EXPAND_SZ => expand_command(command)
+            .is_some_and(|expanded| startup_command_matches_exe(&expanded, exe)),
+        _ => false,
+    }
+}
+
+fn expand_command(command: &str) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(source: *const u16, dest: *mut u16, size: u32) -> u32;
+    }
+
+    let source: Vec<_> = command.encode_utf16().chain([0]).collect();
+    let mut expanded = vec![0u16; MAX_STARTUP_VALUE_BYTES as usize / size_of::<u16>()];
+    // SAFETY: source is NUL terminated and the capacity is in UTF-16 units.
+    let written = unsafe {
+        ExpandEnvironmentStringsW(
+            source.as_ptr(),
+            expanded.as_mut_ptr(),
+            expanded.len() as u32,
+        )
+    } as usize;
+    if written == 0 || written > expanded.len() {
+        return None;
+    }
+    String::from_utf16(&expanded[..written - 1]).ok()
 }
 
 fn startup_command_matches_exe(command: &str, current_exe: &Path) -> bool {
@@ -105,8 +136,16 @@ fn extract_command_executable(command: &str) -> Option<&str> {
         return (!path.is_empty()).then_some(path);
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(idx) = lower.find(".exe") {
-        let end = idx + ".exe".len();
+    if let Some(end) = lower
+        .match_indices(".exe")
+        .map(|(idx, _)| idx + ".exe".len())
+        .find(|&end| {
+            trimmed[end..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        })
+    {
         let path = trimmed[..end].trim();
         return (!path.is_empty()).then_some(path);
     }
@@ -233,5 +272,47 @@ mod tests {
             exe
         ));
         assert!(!startup_command_matches_exe("", exe));
+    }
+
+    #[test]
+    fn startup_parser_edge_cases() {
+        assert_eq!(
+            extract_command_executable(r#""C:\wincast.exe --flag"#),
+            None
+        );
+        assert_eq!(
+            extract_command_executable(r#""%APPDATA%\Wincast.exe" --background"#),
+            Some(r"%APPDATA%\Wincast.exe")
+        );
+        assert!(startup_command_matches_exe(
+            r#""\\?\C:\test.exe\Wincast.exe" --other foo.exe"#,
+            Path::new(r"C:\test.exe\Wincast.exe")
+        ));
+        assert_eq!(
+            extract_command_executable(r"C:\wincast.EXE --run app.exe"),
+            Some(r"C:\wincast.EXE")
+        );
+    }
+
+    #[test]
+    fn only_expandable_registry_values_expand_variables() {
+        let root = std::env::var_os("SystemRoot").unwrap();
+        let exe = Path::new(&root).join("Wincast.exe");
+        let command = r#""%SystemRoot%\Wincast.exe" --background"#;
+        assert!(startup_value_matches_exe(command, REG_EXPAND_SZ, &exe));
+        assert!(!startup_value_matches_exe(command, REG_SZ, &exe));
+    }
+
+    #[test]
+    fn unquoted_exe_requires_a_token_boundary() {
+        let exe = Path::new(r"C:\cache.exe\Wincast.exe");
+        assert!(startup_command_matches_exe(
+            r"C:\cache.exe\Wincast.exe --background",
+            exe
+        ));
+        assert!(!startup_command_matches_exe(
+            r"C:\wincast.exe.bak --background",
+            Path::new(r"C:\wincast.exe")
+        ));
     }
 }

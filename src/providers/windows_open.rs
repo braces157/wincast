@@ -33,6 +33,24 @@ const WINDOW_CACHE_TTL: Duration = Duration::from_millis(1500);
 const MAX_PROCESS_IMAGE_PATH_CHARS: usize = 32_768;
 
 #[derive(Debug, Clone)]
+pub(crate) struct WindowIdentity {
+    pub(crate) hwnd: isize,
+    pub(crate) pid: u32,
+    pub(crate) exe_path: Option<String>,
+}
+
+pub(crate) fn visible_window_identities() -> Vec<WindowIdentity> {
+    enumerate_visible_windows(0)
+        .into_iter()
+        .map(|win| WindowIdentity {
+            hwnd: win.hwnd,
+            pid: win.pid,
+            exe_path: win.exe_path,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
 struct WindowEntry {
     hwnd: isize,
     pid: u32,

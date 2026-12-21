@@ -110,7 +110,6 @@ pub struct FileIndexManager {
     indexing: Arc<AtomicBool>,
     progress_count: Arc<AtomicUsize>,
     service_cache: Arc<Mutex<ServiceCache>>,
-    ntfs_active_cached: Arc<AtomicBool>,
     wake: Arc<(Mutex<u64>, Condvar)>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -150,7 +149,6 @@ impl FileIndexManager {
         let progress_count = Arc::new(AtomicUsize::new(0));
         let dirty = Arc::new(AtomicBool::new(false));
         let service_cache = Arc::new(Mutex::new(ServiceCache::default()));
-        let ntfs_active_cached = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         let arena_c = Arc::clone(&arena);
@@ -162,7 +160,6 @@ impl FileIndexManager {
         let progress_c = Arc::clone(&progress_count);
         let dirty_c = Arc::clone(&dirty);
         let service_cache_c = Arc::clone(&service_cache);
-        let ntfs_active_c = Arc::clone(&ntfs_active_cached);
         let wake_c = Arc::clone(&wake);
 
         let bg = thread::Builder::new()
@@ -179,7 +176,6 @@ impl FileIndexManager {
                     progress_c,
                     dirty_c,
                     service_cache_c,
-                    ntfs_active_c,
                     wake_c,
                 );
             })
@@ -195,7 +191,6 @@ impl FileIndexManager {
             indexing,
             progress_count,
             service_cache,
-            ntfs_active_cached,
             wake,
             bg_thread: Mutex::new(bg),
         }
@@ -220,19 +215,24 @@ impl FileIndexManager {
     {
         if let Some(svc) = self.cached_service_status(false)
             && svc.ready
-            && let Some(hits) = query_service_search(query, limit).or_else(|| {
+        {
+            if let Some(hits) = query_service_search(query, limit).or_else(|| {
                 thread::sleep(Duration::from_millis(20));
                 query_service_search(query, limit)
-            })
-        {
-            return (
-                hits,
-                IndexBackendStatus::NtfsService {
-                    count: svc.indexed_count,
-                    volumes: svc.volumes,
-                    ready: svc.ready,
-                },
-            );
+            }) {
+                return (
+                    hits,
+                    IndexBackendStatus::NtfsService {
+                        count: svc.indexed_count,
+                        volumes: svc.volumes,
+                        ready: svc.ready,
+                    },
+                );
+            }
+            // A rebuild can start after the last probe. Refresh promptly so
+            // the background loop can reload the snapshot and resume watching.
+            self.cached_service_status(true);
+            self.notify_wake();
         }
 
         let hits = self
@@ -240,7 +240,7 @@ impl FileIndexManager {
             .read()
             .map(|a| a.search(query, limit, is_cancelled))
             .unwrap_or_default();
-        (hits, self.status())
+        (hits, self.local_status())
     }
 
     pub fn status(&self) -> IndexBackendStatus {
@@ -251,6 +251,10 @@ impl FileIndexManager {
                 ready: svc.ready,
             };
         }
+        self.local_status()
+    }
+
+    fn local_status(&self) -> IndexBackendStatus {
         let (count, roots) = self
             .arena
             .read()
@@ -299,7 +303,11 @@ impl FileIndexManager {
     }
 
     pub fn is_ntfs_active_cached(&self) -> bool {
-        self.ntfs_active_cached.load(Ordering::Acquire)
+        // The enable/disable command needs to know if the service is running,
+        // including while it is rebuilding and cannot handle searches.
+        self.service_cache
+            .lock()
+            .is_ok_and(|cache| cache.status.is_some())
     }
 
     pub fn trigger_rebuild(&self) {
@@ -307,6 +315,8 @@ impl FileIndexManager {
             && svc.ready
             && trigger_service_rebuild()
         {
+            self.cached_service_status(true);
+            self.notify_wake();
             return;
         }
         self.rebuild_requested.store(true, Ordering::SeqCst);
@@ -343,11 +353,7 @@ impl FileIndexManager {
             return guard.status.clone();
         }
         let fresh = query_service_status();
-        update_service_cache(
-            self.service_cache.as_ref(),
-            self.ntfs_active_cached.as_ref(),
-            fresh.clone(),
-        );
+        update_service_cache(&self.service_cache, fresh.clone());
         fresh
     }
 
@@ -377,25 +383,24 @@ fn local_indexer_loop(
     progress_count: Arc<AtomicUsize>,
     dirty: Arc<AtomicBool>,
     service_cache: Arc<Mutex<ServiceCache>>,
-    ntfs_active_cached: Arc<AtomicBool>,
     wake: Arc<(Mutex<u64>, Condvar)>,
 ) {
     let mut watcher: Option<LiveWatcherGroup> = None;
     let mut first_pass = true;
     let mut last_flush = Instant::now();
     let mut last_service_probe: Option<Instant> = None;
-    let mut service_active = false;
+    let mut using_service = false;
     let mut seen_wake_generation = 0u64;
 
     if enable_service_probe {
         let fresh = query_service_status();
         last_service_probe = Some(Instant::now());
-        service_active = fresh.is_some();
-        update_service_cache(service_cache.as_ref(), ntfs_active_cached.as_ref(), fresh);
+        using_service = service_ready(fresh.as_ref());
+        update_service_cache(&service_cache, fresh);
     }
 
-    // Only load the local snapshot into RAM if the NTFS service is NOT active.
-    if !service_active && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path) {
+    // A reachable service can still be scanning or retrying a failed scan.
+    if !using_service && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path) {
         if cached.total_slots() > cached.alive_count() {
             cached.compact();
         }
@@ -415,30 +420,41 @@ fn local_indexer_loop(
             let probe_due = last_service_probe
                 .map(|probed_at| probed_at.elapsed() >= SERVICE_PROBE_INTERVAL)
                 .unwrap_or(true)
-                || rebuild_now;
+                || rebuild_now
+                || using_service
+                    != service_cache
+                        .lock()
+                        .is_ok_and(|cache| service_ready(cache.status.as_ref()));
             if probe_due {
                 let fresh = query_service_status();
                 last_service_probe = Some(Instant::now());
-                let now_active = fresh.is_some();
-                update_service_cache(service_cache.as_ref(), ntfs_active_cached.as_ref(), fresh);
-                if now_active != service_active {
-                    service_active = now_active;
-                    if service_active {
+                let now_active = service_ready(fresh.as_ref());
+                update_service_cache(&service_cache, fresh);
+                if now_active != using_service {
+                    using_service = now_active;
+                    if using_service {
                         if let Some(w) = watcher.take() {
                             w.stop();
+                        }
+                        if dirty.load(Ordering::Acquire) {
+                            save_snapshot_now(&arena, &snapshot_path, &dirty);
                         }
                         // Free local arena RAM while the NTFS service owns indexing.
                         if let Ok(mut guard) = arena.write() {
                             *guard = FileArena::new();
                         }
                         dirty.store(false, Ordering::Release);
+                    } else if let Ok(cached) = FileArena::load_snapshot(&snapshot_path)
+                        && let Ok(mut guard) = arena.write()
+                    {
+                        *guard = cached;
                     }
                     first_pass = true;
                 }
             }
         }
 
-        if service_active {
+        if using_service {
             if rebuild_now && !stop.load(Ordering::Relaxed) {
                 let _ = trigger_service_rebuild();
             }
@@ -466,22 +482,26 @@ fn local_indexer_loop(
                 walk_roots_parallel_with_excludes(&roots, &extra_excludes, &stop, &progress_count);
             if !stop.load(Ordering::Relaxed) {
                 let saved_fresh = fresh.save_snapshot(&snapshot_path).is_ok();
-                watcher = Some(LiveWatcherGroup::start_with_excludes(
-                    &roots,
-                    &extra_excludes,
-                    Arc::clone(&arena),
-                    Arc::clone(&dirty),
+                watcher = Some(publish_with_watchers(
+                    &arena,
+                    &dirty,
+                    fresh,
+                    saved_fresh,
+                    || {
+                        LiveWatcherGroup::start_with_excludes(
+                            &roots,
+                            &extra_excludes,
+                            Arc::clone(&arena),
+                            Arc::clone(&dirty),
+                        )
+                    },
                 ));
-                if let Ok(mut guard) = arena.write() {
-                    *guard = fresh;
-                }
-                dirty.store(!saved_fresh, Ordering::Release);
                 last_flush = Instant::now();
             }
             indexing.store(false, Ordering::SeqCst);
         }
 
-        if !service_active && dirty.load(Ordering::Acquire) {
+        if !using_service && dirty.load(Ordering::Acquire) {
             let quiet = watcher
                 .as_ref()
                 .map(|w| w.last_activity().elapsed() >= SNAPSHOT_QUIET_PERIOD)
@@ -506,12 +526,27 @@ fn local_indexer_loop(
     }
 }
 
-fn update_service_cache(
-    cache: &Mutex<ServiceCache>,
-    ntfs_active_cached: &AtomicBool,
-    status: Option<ServiceStatusInfo>,
-) {
-    ntfs_active_cached.store(status.is_some(), Ordering::Release);
+fn publish_with_watchers<T>(
+    arena: &RwLock<FileArena>,
+    dirty: &AtomicBool,
+    fresh: FileArena,
+    saved: bool,
+    arm: impl FnOnce() -> T,
+) -> T {
+    // Watchers signal readiness before taking this lock. An event arriving
+    // during startup must apply to the new arena, after its initial dirty flag.
+    let mut guard = arena.write().unwrap_or_else(|e| e.into_inner());
+    let watchers = arm();
+    *guard = fresh;
+    dirty.store(!saved, Ordering::Release);
+    watchers
+}
+
+fn service_ready(status: Option<&ServiceStatusInfo>) -> bool {
+    status.is_some_and(|status| status.ready)
+}
+
+fn update_service_cache(cache: &Mutex<ServiceCache>, status: Option<ServiceStatusInfo>) {
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.checked_at = Some(Instant::now());
     guard.status = status;
@@ -607,5 +642,70 @@ mod tests {
         mgr.shutdown();
         assert!(snap.exists(), "snapshot file should be persisted");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unready_service_keeps_local_fallback() {
+        // Keep this deterministic even when the real service is installed.
+        let path = std::env::temp_dir().join(format!("fallback-{}.bin", std::process::id()));
+        let mut manager = FileIndexManager::start_for_roots(path.clone(), vec![]);
+        manager.shutdown();
+        let _ = std::fs::remove_file(path);
+        manager.enable_service_probe = true;
+        {
+            let mut arena = manager.arena.write().unwrap();
+            let root = arena.add_root(r"C:\", 0, None);
+            arena.add_child(root, "cached.txt", false, 0, None, true);
+        }
+        let status = ServiceStatusInfo {
+            ready: false,
+            indexed_count: 0,
+            volumes: vec![],
+        };
+        update_service_cache(&manager.service_cache, Some(status));
+        assert!(manager.is_ntfs_active_cached());
+        assert!(!service_ready(
+            manager.cached_service_status(false).as_ref()
+        ));
+        let (hits, backend) = manager.search("cached", 1, || false);
+        assert_eq!(hits[0].path, r"C:\cached.txt");
+        assert!(matches!(backend, IndexBackendStatus::LocalReady { .. }));
+    }
+
+    #[test]
+    fn event_between_watch_arm_and_arena_publish_survives() {
+        let arena = Arc::new(RwLock::new(FileArena::new()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut fresh = FileArena::new();
+        fresh.add_root(r"C:\", 0, None);
+        let event = publish_with_watchers(&arena, &dirty, fresh, true, || {
+            let arena = Arc::clone(&arena);
+            let dirty = Arc::clone(&dirty);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = thread::spawn(move || {
+                assert!(arena.try_write().is_err());
+                tx.send(()).unwrap();
+                walker::apply_watch_events(
+                    "C:",
+                    0,
+                    &[],
+                    &[(
+                        windows::Win32::Storage::FileSystem::FILE_ACTION_ADDED.0,
+                        "arrival.txt".into(),
+                    )],
+                    &arena,
+                    &dirty,
+                    &Arc::new(Mutex::new(Instant::now())),
+                );
+            });
+            rx.recv().unwrap();
+            thread
+        });
+        event.join().unwrap();
+        assert!(dirty.load(Ordering::Acquire));
+        assert_eq!(
+            arena.read().unwrap().search("arrival", 1, || false)[0].path,
+            r"C:\arrival.txt"
+        );
     }
 }
