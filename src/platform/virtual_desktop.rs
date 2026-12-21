@@ -3,13 +3,11 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
+use super::launch::ComApartmentGuard;
 use anyhow::Result;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    IServiceProvider,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, IServiceProvider};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_F4,
@@ -83,30 +81,6 @@ impl VdmLayout {
         match self {
             Self::Win11_24H2 => 13,
             Self::Win11_23H2 => 12,
-        }
-    }
-}
-
-struct ComGuard {
-    should_uninit: bool,
-}
-
-impl ComGuard {
-    fn init() -> Self {
-        // SAFETY: `CoInitializeEx` safely initializes STA COM on the current thread or returns
-        // `RPC_E_CHANGED_MODE` if another apartment is already active.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self {
-            should_uninit: hr.is_ok(),
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: Paired 1:1 with a successful `CoInitializeEx` call on this thread.
-            unsafe { CoUninitialize() };
         }
     }
 }
@@ -332,9 +306,9 @@ fn query_service_raw(sp: &IServiceProvider, service: &GUID, iid: &GUID) -> Optio
 }
 
 pub fn apply_desktop_action(target_hwnd: isize, action: DesktopAction) -> Result<DesktopOutcome> {
-    let _com = ComGuard::init();
-
-    if let Some(session) = ComDesktopSession::connect() {
+    if let Ok(_com) = ComApartmentGuard::init_sta()
+        && let Some(session) = ComDesktopSession::connect()
+    {
         return apply_via_com(&session, target_hwnd, action);
     }
 

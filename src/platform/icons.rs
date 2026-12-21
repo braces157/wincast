@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::platform::launch::ComApartmentGuard;
 use lru::LruCache;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject,
     GetDC, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_INCACHEONLY,
@@ -359,16 +359,6 @@ impl IconLoader {
     }
 }
 
-struct ComStaGuard(bool);
-
-impl Drop for ComStaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 struct BitmapGuard(HBITMAP);
 
 impl Drop for BitmapGuard {
@@ -401,8 +391,11 @@ fn icon_worker_loop(
 ) {
     prune_disk_cache(&cache_dir, DISK_CACHE_MAX_FILES, DISK_CACHE_MAX_BYTES);
 
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let _com_guard = ComStaGuard(com_ok);
+    let apartment = ComApartmentGuard::init_sta()
+        .inspect_err(|err| {
+            eprintln!("Shell icon extraction unavailable: {err}");
+        })
+        .ok();
     let mut negative_cache = NegativeCache::new();
 
     while notify_rx.recv().is_ok() {
@@ -418,6 +411,7 @@ fn icon_worker_loop(
         };
 
         let icon = process_icon_request(
+            apartment.as_ref(),
             &cache_dir,
             &cache,
             &mut negative_cache,
@@ -444,6 +438,7 @@ fn icon_worker_loop(
 }
 
 fn process_icon_request(
+    apartment: Option<&ComApartmentGuard>,
     cache_dir: &Path,
     cache: &Arc<Mutex<ByteBudgetedLru<Arc<RgbaIcon>>>>,
     negative_cache: &mut NegativeCache,
@@ -482,7 +477,7 @@ fn process_icon_request(
                 },
             )
         } else {
-            extract_shell_icon(key).map(|icon| {
+            apartment.and_then(|_| extract_shell_icon(key)).map(|icon| {
                 let (icon, _) = shrink_shell_icon(icon);
                 let _ = save_png_file(&disk_path, &icon);
                 icon

@@ -138,26 +138,24 @@ enum ExplorerLaunchOutcome {
     DispatchFailed(windows::core::Error),
 }
 
-struct ComApartmentGuard {
+pub(super) struct ComApartmentGuard {
     needs_uninit: bool,
+    // COM initialization and teardown must stay on the same thread.
+    _thread_bound: std::marker::PhantomData<*mut ()>,
 }
 
 impl ComApartmentGuard {
-    fn init_sta() -> windows::core::Result<Self> {
-        // SAFETY: `CoInitializeEx` initializes COM for the calling thread. `S_OK` and `S_FALSE`
-        // both increment the per-thread init count and require a matching `CoUninitialize`.
-        // `RPC_E_CHANGED_MODE` means the thread is already MTA; out-of-proc `ShellWindows` COM
-        // calls still work across apartments and must NOT call `CoUninitialize`.
+    pub(super) fn init_sta() -> windows::core::Result<Self> {
+        // S_OK and S_FALSE both increment the COM init count. A different
+        // apartment is usable but belongs to the caller and must not be released.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr.is_ok() {
-            Ok(Self { needs_uninit: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self {
-                needs_uninit: false,
-            })
-        } else {
-            Err(hr.into())
+        if hr != RPC_E_CHANGED_MODE {
+            hr.ok()?;
         }
+        Ok(Self {
+            needs_uninit: hr.is_ok(),
+            _thread_bound: std::marker::PhantomData,
+        })
     }
 }
 
@@ -999,6 +997,23 @@ mod tests {
             explorer_pids.contains(&parent_pid),
             "expected parent PID {parent_pid} to be explorer.exe ({explorer_pids:?})"
         );
+    }
+
+    #[test]
+    fn com_guard_borrows_an_existing_mta() {
+        use windows::Win32::System::Com::COINIT_MULTITHREADED;
+        std::thread::spawn(|| {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                .ok()
+                .unwrap();
+            for _ in 0..2 {
+                let guard = ComApartmentGuard::init_sta().unwrap();
+                assert!(!guard.needs_uninit);
+            }
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
