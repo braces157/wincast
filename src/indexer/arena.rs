@@ -2022,12 +2022,8 @@ impl FileArena {
         r.read_exact(&mut names)?;
 
         let mut nodes = Vec::with_capacity(raw_nodes.len());
-        let mut total_name_bytes = 0u64;
         for (parent, name_off, raw_name_len, mut flags, raw_depth) in raw_nodes {
-            let Some(next_total) = total_name_bytes.checked_add(u64::from(raw_name_len)) else {
-                bail!("snapshot node name size overflow");
-            };
-            total_name_bytes = next_total;
+            // Bulk NTFS loads can intern many nodes into the same byte range.
             let start = name_off as usize;
             let end = start.saturating_add(raw_name_len as usize);
             if end > names.len() {
@@ -2055,9 +2051,7 @@ impl FileArena {
                 raw_depth,
             ));
         }
-        if total_name_bytes > names_len as u64 {
-            bail!("snapshot node names overlap or exceed the name table");
-        }
+        validate_parent_graph(&nodes)?;
 
         let mut arena = Self {
             nodes,
@@ -2408,6 +2402,35 @@ fn canonicalize_path(path: &str) -> String {
 fn is_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn validate_parent_graph(nodes: &[FileNode]) -> Result<()> {
+    // Parent bounds were checked while reading each record. Mark each chain
+    // twice at most, including forward links from directories moved after scan.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Visit {
+        New,
+        Visiting,
+        Done,
+    }
+    let mut state = vec![Visit::New; nodes.len()];
+    for start in 0..nodes.len() {
+        let mut idx = start as u32;
+        while idx != NO_PARENT {
+            match state[idx as usize] {
+                Visit::Done => break,
+                Visit::Visiting => bail!("cycle in snapshot parent graph at {idx}"),
+                Visit::New => state[idx as usize] = Visit::Visiting,
+            }
+            idx = nodes[idx as usize].parent;
+        }
+        idx = start as u32;
+        while idx != NO_PARENT && state[idx as usize] == Visit::Visiting {
+            state[idx as usize] = Visit::Done;
+            idx = nodes[idx as usize].parent;
+        }
+    }
+    Ok(())
 }
 
 fn snapshot_temp_path(path: &Path) -> PathBuf {
@@ -2904,5 +2927,45 @@ mod tests {
                 assert_eq!(actual, reference, "{query} at {size}");
             }
         }
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_parent_graph() {
+        let path = snapshot_temp_path(&std::env::temp_dir().join("parents.bin"));
+        let mut arena = FileArena::new();
+        let root = arena.add_root(r"C:\", 0, None);
+        let a = arena.add_child(root, "a", true, 0, None, false);
+        let b = arena.add_child(a, "b", true, 0, None, false);
+        arena.nodes[a as usize].parent = b;
+        arena.save_snapshot(&path).unwrap();
+        assert!(FileArena::load_snapshot(&path).is_err());
+        arena.nodes[b as usize].parent = root;
+        arena.save_snapshot(&path).unwrap();
+        assert_eq!(
+            FileArena::load_snapshot(&path).unwrap().reconstruct_path(a),
+            r"C:\b\a"
+        );
+        arena.nodes[b as usize].name_off = u32::MAX;
+        arena.save_snapshot(&path).unwrap();
+        assert!(FileArena::load_snapshot(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_loads_shared_name_offsets_without_compaction() {
+        let path = snapshot_temp_path(&std::env::temp_dir().join("intern.bin"));
+        let mut arena = FileArena::new();
+        let root = arena.add_root(r"C:\", 0, Some(5));
+        arena.begin_ntfs_bulk_load();
+        for (i, dir) in ["a", "b"].into_iter().enumerate() {
+            let parent = arena.add_ntfs_node(root, dir, true, 1, 0, 6 + i as u64);
+            arena.add_ntfs_node(parent, "same.txt", false, 2, 0, 10 + i as u64);
+        }
+        arena.finalize_ntfs();
+        arena.save_snapshot(&path).unwrap();
+        let loaded = FileArena::load_snapshot(&path).unwrap();
+        assert_eq!(loaded.nodes[2].name_off, loaded.nodes[4].name_off);
+        assert_eq!(loaded.reconstruct_path(4), r"C:\b\same.txt");
+        std::fs::remove_file(path).unwrap();
     }
 }
