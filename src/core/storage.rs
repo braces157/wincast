@@ -78,7 +78,10 @@ impl Storage {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(3))?;
-        let storage = Self { conn, clipboard_limit: CLIPBOARD_MAX_UNPINNED };
+        let storage = Self {
+            conn,
+            clipboard_limit: CLIPBOARD_MAX_UNPINNED,
+        };
         storage.init()?;
         Ok(storage)
     }
@@ -86,21 +89,30 @@ impl Storage {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(Duration::from_secs(3))?;
-        let storage = Self { conn, clipboard_limit: CLIPBOARD_MAX_UNPINNED };
+        let storage = Self {
+            conn,
+            clipboard_limit: CLIPBOARD_MAX_UNPINNED,
+        };
         storage.init()?;
         Ok(storage)
     }
 
     fn immediate_transaction(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
     }
 
     fn init(&self) -> Result<()> {
-        let auto_vacuum: i64 = self.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        let auto_vacuum: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
         let page_count: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         self.conn.execute_batch(SCHEMA_SQL)?;
         if auto_vacuum == 0 && page_count > 0 {
-            self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+            self.conn
+                .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
         }
         self.migrate_clipboard_history()?;
         self.seed_default_quicklinks()
@@ -112,8 +124,10 @@ impl Storage {
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<std::result::Result<_, _>>()?;
         if !cols.iter().any(|c| c == "source_app") {
-            self.conn
-                .execute("ALTER TABLE clipboard_history ADD COLUMN source_app TEXT", [])?;
+            self.conn.execute(
+                "ALTER TABLE clipboard_history ADD COLUMN source_app TEXT",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -134,10 +148,30 @@ impl Storage {
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM quicklinks", [], |r| r.get(0))?;
         if count == 0 {
             let defaults = [
-                ("ql:gh", "gh", "GitHub Search", "https://github.com/search?q={query}"),
-                ("ql:g", "g", "Google Search", "https://www.google.com/search?q={query}"),
-                ("ql:mdn", "mdn", "MDN Web Docs", "https://developer.mozilla.org/en-US/search?q={query}"),
-                ("ql:crates", "crates", "crates.io", "https://crates.io/search?q={query}"),
+                (
+                    "ql:gh",
+                    "gh",
+                    "GitHub Search",
+                    "https://github.com/search?q={query}",
+                ),
+                (
+                    "ql:g",
+                    "g",
+                    "Google Search",
+                    "https://www.google.com/search?q={query}",
+                ),
+                (
+                    "ql:mdn",
+                    "mdn",
+                    "MDN Web Docs",
+                    "https://developer.mozilla.org/en-US/search?q={query}",
+                ),
+                (
+                    "ql:crates",
+                    "crates",
+                    "crates.io",
+                    "https://crates.io/search?q={query}",
+                ),
             ];
             for (id, kw, name, tmpl) in defaults {
                 tx.execute(
@@ -156,7 +190,9 @@ impl Storage {
     }
 
     pub fn journal_mode(&self) -> Result<String> {
-        Ok(self.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
     }
 
     pub fn reclaim_space(&self) -> Result<()> {
@@ -194,12 +230,22 @@ impl Storage {
 
     pub fn frecency_score(&self, item_key: &str, now_epoch: i64) -> Result<f64> {
         let row = self.frecency_stats(item_key)?;
-        Ok(row.map(|(l, t)| decay_score(l, t, now_epoch)).unwrap_or(0.0))
+        Ok(row
+            .map(|(l, t)| decay_score(l, t, now_epoch))
+            .unwrap_or(0.0))
     }
 
     pub fn all_frecency_scores(&self, now_epoch: i64) -> Result<HashMap<String, f64>> {
-        let mut stmt = self.conn.prepare("SELECT item_key, launches, last_used_epoch FROM frecency")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item_key, launches, last_used_epoch FROM frecency")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
         let mut map = HashMap::new();
         for row in rows {
             let (k, l, t) = row?;
@@ -226,7 +272,11 @@ impl Storage {
         self.upsert_clipboard_text_at_with_limit(text, now_epoch_secs(), self.clipboard_limit)
     }
 
-    pub fn upsert_clipboard_text_with_limit(&self, text: &str, max_unpinned: usize) -> Result<(i64, Vec<String>)> {
+    pub fn upsert_clipboard_text_with_limit(
+        &self,
+        text: &str,
+        max_unpinned: usize,
+    ) -> Result<(i64, Vec<String>)> {
         self.upsert_clipboard_text_at_with_limit(text, now_epoch_secs(), max_unpinned.max(1))
     }
 
@@ -271,13 +321,22 @@ impl Storage {
                  source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
             params![hash, capped, preview, now, source_app],
         )?;
-        let id: i64 = tx.query_row("SELECT id FROM clipboard_history WHERE hash = ?1", params![hash], |r| r.get(0))?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM clipboard_history WHERE hash = ?1",
+            params![hash],
+            |r| r.get(0),
+        )?;
         let removed = prune_unpinned_clipboard_conn(&tx, max_unpinned.max(1))?;
         tx.commit()?;
         Ok((id, removed))
     }
 
-    pub fn upsert_clipboard_image(&self, hash: &str, image_path: &str, preview_text: &str) -> Result<(i64, Vec<String>)> {
+    pub fn upsert_clipboard_image(
+        &self,
+        hash: &str,
+        image_path: &str,
+        preview_text: &str,
+    ) -> Result<(i64, Vec<String>)> {
         self.upsert_clipboard_image_with_limit(hash, image_path, preview_text, self.clipboard_limit)
     }
 
@@ -310,7 +369,11 @@ impl Storage {
                  source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
             params![hash, image_path, preview_text, now, source_app],
         )?;
-        let id: i64 = tx.query_row("SELECT id FROM clipboard_history WHERE hash = ?1", params![hash], |r| r.get(0))?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM clipboard_history WHERE hash = ?1",
+            params![hash],
+            |r| r.get(0),
+        )?;
         let removed = prune_unpinned_clipboard_conn(&tx, max_unpinned.max(1))?;
         tx.commit()?;
         Ok((id, removed))
@@ -353,7 +416,11 @@ impl Storage {
                  source_app = COALESCE(excluded.source_app, clipboard_history.source_app)",
             params![hash, text_content, preview_text, now, source_app],
         )?;
-        let id: i64 = tx.query_row("SELECT id FROM clipboard_history WHERE hash = ?1", params![hash], |r| r.get(0))?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM clipboard_history WHERE hash = ?1",
+            params![hash],
+            |r| r.get(0),
+        )?;
         let removed = prune_unpinned_clipboard_conn(&tx, max_unpinned.max(1))?;
         tx.commit()?;
         Ok((id, removed))
@@ -460,7 +527,8 @@ impl Storage {
 
     pub fn clipboard_counts(&self) -> Result<(usize, usize)> {
         let total: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))?;
+            self.conn
+                .query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))?;
         let pinned: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM clipboard_history WHERE pinned != 0",
             [],
@@ -474,7 +542,9 @@ impl Storage {
             "SELECT id, hash, kind, text_content, image_path, preview_text, pinned, created_at, last_copied_at, source_app
              FROM clipboard_history ORDER BY pinned DESC, last_copied_at DESC, id DESC LIMIT ?1",
         )?;
-        Ok(stmt.query_map(params![limit as i64], map_clip)?.collect::<std::result::Result<_, _>>()?)
+        Ok(stmt
+            .query_map(params![limit as i64], map_clip)?
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn list_clipboard_summaries(&self, limit: usize) -> Result<Vec<ClipboardEntry>> {
@@ -484,7 +554,9 @@ impl Storage {
                     image_path, preview_text, pinned, created_at, last_copied_at, source_app
              FROM clipboard_history ORDER BY pinned DESC, last_copied_at DESC, id DESC LIMIT ?1",
         )?;
-        Ok(stmt.query_map(params![limit as i64], map_clip)?.collect::<std::result::Result<_, _>>()?)
+        Ok(stmt
+            .query_map(params![limit as i64], map_clip)?
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn search_clipboard(&self, query: &str, limit: usize) -> Result<Vec<ClipboardEntry>> {
@@ -507,7 +579,11 @@ impl Storage {
             .collect::<std::result::Result<_, _>>()?)
     }
 
-    pub fn search_clipboard_summaries(&self, query: &str, limit: usize) -> Result<Vec<ClipboardEntry>> {
+    pub fn search_clipboard_summaries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ClipboardEntry>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return self.list_clipboard_summaries(limit);
@@ -582,7 +658,9 @@ impl Storage {
                 continue;
             }
             if !min_age.is_zero() {
-                let Ok(modified) = metadata.modified() else { continue };
+                let Ok(modified) = metadata.modified() else {
+                    continue;
+                };
                 let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
                 if age < min_age {
                     continue;
@@ -605,16 +683,28 @@ impl Storage {
     }
 
     pub fn toggle_clipboard_pin(&self, id: i64) -> Result<bool> {
-        self.conn.execute("UPDATE clipboard_history SET pinned = 1 - pinned WHERE id = ?1", params![id])?;
-        let pinned: i64 = self.conn.query_row("SELECT pinned FROM clipboard_history WHERE id = ?1", params![id], |r| r.get(0))?;
+        self.conn.execute(
+            "UPDATE clipboard_history SET pinned = 1 - pinned WHERE id = ?1",
+            params![id],
+        )?;
+        let pinned: i64 = self.conn.query_row(
+            "SELECT pinned FROM clipboard_history WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
         Ok(pinned != 0)
     }
 
     pub fn delete_clipboard(&self, id: i64) -> Result<Option<String>> {
         let tx = self.immediate_transaction()?;
         let img = tx
-            .query_row("SELECT image_path FROM clipboard_history WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?.flatten();
+            .query_row(
+                "SELECT image_path FROM clipboard_history WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         tx.execute("DELETE FROM clipboard_history WHERE id = ?1", params![id])?;
         tx.execute(
             "DELETE FROM frecency WHERE item_key = ?1",
@@ -646,9 +736,8 @@ impl Storage {
     pub fn clear_clipboard_history(&self) -> Result<Vec<String>> {
         let tx = self.immediate_transaction()?;
         let paths = {
-            let mut stmt = tx.prepare(
-                "SELECT image_path FROM clipboard_history WHERE image_path IS NOT NULL",
-            )?;
+            let mut stmt = tx
+                .prepare("SELECT image_path FROM clipboard_history WHERE image_path IS NOT NULL")?;
             stmt.query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<Vec<String>, _>>()?
         };
@@ -659,8 +748,18 @@ impl Storage {
     }
 
     pub fn list_quicklinks(&self) -> Result<Vec<Quicklink>> {
-        let mut stmt = self.conn.prepare("SELECT id, keyword, name, template FROM quicklinks ORDER BY name ASC")?;
-        Ok(stmt.query_map([], |r| Ok(Quicklink { id: r.get(0)?, keyword: r.get(1)?, name: r.get(2)?, template: r.get(3)? }))?
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, keyword, name, template FROM quicklinks ORDER BY name ASC")?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Quicklink {
+                    id: r.get(0)?,
+                    keyword: r.get(1)?,
+                    name: r.get(2)?,
+                    template: r.get(3)?,
+                })
+            })?
             .collect::<std::result::Result<_, _>>()?)
     }
 
@@ -674,13 +773,24 @@ impl Storage {
     }
 
     pub fn delete_quicklink(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM quicklinks WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM quicklinks WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn list_snippets(&self) -> Result<Vec<Snippet>> {
-        let mut stmt = self.conn.prepare("SELECT id, keyword, name, body FROM snippets ORDER BY name ASC")?;
-        Ok(stmt.query_map([], |r| Ok(Snippet { id: r.get(0)?, keyword: r.get(1)?, name: r.get(2)?, body: r.get(3)? }))?
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, keyword, name, body FROM snippets ORDER BY name ASC")?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Snippet {
+                    id: r.get(0)?,
+                    keyword: r.get(1)?,
+                    name: r.get(2)?,
+                    body: r.get(3)?,
+                })
+            })?
             .collect::<std::result::Result<_, _>>()?)
     }
 
@@ -694,7 +804,8 @@ impl Storage {
     }
 
     pub fn delete_snippet(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -712,10 +823,18 @@ impl Storage {
 
     pub fn list_hotkeys(&self) -> Result<Vec<HotkeyBinding>> {
         let mut stmt = self.conn.prepare("SELECT id, target_type, target_id, modifiers, vk, display FROM hotkeys ORDER BY id ASC")?;
-        Ok(stmt.query_map([], |r| Ok(HotkeyBinding {
-            id: r.get(0)?, target_type: r.get(1)?, target_id: r.get(2)?,
-            modifiers: r.get(3)?, vk: r.get(4)?, display: r.get(5)?,
-        }))?.collect::<std::result::Result<_, _>>()?)
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(HotkeyBinding {
+                    id: r.get(0)?,
+                    target_type: r.get(1)?,
+                    target_id: r.get(2)?,
+                    modifiers: r.get(3)?,
+                    vk: r.get(4)?,
+                    display: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn upsert_hotkey(&self, b: &HotkeyBinding) -> Result<()> {
@@ -729,11 +848,17 @@ impl Storage {
     }
 
     pub fn delete_hotkey(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM hotkeys WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM hotkeys WHERE id = ?1", params![id])?;
         Ok(())
     }
 
-    pub fn upsert_currency_rate(&self, code: &str, rate_per_usd: f64, updated_at: i64) -> Result<()> {
+    pub fn upsert_currency_rate(
+        &self,
+        code: &str,
+        rate_per_usd: f64,
+        updated_at: i64,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO currency_rates (code, rate_per_usd, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(code) DO UPDATE SET rate_per_usd=excluded.rate_per_usd, updated_at=excluded.updated_at",
@@ -760,8 +885,17 @@ impl Storage {
     }
 
     pub fn get_currency_rates(&self) -> Result<Vec<CurrencyRate>> {
-        let mut stmt = self.conn.prepare("SELECT code, rate_per_usd, updated_at FROM currency_rates ORDER BY code ASC")?;
-        Ok(stmt.query_map([], |r| Ok(CurrencyRate { code: r.get(0)?, rate_per_usd: r.get(1)?, updated_at: r.get(2)? }))?
+        let mut stmt = self.conn.prepare(
+            "SELECT code, rate_per_usd, updated_at FROM currency_rates ORDER BY code ASC",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(CurrencyRate {
+                    code: r.get(0)?,
+                    rate_per_usd: r.get(1)?,
+                    updated_at: r.get(2)?,
+                })
+            })?
             .collect::<std::result::Result<_, _>>()?)
     }
 
@@ -796,7 +930,14 @@ impl Storage {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
@@ -821,7 +962,8 @@ impl Storage {
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        self.conn
+            .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
     }
 }
@@ -876,9 +1018,16 @@ fn escape_sql_like(input: &str) -> String {
 
 fn map_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
     Ok(ClipboardEntry {
-        id: r.get(0)?, hash: r.get(1)?, kind: r.get(2)?, text_content: r.get(3)?,
-        image_path: r.get(4)?, preview_text: r.get(5)?, pinned: r.get::<_, i64>(6)? != 0,
-        created_at: r.get(7)?, last_copied_at: r.get(8)?, source_app: r.get(9)?,
+        id: r.get(0)?,
+        hash: r.get(1)?,
+        kind: r.get(2)?,
+        text_content: r.get(3)?,
+        image_path: r.get(4)?,
+        preview_text: r.get(5)?,
+        pinned: r.get::<_, i64>(6)? != 0,
+        created_at: r.get(7)?,
+        last_copied_at: r.get(8)?,
+        source_app: r.get(9)?,
     })
 }
 
@@ -895,7 +1044,11 @@ mod tests {
         let storage = Storage::open(&db).unwrap();
         assert_eq!(storage.journal_mode().unwrap().to_lowercase(), "wal");
         let qls = storage.list_quicklinks().unwrap();
-        assert!(["gh", "g", "mdn"].iter().all(|kw| qls.iter().any(|q| q.keyword == *kw)));
+        assert!(
+            ["gh", "g", "mdn"]
+                .iter()
+                .all(|kw| qls.iter().any(|q| q.keyword == *kw))
+        );
         drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -904,36 +1057,70 @@ mod tests {
     fn frecency_decay_and_clipboard_dedup_pruning() {
         let s = Storage::open_in_memory().unwrap();
         let now = 1_700_000_000;
-        for _ in 0..5 { s.record_launch_at("app:old", now - 60 * 86_400).unwrap(); }
-        for _ in 0..2 { s.record_launch_at("app:recent", now - 3600).unwrap(); }
-        assert!(s.frecency_score("app:recent", now).unwrap() > s.frecency_score("app:old", now).unwrap());
+        for _ in 0..5 {
+            s.record_launch_at("app:old", now - 60 * 86_400).unwrap();
+        }
+        for _ in 0..2 {
+            s.record_launch_at("app:recent", now - 3600).unwrap();
+        }
+        assert!(
+            s.frecency_score("app:recent", now).unwrap()
+                > s.frecency_score("app:old", now).unwrap()
+        );
 
         let (pinned_id, _) = s.upsert_clipboard_text_at("keep pinned", 1).unwrap();
         assert!(s.toggle_clipboard_pin(pinned_id).unwrap());
         let (d1, _) = s.upsert_clipboard_text_at("dup", 10).unwrap();
         let (d2, _) = s.upsert_clipboard_text_at("dup", 999).unwrap();
-        assert_eq!((d1, s.get_clipboard(d1).unwrap().unwrap().last_copied_at), (d2, 999));
+        assert_eq!(
+            (d1, s.get_clipboard(d1).unwrap().unwrap().last_copied_at),
+            (d2, 999)
+        );
 
-        for i in 0..520 { s.upsert_clipboard_text_at(&format!("item {i}"), 1_000 + i as i64).unwrap(); }
+        for i in 0..520 {
+            s.upsert_clipboard_text_at(&format!("item {i}"), 1_000 + i as i64)
+                .unwrap();
+        }
         let all = s.list_clipboard(600).unwrap();
         assert_eq!(all.len(), CLIPBOARD_MAX_UNPINNED + 1);
-        assert_eq!((all[0].id, all[0].pinned, all[1].text_content.as_deref()), (pinned_id, true, Some("item 519")));
+        assert_eq!(
+            (all[0].id, all[0].pinned, all[1].text_content.as_deref()),
+            (pinned_id, true, Some("item 519"))
+        );
     }
 
     #[test]
     fn quicklink_url_encoding_and_snippet_expansion_roundtrip() {
-        let url = expand_quicklink("https://github.com/search?q={query}", "rust & slint/1.19 + c#");
-        assert_eq!(url, "https://github.com/search?q=rust%20%26%20slint%2F1.19%20%2B%20c%23");
+        let url = expand_quicklink(
+            "https://github.com/search?q={query}",
+            "rust & slint/1.19 + c#",
+        );
+        assert_eq!(
+            url,
+            "https://github.com/search?q=rust%20%26%20slint%2F1.19%20%2B%20c%23"
+        );
 
-        let exp = expand_snippet("{date} {time} {datetime} clip={clipboard} id={uuid}", Some("ABC"));
+        let exp = expand_snippet(
+            "{date} {time} {datetime} clip={clipboard} id={uuid}",
+            Some("ABC"),
+        );
         assert!(exp.contains("clip=ABC") && !exp.contains("{date}") && !exp.contains("{uuid}"));
         assert_eq!(exp.rsplit("id=").next().unwrap().len(), 36);
 
         let s = Storage::open_in_memory().unwrap();
-        let snip = Snippet { id: "s1".into(), keyword: ";sig".into(), name: "Sig".into(), body: "Hi {date}".into() };
+        let snip = Snippet {
+            id: "s1".into(),
+            keyword: ";sig".into(),
+            name: "Sig".into(),
+            body: "Hi {date}".into(),
+        };
         s.upsert_snippet(&snip).unwrap();
         let s2 = Storage::open_in_memory().unwrap();
-        assert_eq!(s2.import_snippets_json(&s.export_snippets_json().unwrap()).unwrap(), 1);
+        assert_eq!(
+            s2.import_snippets_json(&s.export_snippets_json().unwrap())
+                .unwrap(),
+            1
+        );
         assert_eq!(s2.list_snippets().unwrap(), vec![snip]);
     }
 
@@ -953,7 +1140,8 @@ mod tests {
         let (pin_id, _) = s.upsert_clipboard_image("h_pin", "pin.png", "Pin").unwrap();
         s.toggle_clipboard_pin(pin_id).unwrap();
         for i in 0..5 {
-            s.upsert_clipboard_text_with_limit(&format!("t{i}"), 3).unwrap();
+            s.upsert_clipboard_text_with_limit(&format!("t{i}"), 3)
+                .unwrap();
         }
         assert_eq!(s.list_clipboard(20).unwrap().len(), 4);
 
@@ -998,7 +1186,14 @@ mod tests {
         let (t_id, _) = s
             .upsert_clipboard_text_with_source("100% pure_rust snippet", Some("Code"), 50)
             .unwrap();
-        assert_eq!(s.get_clipboard(t_id).unwrap().unwrap().source_app.as_deref(), Some("Code"));
+        assert_eq!(
+            s.get_clipboard(t_id)
+                .unwrap()
+                .unwrap()
+                .source_app
+                .as_deref(),
+            Some("Code")
+        );
 
         let keep_png = dir.join("keep.png");
         let orphan_png = dir.join("orphan.png");
@@ -1017,7 +1212,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            s.get_clipboard(img_id).unwrap().unwrap().source_app.as_deref(),
+            s.get_clipboard(img_id)
+                .unwrap()
+                .unwrap()
+                .source_app
+                .as_deref(),
             Some("SnippingTool")
         );
 
@@ -1081,9 +1280,15 @@ mod tests {
         let now = 1_700_000_000i64;
         let day = 86_400i64;
 
-        let (old_text_id, _) = s.upsert_clipboard_text_at("old text", now - 40 * day).unwrap();
-        let (recent_text_id, _) = s.upsert_clipboard_text_at("recent text", now - 5 * day).unwrap();
-        let (old_pinned_id, _) = s.upsert_clipboard_text_at("old pinned", now - 90 * day).unwrap();
+        let (old_text_id, _) = s
+            .upsert_clipboard_text_at("old text", now - 40 * day)
+            .unwrap();
+        let (recent_text_id, _) = s
+            .upsert_clipboard_text_at("recent text", now - 5 * day)
+            .unwrap();
+        let (old_pinned_id, _) = s
+            .upsert_clipboard_text_at("old pinned", now - 90 * day)
+            .unwrap();
         assert!(s.toggle_clipboard_pin(old_pinned_id).unwrap());
 
         // Insert an old unpinned image and a recent unpinned image with explicit timestamps.
@@ -1150,13 +1355,22 @@ mod tests {
             .upsert_clipboard_image("h3", &p3.to_string_lossy(), "Img 3")
             .unwrap();
         s.conn
-            .execute("UPDATE clipboard_history SET last_copied_at = 100 WHERE id = ?1", params![id1])
+            .execute(
+                "UPDATE clipboard_history SET last_copied_at = 100 WHERE id = ?1",
+                params![id1],
+            )
             .unwrap();
         s.conn
-            .execute("UPDATE clipboard_history SET last_copied_at = 200 WHERE id = ?1", params![id2])
+            .execute(
+                "UPDATE clipboard_history SET last_copied_at = 200 WHERE id = ?1",
+                params![id2],
+            )
             .unwrap();
         s.conn
-            .execute("UPDATE clipboard_history SET last_copied_at = 300 WHERE id = ?1", params![id3])
+            .execute(
+                "UPDATE clipboard_history SET last_copied_at = 300 WHERE id = ?1",
+                params![id3],
+            )
             .unwrap();
 
         // max_bytes == 0 disables pruning.
@@ -1183,7 +1397,10 @@ mod tests {
         // New database gets auto_vacuum = 2 (INCREMENTAL).
         let fresh_db = dir.join("fresh.db");
         let fresh = Storage::open(&fresh_db).unwrap();
-        let av_fresh: i64 = fresh.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        let av_fresh: i64 = fresh
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(av_fresh, 2);
         fresh.reclaim_space().unwrap();
         drop(fresh);
@@ -1198,12 +1415,17 @@ mod tests {
                  INSERT INTO settings (key, value) VALUES ('k', 'v');",
             )
             .unwrap();
-            let av_before: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+            let av_before: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(av_before, 0);
         }
 
         let upgraded = Storage::open(&legacy_db).unwrap();
-        let av_after: i64 = upgraded.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        let av_after: i64 = upgraded
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(av_after, 2);
         upgraded.reclaim_space().unwrap();
         assert_eq!(upgraded.get_setting("k").unwrap().as_deref(), Some("v"));

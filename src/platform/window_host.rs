@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
-    DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmFlush, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
@@ -56,7 +57,10 @@ impl LauncherSize {
             Self::Compact => (780, 490),
             Self::Default | Self::Normal | Self::SplitPreview => (DEFAULT_WIDTH, DEFAULT_HEIGHT),
             Self::Large => (1040, 640),
-            Self::Custom(w, h) => (w.clamp(MIN_LAUNCHER_WIDTH, 1400), h.clamp(MIN_LAUNCHER_HEIGHT, 1000)),
+            Self::Custom(w, h) => (
+                w.clamp(MIN_LAUNCHER_WIDTH, 1400),
+                h.clamp(MIN_LAUNCHER_HEIGHT, 1000),
+            ),
         }
     }
 }
@@ -117,7 +121,8 @@ impl WindowHost {
         if hwnd != 0 {
             // SAFETY: Win32 MonitorFromWindow accepts any HWND value and falls back
             // safely to the primary monitor with MONITOR_DEFAULTTONEAREST.
-            let hmon = unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+            let hmon =
+                unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
             let (_, dpi) = monitor_work_area_and_dpi(hmon);
             self.current_dpi.store(dpi, Ordering::SeqCst);
         }
@@ -286,10 +291,11 @@ impl WindowHost {
     }
 
     pub fn launcher_geometry(&self) -> (i32, i32, i32) {
-        self.fixed_size
-            .lock()
-            .map(|g| *g)
-            .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_HEIGHT))
+        self.fixed_size.lock().map(|g| *g).unwrap_or((
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+            DEFAULT_HEIGHT,
+        ))
     }
 
     pub fn set_monitor_target(&self, target: MonitorTarget) {
@@ -376,7 +382,8 @@ impl WindowHost {
         let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
 
         self.logical_open.store(true, Ordering::SeqCst);
-        self.focus_received_since_show.store(fg_raw == hwnd_raw, Ordering::SeqCst);
+        self.focus_received_since_show
+            .store(fg_raw == hwnd_raw, Ordering::SeqCst);
         if let Ok(mut guard) = self.last_shown_at.lock() {
             *guard = Some(Instant::now());
         }
@@ -411,7 +418,10 @@ impl WindowHost {
         // SplitPreview and Normal never alter the user's fixed window dimensions.
         match size {
             LauncherSize::Normal | LauncherSize::SplitPreview => {}
-            LauncherSize::Compact | LauncherSize::Default | LauncherSize::Large | LauncherSize::Custom(..) => {
+            LauncherSize::Compact
+            | LauncherSize::Default
+            | LauncherSize::Large
+            | LauncherSize::Custom(..) => {
                 let (w, h) = size.logical_dimensions();
                 self.set_launcher_size(w, h);
             }
@@ -420,7 +430,8 @@ impl WindowHost {
 
     pub fn hide_launcher(&self) {
         self.logical_open.store(false, Ordering::SeqCst);
-        self.focus_received_since_show.store(false, Ordering::SeqCst);
+        self.focus_received_since_show
+            .store(false, Ordering::SeqCst);
         self.pending_uncloak.store(false, Ordering::SeqCst);
         let hwnd_raw = self.launcher_hwnd();
         if hwnd_raw == 0 {
@@ -665,7 +676,12 @@ fn monitor_work_area_and_dpi(
         ..Default::default()
     };
     let work = if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
-        let RECT { left, top, right, bottom } = info.rcWork;
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = info.rcWork;
         (left, top, right, bottom)
     } else {
         (0, 0, 1920, 1080)
@@ -705,7 +721,11 @@ unsafe fn force_foreground(hwnd: HWND) {
         return;
     }
     let fg = unsafe { GetForegroundWindow() };
-    let fg_tid = if fg.0.is_null() { 0 } else { unsafe { GetWindowThreadProcessId(fg, None) } };
+    let fg_tid = if fg.0.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(fg, None) }
+    };
     let cur_tid = unsafe { GetCurrentThreadId() };
     let attached = fg_tid != 0
         && fg_tid != cur_tid
@@ -733,10 +753,17 @@ fn send_alt_keyup_nudge() {
     let mk = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: flags, ..Default::default() },
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                dwFlags: flags,
+                ..Default::default()
+            },
         },
     };
-    let input = [mk(KEYEVENTF_EXTENDEDKEY), mk(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)];
+    let input = [
+        mk(KEYEVENTF_EXTENDEDKEY),
+        mk(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
     unsafe {
         let _ = SendInput(&input, size_of::<INPUT>() as i32);
     }

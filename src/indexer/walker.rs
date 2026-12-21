@@ -16,9 +16,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING,
-    ReadDirectoryChangesW, WIN32_FIND_DATAW,
+    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING, ReadDirectoryChangesW,
+    WIN32_FIND_DATAW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
@@ -168,8 +168,7 @@ pub fn should_skip_walk_entry_with_excludes(
     }
     if is_dir {
         let lower = name.to_lowercase();
-        if SKIP_DIR_NAMES.contains(&lower.as_str())
-            || extra_excludes.iter().any(|ex| ex == &lower)
+        if SKIP_DIR_NAMES.contains(&lower.as_str()) || extra_excludes.iter().any(|ex| ex == &lower)
         {
             return true;
         }
@@ -247,7 +246,8 @@ pub fn walk_roots_parallel_with_excludes(
         let ex = Arc::clone(&norm_excludes);
         handles.push(thread::spawn(move || {
             loop {
-                if stop_flag.load(Ordering::Relaxed) || seen.load(Ordering::Relaxed) >= MAX_WALK_ENTRIES
+                if stop_flag.load(Ordering::Relaxed)
+                    || seen.load(Ordering::Relaxed) >= MAX_WALK_ENTRIES
                 {
                     break;
                 }
@@ -292,7 +292,11 @@ pub fn walk_roots_parallel_with_excludes(
                 if added > 0 && !stop_flag.load(Ordering::Relaxed) {
                     let cur = seen.fetch_add(added, Ordering::Relaxed) + added;
                     prog.store(cur, Ordering::Relaxed);
-                    st.batches.push(WalkBatch { dir_path, volume_id: vol_id, entries });
+                    st.batches.push(WalkBatch {
+                        dir_path,
+                        volume_id: vol_id,
+                        entries,
+                    });
                 }
                 if stop_flag.load(Ordering::Relaxed) {
                     st.done = true;
@@ -444,11 +448,7 @@ pub struct LiveWatcherGroup {
 }
 
 impl LiveWatcherGroup {
-    pub fn start(
-        roots: &[PathBuf],
-        arena: Arc<RwLock<FileArena>>,
-        dirty: Arc<AtomicBool>,
-    ) -> Self {
+    pub fn start(roots: &[PathBuf], arena: Arc<RwLock<FileArena>>, dirty: Arc<AtomicBool>) -> Self {
         Self::start_with_excludes(roots, &[], arena, dirty)
     }
 
@@ -489,16 +489,8 @@ impl LiveWatcherGroup {
                 .name(format!("wincast-fs-watch-{vol_idx}"))
                 .spawn(move || {
                     watch_root_loop(
-                        &root_path,
-                        vol_id,
-                        &ex_c,
-                        arena_c,
-                        dirty_c,
-                        stop_c,
-                        stop_event,
-                        tx_c,
-                        rescan_c,
-                        activity_c,
+                        &root_path, vol_id, &ex_c, arena_c, dirty_c, stop_c, stop_event, tx_c,
+                        rescan_c, activity_c,
                     );
                 });
             if let Ok(handle) = h {
@@ -524,10 +516,7 @@ impl LiveWatcherGroup {
     }
 
     pub(crate) fn last_activity(&self) -> Instant {
-        *self
-            .last_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn stop(mut self) {
@@ -610,7 +599,10 @@ fn watch_root_loop(
     };
 
     let mut buf = vec![0u8; WATCH_BUF_SIZE];
-    let mut overlapped = OVERLAPPED { hEvent: io_event, ..Default::default() };
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
     let stop_handle = HANDLE(stop_event_raw as *mut c_void);
 
@@ -645,8 +637,10 @@ fn watch_root_loop(
         let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
         if wait == WAIT_OBJECT_0 {
             let mut bytes_transferred = 0u32;
-            if unsafe { GetOverlappedResult(dir_handle, &overlapped, &mut bytes_transferred, false) }
-                .is_ok()
+            if unsafe {
+                GetOverlappedResult(dir_handle, &overlapped, &mut bytes_transferred, false)
+            }
+            .is_ok()
             {
                 if bytes_transferred == 0 {
                     if let Ok(_guard) = arena.write() {
@@ -719,26 +713,24 @@ fn apply_watch_events(
             PreparedWatchEvent::RenamedOld { full } => {
                 pending_old = Some(full);
             }
-            PreparedWatchEvent::RenamedNew { full, is_dir } => {
-                match (pending_old.take(), is_dir) {
-                    (Some(old), Some(is_dir)) => {
-                        if guard.rename_by_path_changed(&old, &full, is_dir, volume_id) {
-                            changed = true;
-                        }
+            PreparedWatchEvent::RenamedNew { full, is_dir } => match (pending_old.take(), is_dir) {
+                (Some(old), Some(is_dir)) => {
+                    if guard.rename_by_path_changed(&old, &full, is_dir, volume_id) {
+                        changed = true;
                     }
-                    (Some(old), None) => {
-                        if guard.remove_by_path(&old) {
-                            changed = true;
-                        }
-                    }
-                    (None, Some(is_dir)) => {
-                        if guard.upsert_by_path(&full, is_dir, volume_id).is_some() {
-                            changed = true;
-                        }
-                    }
-                    (None, None) => {}
                 }
-            }
+                (Some(old), None) => {
+                    if guard.remove_by_path(&old) {
+                        changed = true;
+                    }
+                }
+                (None, Some(is_dir)) => {
+                    if guard.upsert_by_path(&full, is_dir, volume_id).is_some() {
+                        changed = true;
+                    }
+                }
+                (None, None) => {}
+            },
         }
     }
     if changed {
@@ -780,14 +772,12 @@ fn prepare_watch_events(
                 }
                 out.push(PreparedWatchEvent::Added { full, is_dir });
             }
-            a if a == FILE_ACTION_REMOVED.0
-                && !intermediate_excluded => {
-                    out.push(PreparedWatchEvent::Removed { full });
-                }
-            a if a == FILE_ACTION_RENAMED_OLD_NAME.0
-                && !intermediate_excluded => {
-                    out.push(PreparedWatchEvent::RenamedOld { full });
-                }
+            a if a == FILE_ACTION_REMOVED.0 && !intermediate_excluded => {
+                out.push(PreparedWatchEvent::Removed { full });
+            }
+            a if a == FILE_ACTION_RENAMED_OLD_NAME.0 && !intermediate_excluded => {
+                out.push(PreparedWatchEvent::RenamedOld { full });
+            }
             a if a == FILE_ACTION_RENAMED_NEW_NAME.0 => {
                 if intermediate_excluded {
                     out.push(PreparedWatchEvent::RenamedNew {
@@ -815,8 +805,7 @@ fn path_is_dir_and_attrs(path: &Path) -> (bool, Option<u32>) {
         use std::os::windows::fs::MetadataExt;
         if let Ok(metadata) = std::fs::symlink_metadata(path) {
             let attrs = metadata.file_attributes();
-            let is_dir = metadata.file_type().is_dir()
-                || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_dir = metadata.file_type().is_dir() || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             return (is_dir, Some(attrs));
         }
     }
@@ -829,10 +818,7 @@ fn entry_is_excluded(
     attrs: Option<u32>,
     extra_excludes: &[String],
 ) -> bool {
-    let name = full
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(full);
+    let name = full.rsplit(['\\', '/']).next().unwrap_or(full);
     let attrs = attrs.unwrap_or_else(|| {
         if is_dir && name.starts_with('.') {
             FILE_ATTRIBUTE_HIDDEN.0
@@ -889,7 +875,10 @@ pub fn parse_notify_buffer(buf: &[u8]) -> Vec<(u32, String)> {
 
 fn relative_path_has_skipped_dir(rel_path: &str, extra_excludes: &[String]) -> bool {
     let trailing_separator = rel_path.ends_with('\\');
-    let mut segments = rel_path.split('\\').filter(|seg| !seg.is_empty()).peekable();
+    let mut segments = rel_path
+        .split('\\')
+        .filter(|seg| !seg.is_empty())
+        .peekable();
     while let Some(seg) = segments.next() {
         if segments.peek().is_none() && !trailing_separator {
             break;
@@ -897,9 +886,7 @@ fn relative_path_has_skipped_dir(rel_path: &str, extra_excludes: &[String]) -> b
         if SKIP_DIR_NAMES
             .iter()
             .any(|skip| seg.eq_ignore_ascii_case(skip))
-            || extra_excludes
-                .iter()
-                .any(|ex| seg.eq_ignore_ascii_case(ex))
+            || extra_excludes.iter().any(|ex| seg.eq_ignore_ascii_case(ex))
             || seg.starts_with('.')
         {
             return true;

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_SPACE,
 };
@@ -327,8 +327,7 @@ impl Keybinds {
             if !fallback_norm.is_empty()
                 && let Some(owner) = used.iter().position(|u| u == &fallback_norm)
             {
-                let owner_fallback =
-                    format_keybind_display(&pairs[owner].1).unwrap_or_default();
+                let owner_fallback = format_keybind_display(&pairs[owner].1).unwrap_or_default();
                 let owner_fallback_norm = normalize_keybind(&owner_fallback);
                 let owner_fallback_free = !owner_fallback_norm.is_empty()
                     && !used
@@ -628,7 +627,11 @@ impl AppSettings {
         let mut normalized = self.clone();
         normalized.normalize();
         let json = serde_json::to_string(&normalized)?;
-        let legacy = if normalized.enable_live_currency_rates { "true" } else { "false" };
+        let legacy = if normalized.enable_live_currency_rates {
+            "true"
+        } else {
+            "false"
+        };
         let existing_json = storage.get_setting(SETTINGS_KEY)?;
         let existing_legacy = storage.get_setting(LEGACY_LIVE_CURRENCY_KEY)?;
         if existing_json.as_deref() != Some(json.as_str())
@@ -844,8 +847,10 @@ impl AppSettings {
         }
         self.keybinds.normalize();
         let mut seen = std::collections::HashSet::new();
-        self.favorites.retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
-        self.aliases.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
+        self.favorites
+            .retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
+        self.aliases
+            .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     }
 }
 
@@ -983,7 +988,10 @@ mod tests {
         let loaded = AppSettings::load(&storage);
         assert_eq!(loaded, settings);
         assert_eq!(
-            storage.get_setting(LEGACY_LIVE_CURRENCY_KEY).unwrap().as_deref(),
+            storage
+                .get_setting(LEGACY_LIVE_CURRENCY_KEY)
+                .unwrap()
+                .as_deref(),
             Some("false")
         );
     }
@@ -1000,20 +1008,23 @@ mod tests {
         );
         assert_eq!(
             parse_hotkey_preset("Ctrl+Shift+Space"),
-            Some(((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT).0, u32::from(VK_SPACE.0)))
+            Some((
+                (MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT).0,
+                u32::from(VK_SPACE.0)
+            ))
         );
         assert_eq!(
             parse_hotkey_preset("Ctrl+Alt+Space"),
-            Some(((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT).0, u32::from(VK_SPACE.0)))
+            Some((
+                (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT).0,
+                u32::from(VK_SPACE.0)
+            ))
         );
         assert_eq!(
             parse_hotkey_preset("Alt+Q"),
             Some(((MOD_ALT | MOD_NOREPEAT).0, u32::from(b'Q')))
         );
-        assert_eq!(
-            parse_hotkey_preset("F24"),
-            Some((MOD_NOREPEAT.0, 0x87))
-        );
+        assert_eq!(parse_hotkey_preset("F24"), Some((MOD_NOREPEAT.0, 0x87)));
         assert_eq!(parse_hotkey_preset(""), None);
         assert_eq!(parse_hotkey_preset("Space"), None);
         assert_eq!(parse_hotkey_preset("Alt+"), None);
@@ -1024,12 +1035,19 @@ mod tests {
     #[test]
     fn partial_json_deserializes_with_defaults_and_legacy_fallback() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.set_setting(LEGACY_LIVE_CURRENCY_KEY, "false").unwrap();
+        storage
+            .set_setting(LEGACY_LIVE_CURRENCY_KEY, "false")
+            .unwrap();
         let initial = AppSettings::load(&storage);
         assert!(!initial.enable_live_currency_rates);
         assert_eq!(initial.window_size, WindowSizePreset::Default);
 
-        storage.set_setting(SETTINGS_KEY, r#"{"theme_mode":"light","clipboard_max_items":3,"accent_preset":99}"#).unwrap();
+        storage
+            .set_setting(
+                SETTINGS_KEY,
+                r#"{"theme_mode":"light","clipboard_max_items":3,"accent_preset":99}"#,
+            )
+            .unwrap();
         let partial = AppSettings::load(&storage);
         assert_eq!(partial.theme_mode, ThemeMode::Light);
         assert_eq!(partial.clipboard_max_items, 10);
@@ -1043,13 +1061,25 @@ mod tests {
 
     #[test]
     fn keybinds_format_normalize_set_and_reset() {
-        assert_eq!(format_keybind_display("ctrl+shift+return").as_deref(), Some("Ctrl+Shift+Enter"));
-        assert_eq!(format_keybind_display("alt+return").as_deref(), Some("Alt+Enter"));
-        assert_eq!(format_keybind_display("shift+return").as_deref(), Some("Shift+Enter"));
+        assert_eq!(
+            format_keybind_display("ctrl+shift+return").as_deref(),
+            Some("Ctrl+Shift+Enter")
+        );
+        assert_eq!(
+            format_keybind_display("alt+return").as_deref(),
+            Some("Alt+Enter")
+        );
+        assert_eq!(
+            format_keybind_display("shift+return").as_deref(),
+            Some("Shift+Enter")
+        );
         assert_eq!(format_keybind_display("ctrl+,").as_deref(), Some("Ctrl+,"));
         assert_eq!(format_keybind_display("f4").as_deref(), Some("F4"));
         assert_eq!(format_keybind_display("tab").as_deref(), Some("Tab"));
-        assert_eq!(format_keybind_display("shift+tab").as_deref(), Some("Shift+Tab"));
+        assert_eq!(
+            format_keybind_display("shift+tab").as_deref(),
+            Some("Shift+Tab")
+        );
         assert_eq!(format_keybind_display("delete").as_deref(), Some("Del"));
         assert_eq!(format_keybind_display("insert").as_deref(), Some("Insert"));
         assert_eq!(format_keybind_display("a"), None);
@@ -1070,26 +1100,59 @@ mod tests {
     #[test]
     fn simple_mode_target_geometry_anchors_to_full_height() {
         let mut settings = AppSettings::default();
-        assert_eq!(settings.target_geometry(true, true, false, false), (920, 580, 580));
-        assert_eq!(settings.target_geometry(true, false, false, false), (920, 580, 580));
+        assert_eq!(
+            settings.target_geometry(true, true, false, false),
+            (920, 580, 580)
+        );
+        assert_eq!(
+            settings.target_geometry(true, false, false, false),
+            (920, 580, 580)
+        );
 
         settings.simple_mode = true;
         // Root empty -> collapsed bar anchored to full preset height
-        assert_eq!(settings.target_geometry(true, true, false, false), (720, 56, 580));
+        assert_eq!(
+            settings.target_geometry(true, true, false, false),
+            (720, 56, 580)
+        );
         // Root typing -> single-column list anchored to same full preset height
-        assert_eq!(settings.target_geometry(true, false, false, false), (720, 480, 580));
+        assert_eq!(
+            settings.target_geometry(true, false, false, false),
+            (720, 480, 580)
+        );
         // Settings, sub-modes, and AI panel expand to full preset size
-        assert_eq!(settings.target_geometry(true, true, true, false), (920, 580, 580));
-        assert_eq!(settings.target_geometry(false, true, false, false), (920, 580, 580));
-        assert_eq!(settings.target_geometry(true, false, false, true), (920, 580, 580));
+        assert_eq!(
+            settings.target_geometry(true, true, true, false),
+            (920, 580, 580)
+        );
+        assert_eq!(
+            settings.target_geometry(false, true, false, false),
+            (920, 580, 580)
+        );
+        assert_eq!(
+            settings.target_geometry(true, false, false, true),
+            (920, 580, 580)
+        );
 
         settings.window_size = WindowSizePreset::Compact;
-        assert_eq!(settings.target_geometry(true, true, false, false), (640, 56, 490));
-        assert_eq!(settings.target_geometry(true, false, false, false), (640, 440, 490));
+        assert_eq!(
+            settings.target_geometry(true, true, false, false),
+            (640, 56, 490)
+        );
+        assert_eq!(
+            settings.target_geometry(true, false, false, false),
+            (640, 440, 490)
+        );
 
         settings.window_size = WindowSizePreset::Large;
-        assert_eq!(settings.target_geometry(true, true, false, false), (820, 56, 640));
-        assert_eq!(settings.target_geometry(true, false, false, false), (820, 540, 640));
+        assert_eq!(
+            settings.target_geometry(true, true, false, false),
+            (820, 56, 640)
+        );
+        assert_eq!(
+            settings.target_geometry(true, false, false, false),
+            (820, 540, 640)
+        );
     }
 
     #[test]
@@ -1119,7 +1182,10 @@ mod tests {
         settings.save(&storage).unwrap();
         let loaded = AppSettings::load(&storage);
         assert!(!loaded.clipboard_bump_on_paste);
-        assert_eq!(loaded.clipboard_excluded_apps, vec!["KeePass.EXE", "1Password"]);
+        assert_eq!(
+            loaded.clipboard_excluded_apps,
+            vec!["KeePass.EXE", "1Password"]
+        );
     }
 
     #[test]
@@ -1181,11 +1247,18 @@ mod tests {
         ];
         let mut seen = std::collections::HashMap::new();
         for (name, chord) in all {
-            assert!(!chord.is_empty(), "default keybind {name} must not be empty");
+            assert!(
+                !chord.is_empty(),
+                "default keybind {name} must not be empty"
+            );
             let normalized = normalize_keybind(chord);
-            assert!(!normalized.is_empty(), "default keybind {name}={chord:?} is invalid");
-            let display = format_keybind_display(chord)
-                .unwrap_or_else(|| panic!("default keybind {name}={chord:?} failed display format"));
+            assert!(
+                !normalized.is_empty(),
+                "default keybind {name}={chord:?} is invalid"
+            );
+            let display = format_keybind_display(chord).unwrap_or_else(|| {
+                panic!("default keybind {name}={chord:?} failed display format")
+            });
             assert_eq!(
                 &display, chord,
                 "default keybind {name} should use canonical display form ({display})"
@@ -1198,8 +1271,11 @@ mod tests {
 
     #[test]
     fn window_size_presets_match_launcher_size_dimensions() {
-        for preset in [WindowSizePreset::Compact, WindowSizePreset::Default, WindowSizePreset::Large]
-        {
+        for preset in [
+            WindowSizePreset::Compact,
+            WindowSizePreset::Default,
+            WindowSizePreset::Large,
+        ] {
             assert_eq!(
                 preset.dimensions(),
                 preset.to_launcher_size().logical_dimensions(),
@@ -1253,10 +1329,23 @@ mod tests {
 
         // Preserves overflow favorites beyond the 5 visible dock slots.
         let mut overflow = AppSettings {
-            favorites: vec!["f1".into(), "f2".into(), "f3".into(), "f4".into(), "f5".into(), "f6".into()],
+            favorites: vec![
+                "f1".into(),
+                "f2".into(),
+                "f3".into(),
+                "f4".into(),
+                "f5".into(),
+                "f6".into(),
+            ],
             ..Default::default()
         };
-        let vis_overflow: Vec<String> = vec!["f1".into(), "f2".into(), "f3".into(), "f4".into(), "f5".into()];
+        let vis_overflow: Vec<String> = vec![
+            "f1".into(),
+            "f2".into(),
+            "f3".into(),
+            "f4".into(),
+            "f5".into(),
+        ];
         assert!(overflow.reorder_dock_favorites(&vis_overflow, 0, 2));
         assert_eq!(overflow.favorites, vec!["f2", "f3", "f1", "f4", "f5", "f6"]);
 

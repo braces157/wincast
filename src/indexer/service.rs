@@ -24,16 +24,16 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
-    SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_HANDLE,
+    SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
-use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
@@ -124,7 +124,11 @@ pub fn trigger_service_rebuild() -> bool {
 
 pub fn launch_elevated_service_action(install: bool) -> Result<()> {
     let exe = std::env::current_exe().context("resolve current executable path")?;
-    let flag = if install { "--install-ntfs-service" } else { "--uninstall-ntfs-service" };
+    let flag = if install {
+        "--install-ntfs-service"
+    } else {
+        "--uninstall-ntfs-service"
+    };
     let verb = to_wide_null("runas");
     let file = to_wide_null(&exe.to_string_lossy());
     let params = to_wide_null(flag);
@@ -184,9 +188,10 @@ pub fn install_and_start_service() -> Result<()> {
     }
 
     let svc_name = to_wide_null(NTFS_SERVICE_NAME);
-    let existing = unsafe { OpenServiceW(scm.raw(), PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) }
-        .ok()
-        .map(OwnedScHandle::new);
+    let existing =
+        unsafe { OpenServiceW(scm.raw(), PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) }
+            .ok()
+            .map(OwnedScHandle::new);
     if let Some(svc) = &existing {
         stop_service_and_wait(svc.raw());
     }
@@ -209,8 +214,13 @@ pub fn install_and_start_service() -> Result<()> {
                     SERVICE_WIN32_OWN_PROCESS,
                     SERVICE_AUTO_START,
                     SERVICE_ERROR_NORMAL,
-                    PCWSTR(bin_w.as_ptr()), PCWSTR::null(), None, PCWSTR::null(),
-                    PCWSTR::null(), PCWSTR::null(), PCWSTR(display.as_ptr()),
+                    PCWSTR(bin_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR(display.as_ptr()),
                 )
             }
             .context("ChangeServiceConfigW failed")?;
@@ -219,10 +229,19 @@ pub fn install_and_start_service() -> Result<()> {
         None => OwnedScHandle::new(
             unsafe {
                 CreateServiceW(
-                    scm.raw(), PCWSTR(svc_name.as_ptr()), PCWSTR(display.as_ptr()),
-                    SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL, PCWSTR(bin_w.as_ptr()), PCWSTR::null(), None,
-                    PCWSTR::null(), PCWSTR::null(), PCWSTR::null(),
+                    scm.raw(),
+                    PCWSTR(svc_name.as_ptr()),
+                    PCWSTR(display.as_ptr()),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
                 )
             }
             .context("CreateServiceW failed")?,
@@ -312,7 +331,12 @@ unsafe extern "system" fn service_ctrl_handler(
 ) -> u32 {
     if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
         if let Some(h) = SVC_STATUS_HANDLE.get() {
-            report_service_state(SERVICE_STATUS_HANDLE(*h as *mut c_void), SERVICE_STOP_PENDING, 0, 3000);
+            report_service_state(
+                SERVICE_STATUS_HANDLE(*h as *mut c_void),
+                SERVICE_STOP_PENDING,
+                0,
+                3000,
+            );
         }
         if let Some(flag) = SVC_STOP_FLAG.get() {
             flag.store(true, Ordering::SeqCst);
@@ -408,7 +432,10 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
         }
 
         let _ = unsafe { ResetEvent(connect_event) };
-        let mut overlapped = OVERLAPPED { hEvent: connect_event, ..Default::default() };
+        let mut overlapped = OVERLAPPED {
+            hEvent: connect_event,
+            ..Default::default()
+        };
         let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
             Ok(()) => true,
             Err(_) => match unsafe { GetLastError() } {
@@ -518,7 +545,11 @@ fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, shared: &ServiceShared) {
     };
     let resp = match cmd {
         CMD_STATUS => {
-            let count = shared.arena.read().map(|a| a.alive_count() as u64).unwrap_or(0);
+            let count = shared
+                .arena
+                .read()
+                .map(|a| a.alive_count() as u64)
+                .unwrap_or(0);
             let vols = shared.volumes.read().map(|v| v.clone()).unwrap_or_default();
             encode_status_response(shared.ready.load(Ordering::Relaxed), count, &vols)
         }
@@ -601,7 +632,10 @@ fn write_all_handle(handle: HANDLE, mut data: &[u8], ov_event: Option<HANDLE>) -
     while !data.is_empty() {
         let written = if let Some(ev) = ov_event {
             let _ = unsafe { ResetEvent(ev) };
-            let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+            let mut ov = OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            };
             let res = unsafe { WriteFile(handle, Some(data), None, Some(&mut ov)) };
             if res.is_err() && unsafe { GetLastError() } != ERROR_IO_PENDING {
                 res?;
@@ -626,7 +660,10 @@ fn read_exact_handle(handle: HANDLE, mut buf: &mut [u8], ov_event: Option<HANDLE
     while !buf.is_empty() {
         let read = if let Some(ev) = ov_event {
             let _ = unsafe { ResetEvent(ev) };
-            let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+            let mut ov = OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            };
             let res = unsafe { ReadFile(handle, Some(buf), None, Some(&mut ov)) };
             if res.is_err() && unsafe { GetLastError() } != ERROR_IO_PENDING {
                 res?;
@@ -666,8 +703,16 @@ pub fn decode_status_response(buf: &[u8]) -> Option<ServiceStatusInfo> {
     let ready = buf[1] != 0;
     let indexed_count = u64::from_le_bytes(buf[2..10].try_into().ok()?);
     let vol_len = buf[10] as usize;
-    let vols = buf.get(11..11 + vol_len)?.iter().map(|&b| b as char).collect();
-    Some(ServiceStatusInfo { ready, indexed_count, volumes: vols })
+    let vols = buf
+        .get(11..11 + vol_len)?
+        .iter()
+        .map(|&b| b as char)
+        .collect();
+    Some(ServiceStatusInfo {
+        ready,
+        indexed_count,
+        volumes: vols,
+    })
 }
 
 pub fn encode_search_request(query: &str, limit: u32) -> Vec<u8> {
@@ -686,7 +731,9 @@ pub fn decode_search_request(buf: &[u8]) -> Option<(String, u32)> {
     }
     let limit = u32::from_le_bytes(buf[1..5].try_into().ok()?);
     let q_len = u32::from_le_bytes(buf[5..9].try_into().ok()?) as usize;
-    let query = std::str::from_utf8(buf.get(9..9 + q_len)?).ok()?.to_string();
+    let query = std::str::from_utf8(buf.get(9..9 + q_len)?)
+        .ok()?
+        .to_string();
     Some((query, limit.clamp(1, 200)))
 }
 
@@ -725,13 +772,22 @@ pub fn decode_search_response(buf: &[u8]) -> Option<Vec<FileHit>> {
         let score = i64::from_le_bytes(buf[off + 1..off + 9].try_into().ok()?);
         let n_len = u16::from_le_bytes([buf[off + 9], buf[off + 10]]) as usize;
         off += 11;
-        let name = std::str::from_utf8(buf.get(off..off + n_len)?).ok()?.to_string();
+        let name = std::str::from_utf8(buf.get(off..off + n_len)?)
+            .ok()?
+            .to_string();
         off += n_len;
         let p_len = u16::from_le_bytes([*buf.get(off)?, *buf.get(off + 1)?]) as usize;
         off += 2;
-        let path = std::str::from_utf8(buf.get(off..off + p_len)?).ok()?.to_string();
+        let path = std::str::from_utf8(buf.get(off..off + p_len)?)
+            .ok()?
+            .to_string();
         off += p_len;
-        out.push(FileHit { name, path, is_dir, score });
+        out.push(FileHit {
+            name,
+            path,
+            is_dir,
+            score,
+        });
     }
     Some(out)
 }
@@ -749,14 +805,34 @@ mod tests {
     fn roundtrips_ipc_status_and_search_frames() {
         let st_bytes = encode_status_response(true, 412_500, &['C', 'D']);
         let st = decode_status_response(&st_bytes).unwrap();
-        assert_eq!(st, ServiceStatusInfo { ready: true, indexed_count: 412_500, volumes: vec!['C', 'D'] });
+        assert_eq!(
+            st,
+            ServiceStatusInfo {
+                ready: true,
+                indexed_count: 412_500,
+                volumes: vec!['C', 'D']
+            }
+        );
 
         let req = encode_search_request("ext:rs main", 50);
-        assert_eq!(decode_search_request(&req), Some(("ext:rs main".into(), 50)));
+        assert_eq!(
+            decode_search_request(&req),
+            Some(("ext:rs main".into(), 50))
+        );
 
         let hits = vec![
-            FileHit { name: "main.rs".into(), path: r"D:\wincast\src\main.rs".into(), is_dir: false, score: 42_000 },
-            FileHit { name: "src".into(), path: r"D:\wincast\src".into(), is_dir: true, score: 18_500 },
+            FileHit {
+                name: "main.rs".into(),
+                path: r"D:\wincast\src\main.rs".into(),
+                is_dir: false,
+                score: 42_000,
+            },
+            FileHit {
+                name: "src".into(),
+                path: r"D:\wincast\src".into(),
+                is_dir: true,
+                score: 18_500,
+            },
         ];
         let resp = encode_search_response(&hits);
         assert_eq!(decode_search_response(&resp), Some(hits));
@@ -790,13 +866,20 @@ mod tests {
                     PCWSTR(wide.as_ptr()),
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    2, 16 * 1024, 16 * 1024, 500, None,
+                    2,
+                    16 * 1024,
+                    16 * 1024,
+                    500,
+                    None,
                 )
             };
             ready_c.store(true, Ordering::SeqCst);
             for _ in 0..2 {
                 let _ = unsafe { ResetEvent(ev) };
-                let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+                let mut ov = OVERLAPPED {
+                    hEvent: ev,
+                    ..Default::default()
+                };
                 if unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) }.is_err()
                     && unsafe { GetLastError() } == ERROR_IO_PENDING
                 {
@@ -818,7 +901,8 @@ mod tests {
         let st = decode_status_response(&st_raw).unwrap();
         assert!(st.ready && st.indexed_count == 2 && st.volumes == vec!['D']);
 
-        let sr_raw = send_pipe_request_to(&pipe_name, &encode_search_request("needle", 10)).unwrap();
+        let sr_raw =
+            send_pipe_request_to(&pipe_name, &encode_search_request("needle", 10)).unwrap();
         let hits = decode_search_response(&sr_raw).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, r"D:\needle.rs");

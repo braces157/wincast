@@ -35,11 +35,9 @@ const CLSID_VIRTUAL_DESKTOP_MANAGER_INTERNAL: GUID =
 const IID_APPLICATION_VIEW_COLLECTION: GUID =
     GUID::from_u128(0x1841C6D7_4F9D_42C0_AF41_8747538F10E5);
 /// Windows 11 24H2 / 25H2 / 26H1+ (builds 26100+).
-const IID_VDM_INTERNAL_WIN11_24H2: GUID =
-    GUID::from_u128(0x53F5CA0B_158F_4124_900C_057158060B27);
+const IID_VDM_INTERNAL_WIN11_24H2: GUID = GUID::from_u128(0x53F5CA0B_158F_4124_900C_057158060B27);
 /// Windows 11 23H2 (builds 22631.3085+).
-const IID_VDM_INTERNAL_WIN11_23H2: GUID =
-    GUID::from_u128(0xA3175A2D_ED71_4169_B08F_52F5DFB04C59);
+const IID_VDM_INTERNAL_WIN11_23H2: GUID = GUID::from_u128(0xA3175A2D_ED71_4169_B08F_52F5DFB04C59);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopAction {
@@ -98,7 +96,9 @@ impl ComGuard {
         // SAFETY: `CoInitializeEx` safely initializes STA COM on the current thread or returns
         // `RPC_E_CHANGED_MODE` if another apartment is already active.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self { should_uninit: hr.is_ok() }
+        Self {
+            should_uninit: hr.is_ok(),
+        }
     }
 }
 
@@ -163,10 +163,17 @@ impl ComDesktopSession {
                 query_vdm(&sp, &IID_VDM_INTERNAL_WIN11_23H2).map(|p| (p, VdmLayout::Win11_23H2))
             })?;
 
-        let view_collection =
-            query_service_raw(&sp, &IID_APPLICATION_VIEW_COLLECTION, &IID_APPLICATION_VIEW_COLLECTION);
+        let view_collection = query_service_raw(
+            &sp,
+            &IID_APPLICATION_VIEW_COLLECTION,
+            &IID_APPLICATION_VIEW_COLLECTION,
+        );
 
-        Some(Self { vdm, layout, view_collection })
+        Some(Self {
+            vdm,
+            layout,
+            view_collection,
+        })
     }
 
     fn get_count(&self) -> Result<u32, HRESULT> {
@@ -198,7 +205,11 @@ impl ComDesktopSession {
                 std::mem::transmute(self.vdm.vtable_fn(5));
             f(self.vdm.as_ptr(), view.as_ptr(), &mut can_move)
         };
-        if hr.is_ok() { Ok(can_move != 0) } else { Err(hr) }
+        if hr.is_ok() {
+            Ok(can_move != 0)
+        } else {
+            Err(hr)
+        }
     }
 
     fn get_current_desktop(&self) -> Result<RawComPtr, HRESULT> {
@@ -299,11 +310,7 @@ fn query_vdm(sp: &IServiceProvider, iid: &GUID) -> Option<RawComPtr> {
     query_service_raw(sp, &CLSID_VIRTUAL_DESKTOP_MANAGER_INTERNAL, iid)
 }
 
-fn query_service_raw(
-    sp: &IServiceProvider,
-    service: &GUID,
-    iid: &GUID,
-) -> Option<RawComPtr> {
+fn query_service_raw(sp: &IServiceProvider, service: &GUID, iid: &GUID) -> Option<RawComPtr> {
     let sp_raw = sp.as_raw();
     let mut out: *mut c_void = std::ptr::null_mut();
     // SAFETY: `IServiceProvider::QueryService` is vtable slot 3.
@@ -317,7 +324,11 @@ fn query_service_raw(
         ) -> HRESULT = std::mem::transmute(*vtbl.add(3));
         f(sp_raw, service, iid, &mut out)
     };
-    if hr.is_ok() { RawComPtr::from_raw(out) } else { None }
+    if hr.is_ok() {
+        RawComPtr::from_raw(out)
+    } else {
+        None
+    }
 }
 
 pub fn apply_desktop_action(target_hwnd: isize, action: DesktopAction) -> Result<DesktopOutcome> {
@@ -336,8 +347,12 @@ fn apply_via_com(
     action: DesktopAction,
 ) -> Result<DesktopOutcome> {
     match action {
-        DesktopAction::NextDesktop => switch_adjacent(session, ADJACENT_RIGHT, "Already on the last desktop"),
-        DesktopAction::PrevDesktop => switch_adjacent(session, ADJACENT_LEFT, "Already on the first desktop"),
+        DesktopAction::NextDesktop => {
+            switch_adjacent(session, ADJACENT_RIGHT, "Already on the last desktop")
+        }
+        DesktopAction::PrevDesktop => {
+            switch_adjacent(session, ADJACENT_LEFT, "Already on the first desktop")
+        }
         DesktopAction::NewDesktop => {
             if let Ok(created) = session.create_desktop() {
                 return match session.switch_desktop(&created) {
@@ -394,12 +409,18 @@ fn apply_via_com(
                 Ok(apply_via_shortcut_fallback(action))
             }
         }
-        DesktopAction::MoveWindowNextDesktop => {
-            move_window_adjacent(session, target_hwnd, ADJACENT_RIGHT, "Already on the last desktop")
-        }
-        DesktopAction::MoveWindowPrevDesktop => {
-            move_window_adjacent(session, target_hwnd, ADJACENT_LEFT, "Already on the first desktop")
-        }
+        DesktopAction::MoveWindowNextDesktop => move_window_adjacent(
+            session,
+            target_hwnd,
+            ADJACENT_RIGHT,
+            "Already on the last desktop",
+        ),
+        DesktopAction::MoveWindowPrevDesktop => move_window_adjacent(
+            session,
+            target_hwnd,
+            ADJACENT_LEFT,
+            "Already on the first desktop",
+        ),
     }
 }
 
@@ -612,7 +633,11 @@ fn make_key_input(key: VIRTUAL_KEY, extended: bool, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() },
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
         },
     }
 }
@@ -650,22 +675,52 @@ mod tests {
 
     #[test]
     fn fallback_chord_maps_desktop_actions_correctly() {
-        assert_eq!(fallback_chord_key(DesktopAction::NextDesktop), Some((VK_RIGHT, true)));
-        assert_eq!(fallback_chord_key(DesktopAction::PrevDesktop), Some((VK_LEFT, true)));
-        assert_eq!(fallback_chord_key(DesktopAction::NewDesktop), Some((VK_D, false)));
-        assert_eq!(fallback_chord_key(DesktopAction::CloseDesktop), Some((VK_F4, false)));
-        assert_eq!(fallback_chord_key(DesktopAction::MoveWindowNextDesktop), None);
-        assert_eq!(fallback_chord_key(DesktopAction::MoveWindowPrevDesktop), None);
+        assert_eq!(
+            fallback_chord_key(DesktopAction::NextDesktop),
+            Some((VK_RIGHT, true))
+        );
+        assert_eq!(
+            fallback_chord_key(DesktopAction::PrevDesktop),
+            Some((VK_LEFT, true))
+        );
+        assert_eq!(
+            fallback_chord_key(DesktopAction::NewDesktop),
+            Some((VK_D, false))
+        );
+        assert_eq!(
+            fallback_chord_key(DesktopAction::CloseDesktop),
+            Some((VK_F4, false))
+        );
+        assert_eq!(
+            fallback_chord_key(DesktopAction::MoveWindowNextDesktop),
+            None
+        );
+        assert_eq!(
+            fallback_chord_key(DesktopAction::MoveWindowPrevDesktop),
+            None
+        );
     }
 
     #[test]
     fn shortcut_inputs_wrap_ctrl_win_and_release_in_reverse_order() {
         let seq = build_ctrl_win_shortcut_inputs(VK_RIGHT, true);
         let vks: Vec<VIRTUAL_KEY> = seq.iter().map(|i| unsafe { i.Anonymous.ki.wVk }).collect();
-        assert_eq!(vks, vec![VK_LCONTROL, VK_LWIN, VK_RIGHT, VK_RIGHT, VK_LWIN, VK_LCONTROL]);
+        assert_eq!(
+            vks,
+            vec![
+                VK_LCONTROL,
+                VK_LWIN,
+                VK_RIGHT,
+                VK_RIGHT,
+                VK_LWIN,
+                VK_LCONTROL
+            ]
+        );
 
-        let flags: Vec<KEYBD_EVENT_FLAGS> =
-            seq.iter().map(|i| unsafe { i.Anonymous.ki.dwFlags }).collect();
+        let flags: Vec<KEYBD_EVENT_FLAGS> = seq
+            .iter()
+            .map(|i| unsafe { i.Anonymous.ki.dwFlags })
+            .collect();
         assert!(!flags[0].contains(KEYEVENTF_KEYUP));
         assert!(flags[1].contains(KEYEVENTF_EXTENDEDKEY) && !flags[1].contains(KEYEVENTF_KEYUP));
         assert!(flags[2].contains(KEYEVENTF_EXTENDEDKEY) && !flags[2].contains(KEYEVENTF_KEYUP));

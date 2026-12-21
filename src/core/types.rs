@@ -48,7 +48,9 @@ impl ViewMode {
             Self::Quicklinks => "Search quicklinks...",
             Self::WindowManager => "Search open windows or layouts...",
             Self::KillProcess => "Filter running processes by name or PID...",
-            Self::SmartPaste => "Paste text to translate or clean (or leave empty for clipboard)...",
+            Self::SmartPaste => {
+                "Paste text to translate or clean (or leave empty for clipboard)..."
+            }
             Self::AiChat => "Ask AI anything...",
             Self::Settings => "",
             Self::Extension { .. } => "Search extension...",
@@ -115,8 +117,19 @@ impl FileFilter {
                     && matches!(
                         ext_lower,
                         Some(
-                            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt"
-                                | "md" | "rtf" | "odt" | "csv" | "epub"
+                            "pdf"
+                                | "doc"
+                                | "docx"
+                                | "xls"
+                                | "xlsx"
+                                | "ppt"
+                                | "pptx"
+                                | "txt"
+                                | "md"
+                                | "rtf"
+                                | "odt"
+                                | "csv"
+                                | "epub"
                         )
                     )
             }
@@ -125,8 +138,18 @@ impl FileFilter {
                     && matches!(
                         ext_lower,
                         Some(
-                            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico"
-                                | "tif" | "tiff" | "heic" | "avif"
+                            "png"
+                                | "jpg"
+                                | "jpeg"
+                                | "webp"
+                                | "gif"
+                                | "bmp"
+                                | "svg"
+                                | "ico"
+                                | "tif"
+                                | "tiff"
+                                | "heic"
+                                | "avif"
                         )
                     )
             }
@@ -135,10 +158,37 @@ impl FileFilter {
                     && matches!(
                         ext_lower,
                         Some(
-                            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c"
-                                | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt"
-                                | "sh" | "ps1" | "bat" | "cmd" | "toml" | "json" | "yaml" | "yml"
-                                | "xml" | "html" | "css" | "scss" | "sql" | "slint" | "lua"
+                            "rs" | "ts"
+                                | "tsx"
+                                | "js"
+                                | "jsx"
+                                | "py"
+                                | "go"
+                                | "java"
+                                | "c"
+                                | "cpp"
+                                | "h"
+                                | "hpp"
+                                | "cs"
+                                | "rb"
+                                | "php"
+                                | "swift"
+                                | "kt"
+                                | "sh"
+                                | "ps1"
+                                | "bat"
+                                | "cmd"
+                                | "toml"
+                                | "json"
+                                | "yaml"
+                                | "yml"
+                                | "xml"
+                                | "html"
+                                | "css"
+                                | "scss"
+                                | "sql"
+                                | "slint"
+                                | "lua"
                                 | "zig"
                         )
                     )
@@ -147,7 +197,18 @@ impl FileFilter {
                 !is_dir
                     && matches!(
                         ext_lower,
-                        Some("zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "iso")
+                        Some(
+                            "zip"
+                                | "7z"
+                                | "rar"
+                                | "tar"
+                                | "gz"
+                                | "bz2"
+                                | "xz"
+                                | "zst"
+                                | "tgz"
+                                | "iso"
+                        )
                     )
             }
         }
@@ -208,7 +269,10 @@ pub struct PreviewMetaRow {
 
 impl PreviewMetaRow {
     pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { label: label.into(), value: value.into() }
+        Self {
+            label: label.into(),
+            value: value.into(),
+        }
     }
 }
 
@@ -246,7 +310,11 @@ pub struct ActionItem {
 }
 
 impl ActionItem {
-    pub fn new(id: impl Into<String>, title: impl Into<String>, shortcut: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        shortcut: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             title: title.into(),

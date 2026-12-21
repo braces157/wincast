@@ -31,16 +31,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW,
-    DefWindowProcW,
-    DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG,
-    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
-    SetWindowsHookExW, SetWindowLongPtrW, TranslateMessage, UnhookWindowsHookEx, WINDOW_EX_STYLE,
-    WINDOW_STYLE,
-    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, WH_KEYBOARD_LL,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, MSGFLT_ALLOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -74,8 +72,7 @@ unsafe extern "system" {
 
 static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 
-const HOTKEY_MODIFIER_MASK: u32 =
-    MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
+const HOTKEY_MODIFIER_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
 const HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(120);
 // Unassigned VK used to cancel Windows Start menu activation on bare Win-up
 // without triggering application menu bars.
@@ -178,8 +175,8 @@ fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) 
     // Keep modifier state from the same low-level stream as the trigger key. Reading
     // GetAsyncKeyState here races the foreground thread and can report modifiers as
     // up while an elevated window such as Task Manager owns focus.
-    let alt_down = (flags & LLKHF_ALTDOWN.0) != 0
-        || modifier_is_down(held_vks, 0x12, VK_LMENU.0, VK_RMENU.0);
+    let alt_down =
+        (flags & LLKHF_ALTDOWN.0) != 0 || modifier_is_down(held_vks, 0x12, VK_LMENU.0, VK_RMENU.0);
     let ctrl_down = modifier_is_down(held_vks, 0x11, VK_LCONTROL.0, VK_RCONTROL.0);
     let shift_down = modifier_is_down(held_vks, 0x10, VK_LSHIFT.0, VK_RSHIFT.0);
     let win_down = modifier_is_down(held_vks, 0x5b, VK_LWIN.0, VK_RWIN.0);
@@ -416,7 +413,9 @@ fn sync_low_level_hotkey_bindings(bindings: &HashMap<i32, (u32, u32)>) {
 fn accept_native_hotkey(id: i32) -> bool {
     LOW_LEVEL_HOTKEY_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(state) = guard.as_mut() else { return true };
+        let Some(state) = guard.as_mut() else {
+            return true;
+        };
         let now = Instant::now();
         if state
             .last_delivery
@@ -439,11 +438,27 @@ pub fn clipboard_owner_hwnd() -> Option<HWND> {
 pub enum PlatformEvent {
     ToggleLauncher,
     ShowLauncher,
-    HotkeyTriggered { id: i32 },
+    HotkeyTriggered {
+        id: i32,
+    },
     HotkeyError(String),
-    ClipboardText { hash: String, text: String, source_app: Option<String> },
-    ClipboardImage { hash: String, png_bytes: Vec<u8>, width: u32, height: u32, source_app: Option<String> },
-    ClipboardFiles { hash: String, paths: Vec<PathBuf>, source_app: Option<String> },
+    ClipboardText {
+        hash: String,
+        text: String,
+        source_app: Option<String>,
+    },
+    ClipboardImage {
+        hash: String,
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        source_app: Option<String>,
+    },
+    ClipboardFiles {
+        hash: String,
+        paths: Vec<PathBuf>,
+        source_app: Option<String>,
+    },
     TrayOpen,
     TraySettings,
     TrayQuit,
@@ -452,9 +467,19 @@ pub enum PlatformEvent {
 
 #[derive(Debug, Clone)]
 pub enum LoopCommand {
-    RegisterHotkey { id: i32, modifiers: u32, vk: u32 },
-    UnregisterHotkey { id: i32 },
-    UpdateToggleHotkey { modifiers: u32, vk: u32, label: String },
+    RegisterHotkey {
+        id: i32,
+        modifiers: u32,
+        vk: u32,
+    },
+    UnregisterHotkey {
+        id: i32,
+    },
+    UpdateToggleHotkey {
+        modifiers: u32,
+        vk: u32,
+        label: String,
+    },
     SetClipboardPaused(bool),
     Shutdown,
 }
@@ -532,7 +557,12 @@ impl MessageLoopHandle {
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             let _ = unsafe {
-                PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_CMD, WPARAM(0), LPARAM(0))
+                PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_CMD,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
             };
         }
     }
@@ -542,20 +572,24 @@ impl MessageLoopHandle {
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             if let Ok(mut queue) = self.commands.lock()
-                && !queue
-                    .iter()
-                    .any(|cmd| matches!(cmd, LoopCommand::Shutdown))
-                {
-                    queue.push_back(LoopCommand::Shutdown);
-                }
+                && !queue.iter().any(|cmd| matches!(cmd, LoopCommand::Shutdown))
+            {
+                queue.push_back(LoopCommand::Shutdown);
+            }
             let _ = unsafe {
-                PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_CMD, WPARAM(0), LPARAM(0))
+                PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_CMD,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
             };
         }
         if let Ok(mut guard) = self.join.lock()
-            && let Some(join) = guard.take() {
-                let _ = join.join();
-            }
+            && let Some(join) = guard.take()
+        {
+            let _ = join.join();
+        }
     }
 }
 
@@ -585,7 +619,12 @@ pub fn signal_existing_instance(action: ExistingInstanceAction) -> bool {
         return false;
     }
     let Ok(hwnd) = (unsafe {
-        FindWindowExW(Some(HWND_MESSAGE), None, w!("WincastMessageWindow"), PCWSTR::null())
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("WincastMessageWindow"),
+            PCWSTR::null(),
+        )
     }) else {
         return false;
     };
@@ -614,7 +653,9 @@ impl ClipFormats {
     fn register() -> Self {
         unsafe {
             Self {
-                exclude_monitor: RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+                exclude_monitor: RegisterClipboardFormatW(w!(
+                    "ExcludeClipboardContentFromMonitorProcessing"
+                )),
                 viewer_ignore: RegisterClipboardFormatW(w!("ClipboardViewerIgnore")),
                 wincast_ignore: RegisterClipboardFormatW(w!("WincastIgnore")),
                 can_include_history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
@@ -649,9 +690,18 @@ impl LauncherMessages {
 }
 
 enum ClipboardImageJob {
-    Png { bytes: Vec<u8>, source_app: Option<String> },
-    DibV5 { bytes: Vec<u8>, source_app: Option<String> },
-    Dib { bytes: Vec<u8>, source_app: Option<String> },
+    Png {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
+    DibV5 {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
+    Dib {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
 }
 
 struct ImageEncodeQueue {
@@ -681,7 +731,10 @@ impl ImageEncoder {
         let join = std::thread::Builder::new()
             .name("wincast-clip-image".into())
             .spawn(move || run_image_encoder(thread_queue, on_event))?;
-        Ok(Self { queue, join: Some(join) })
+        Ok(Self {
+            queue,
+            join: Some(join),
+        })
     }
 
     fn submit(&self, job: ClipboardImageJob) {
@@ -752,10 +805,7 @@ fn run_image_encoder(
     }
 }
 
-fn image_job_is_current(
-    queue: &Arc<(Mutex<ImageEncodeQueue>, Condvar)>,
-    seq: u32,
-) -> bool {
+fn image_job_is_current(queue: &Arc<(Mutex<ImageEncodeQueue>, Condvar)>, seq: u32) -> bool {
     let (lock, _) = &**queue;
     let queue = lock.lock().unwrap_or_else(|e| e.into_inner());
     !queue.shutdown && queue.latest_seq == seq
@@ -940,7 +990,12 @@ fn run_loop(
         clipboard_retry_count: 0,
     });
     if unsafe {
-        RegisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID, HOT_KEY_MODIFIERS(default_mods), default_vk)
+        RegisterHotKey(
+            Some(hwnd),
+            DEFAULT_TOGGLE_HOTKEY_ID,
+            HOT_KEY_MODIFIERS(default_mods),
+            default_vk,
+        )
     }
     .is_ok()
     {
@@ -1041,11 +1096,13 @@ fn init_tray(on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>) -> Option<TrayI
             click_cb(PlatformEvent::TrayOpen);
         }
     }));
-    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| match event.id().as_ref() {
-        "open" => on_event(PlatformEvent::TrayOpen),
-        "settings" => on_event(PlatformEvent::TraySettings),
-        "quit" => on_event(PlatformEvent::TrayQuit),
-        _ => {}
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        match event.id().as_ref() {
+            "open" => on_event(PlatformEvent::TrayOpen),
+            "settings" => on_event(PlatformEvent::TraySettings),
+            "quit" => on_event(PlatformEvent::TrayQuit),
+            _ => {}
+        }
     })));
     TrayIconBuilder::new()
         .with_tooltip("Wincast")
@@ -1099,7 +1156,12 @@ unsafe extern "system" fn broadcast_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LoopState;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1128,7 +1190,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_CLIPBOARDUPDATE => {
                 if !state.clipboard_paused {
                     state.clipboard_retry_count = 0;
-                    unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
+                    unsafe {
+                        SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None)
+                    };
                 }
             }
             WM_TIMER => {
@@ -1150,24 +1214,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_APP_CMD => {
                 should_shutdown = handle_commands(hwnd, state);
             }
-            WM_DESTROY => {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
-                    let _ = RemoveClipboardFormatListener(hwnd);
-                    for &id in state.registered_hotkeys.keys() {
-                        let _ = UnregisterHotKey(Some(hwnd), id);
-                    }
-                    state.registered_hotkeys.clear();
-                    state.hwnd_slot.store(0, Ordering::SeqCst);
-                    state.closed.store(true, Ordering::SeqCst);
-                    MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
-                    if let Some(bh) = state.broadcast_hwnd.take() {
-                        SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
-                        let _ = DestroyWindow(bh);
-                    }
-                    PostQuitMessage(0);
+            WM_DESTROY => unsafe {
+                let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
+                let _ = RemoveClipboardFormatListener(hwnd);
+                for &id in state.registered_hotkeys.keys() {
+                    let _ = UnregisterHotKey(Some(hwnd), id);
                 }
-            }
+                state.registered_hotkeys.clear();
+                state.hwnd_slot.store(0, Ordering::SeqCst);
+                state.closed.store(true, Ordering::SeqCst);
+                MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
+                if let Some(bh) = state.broadcast_hwnd.take() {
+                    SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(bh);
+                }
+                PostQuitMessage(0);
+            },
             _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
@@ -1231,7 +1293,11 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                 let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
                 state.registered_hotkeys.remove(&id);
             }
-            LoopCommand::UpdateToggleHotkey { modifiers, vk, label } => {
+            LoopCommand::UpdateToggleHotkey {
+                modifiers,
+                vk,
+                label,
+            } => {
                 let mods = modifiers | MOD_NOREPEAT.0;
                 if state.current_toggle_hotkey.0 == mods
                     && state.current_toggle_hotkey.1 == vk
@@ -1249,7 +1315,12 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                     .is_some();
                 let _ = unsafe { UnregisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID) };
                 if unsafe {
-                    RegisterHotKey(Some(hwnd), DEFAULT_TOGGLE_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk)
+                    RegisterHotKey(
+                        Some(hwnd),
+                        DEFAULT_TOGGLE_HOTKEY_ID,
+                        HOT_KEY_MODIFIERS(mods),
+                        vk,
+                    )
                 }
                 .is_ok()
                 {
@@ -1299,11 +1370,26 @@ enum ClipboardReadError {
 }
 
 enum RawClipboardData {
-    Files { bytes: Vec<u8>, source_app: Option<String> },
-    Utf16Text { bytes: Vec<u8>, source_app: Option<String> },
-    Png { bytes: Vec<u8>, source_app: Option<String> },
-    DibV5 { bytes: Vec<u8>, source_app: Option<String> },
-    Dib { bytes: Vec<u8>, source_app: Option<String> },
+    Files {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
+    Utf16Text {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
+    Png {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
+    DibV5 {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
+    Dib {
+        bytes: Vec<u8>,
+        source_app: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1440,10 +1526,11 @@ fn snapshot_clipboard(
         has_dib,
         peeked_str.as_deref(),
     ) {
-        Some(ClipboardFormatChoice::Files) => Ok(
-            read_clipboard_bytes(CF_HDROP.0 as u32, MAX_CLIPBOARD_FILES_BYTES)
-                .map(|bytes| RawClipboardData::Files { bytes, source_app }),
-        ),
+        Some(ClipboardFormatChoice::Files) => Ok(read_clipboard_bytes(
+            CF_HDROP.0 as u32,
+            MAX_CLIPBOARD_FILES_BYTES,
+        )
+        .map(|bytes| RawClipboardData::Files { bytes, source_app })),
         Some(ClipboardFormatChoice::Text) => {
             if let Some(bytes) = peeked_raw
                 .or_else(|| read_clipboard_bytes(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES))
@@ -1457,10 +1544,10 @@ fn snapshot_clipboard(
             }
             Ok(None)
         }
-        Some(ClipboardFormatChoice::Png) => Ok(
-            read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES)
-                .map(|bytes| RawClipboardData::Png { bytes, source_app }),
-        ),
+        Some(ClipboardFormatChoice::Png) => {
+            Ok(read_clipboard_bytes(fmts.png, MAX_CLIPBOARD_IMAGE_BYTES)
+                .map(|bytes| RawClipboardData::Png { bytes, source_app }))
+        }
         Some(ClipboardFormatChoice::DibV5) => {
             if let Some(bytes) = read_clipboard_bytes(CF_DIBV5.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
             {
@@ -1474,10 +1561,11 @@ fn snapshot_clipboard(
             }
             Ok(None)
         }
-        Some(ClipboardFormatChoice::Dib) => Ok(
-            read_clipboard_bytes(CF_DIB.0 as u32, MAX_CLIPBOARD_IMAGE_BYTES)
-                .map(|bytes| RawClipboardData::Dib { bytes, source_app }),
-        ),
+        Some(ClipboardFormatChoice::Dib) => Ok(read_clipboard_bytes(
+            CF_DIB.0 as u32,
+            MAX_CLIPBOARD_IMAGE_BYTES,
+        )
+        .map(|bytes| RawClipboardData::Dib { bytes, source_app })),
         None => Ok(None),
     }
 }
@@ -1511,7 +1599,9 @@ fn dispatch_clipboard_data(
 }
 
 fn resolve_clipboard_source_app() -> Option<String> {
-    let owner = unsafe { GetClipboardOwner() }.ok().filter(|h| !h.0.is_null());
+    let owner = unsafe { GetClipboardOwner() }
+        .ok()
+        .filter(|h| !h.0.is_null());
     if let Some(app) = owner.and_then(window_process_stem) {
         return Some(app);
     }
@@ -1532,12 +1622,20 @@ fn window_process_stem(hwnd: HWND) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     let res = unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
     };
     let _ = unsafe { CloseHandle(handle) };
     res.ok()?;
     let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-    let stem = Path::new(&exe_path).file_stem()?.to_string_lossy().into_owned();
+    let stem = Path::new(&exe_path)
+        .file_stem()?
+        .to_string_lossy()
+        .into_owned();
     (!stem.is_empty()).then_some(stem)
 }
 
@@ -1558,7 +1656,11 @@ fn decode_utf16_clipboard_text(raw: &[u8], source_app: Option<String>) -> Option
         return None;
     }
     let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-    Some(PlatformEvent::ClipboardText { hash, text, source_app })
+    Some(PlatformEvent::ClipboardText {
+        hash,
+        text,
+        source_app,
+    })
 }
 
 fn parse_dropfiles_payload(raw: &[u8]) -> Vec<PathBuf> {
@@ -1616,24 +1718,15 @@ fn decode_ansi_path(part: &[u8]) -> Option<String> {
     }
     let len = i32::try_from(part.len()).ok()?;
     // SAFETY: `part` is a valid byte slice and `MultiByteToWideChar` only reads `len` bytes.
-    let needed = unsafe {
-        MultiByteToWideChar(CP_ACP, 0, part.as_ptr(), len, std::ptr::null_mut(), 0)
-    };
+    let needed =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, part.as_ptr(), len, std::ptr::null_mut(), 0) };
     if needed <= 0 {
         return None;
     }
     let mut wide = vec![0u16; needed as usize];
     // SAFETY: `wide` has room for the required UTF-16 code units returned by the sizing call.
-    let written = unsafe {
-        MultiByteToWideChar(
-            CP_ACP,
-            0,
-            part.as_ptr(),
-            len,
-            wide.as_mut_ptr(),
-            needed,
-        )
-    };
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, part.as_ptr(), len, wide.as_mut_ptr(), needed) };
     if written <= 0 {
         return None;
     }
@@ -1660,18 +1753,25 @@ fn decode_dropfiles_clipboard(raw: &[u8], source_app: Option<String>) -> Option<
         return None;
     }
     let hash = hash_file_paths(&paths);
-    Some(PlatformEvent::ClipboardFiles { hash, paths, source_app })
+    Some(PlatformEvent::ClipboardFiles {
+        hash,
+        paths,
+        source_app,
+    })
 }
 
 fn should_ignore_clipboard(fmts: &ClipFormats) -> bool {
-    [fmts.exclude_monitor, fmts.viewer_ignore, fmts.wincast_ignore]
-        .iter()
-        .any(|&f| f != 0 && is_format_present(f))
+    [
+        fmts.exclude_monitor,
+        fmts.viewer_ignore,
+        fmts.wincast_ignore,
+    ]
+    .iter()
+    .any(|&f| f != 0 && is_format_present(f))
         || (fmts.can_include_history != 0
             && is_format_present(fmts.can_include_history)
-            && read_clipboard_bytes(fmts.can_include_history, 16).is_some_and(|b| {
-                b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0
-            }))
+            && read_clipboard_bytes(fmts.can_include_history, 16)
+                .is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0))
 }
 
 fn is_format_present(fmt: u32) -> bool {
@@ -1708,8 +1808,14 @@ mod tests {
         let messages = LauncherMessages::register();
         let show = unsafe { RegisterWindowMessageW(w!("Wincast_Show")) };
         let toggle = unsafe { RegisterWindowMessageW(w!("Wincast_Toggle")) };
-        assert!(matches!(messages.event(show), Some(PlatformEvent::ShowLauncher)));
-        assert!(matches!(messages.event(toggle), Some(PlatformEvent::ToggleLauncher)));
+        assert!(matches!(
+            messages.event(show),
+            Some(PlatformEvent::ShowLauncher)
+        ));
+        assert!(matches!(
+            messages.event(toggle),
+            Some(PlatformEvent::ToggleLauncher)
+        ));
         assert!(messages.event(WM_HOTKEY).is_none());
         assert!(LauncherMessages { show: 0, toggle: 0 }.event(0).is_none());
     }
@@ -1769,13 +1875,17 @@ mod tests {
         assert!(!state.held_vks.contains(&lwin));
 
         // Rapid second tap inside dedup window still masks Start menu, suppresses duplicate delivery.
-        state.last_delivery.insert(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
+        state
+            .last_delivery
+            .insert(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
         assert_eq!(
             state.process_key_event(rwin, 0, 0, true, t0 + Duration::from_millis(120), |_| false),
             HookAction::Pass
         );
         assert_eq!(
-            state.process_key_event(rwin, 0, 0, false, t0 + Duration::from_millis(150), |_| false),
+            state.process_key_event(rwin, 0, 0, false, t0 + Duration::from_millis(150), |_| {
+                false
+            }),
             HookAction::BareWinTap {
                 hwnd,
                 vk: rwin,
@@ -1785,10 +1895,22 @@ mod tests {
 
         // Win+H chord: Win down passes, H down/up interrupts, Win up passes.
         let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t1, |_| false), HookAction::Pass);
-        assert_eq!(state.process_key_event(key_h, 0, 0, true, t1, |_| true), HookAction::Pass);
-        assert_eq!(state.process_key_event(key_h, 0, 0, false, t1, |_| true), HookAction::Pass);
-        assert_eq!(state.process_key_event(lwin, 0, 0, false, t1, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t1, |_| false),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(key_h, 0, 0, true, t1, |_| true),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(key_h, 0, 0, false, t1, |_| true),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t1, |_| false),
+            HookAction::Pass
+        );
     }
 
     #[test]
@@ -1806,7 +1928,10 @@ mod tests {
         let lctrl = u32::from(VK_LCONTROL.0);
 
         // Own tagged injected events do not disturb an active tap.
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t0, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t0, |_| false),
+            HookAction::Pass
+        );
         assert_eq!(
             state.process_key_event(
                 u32::from(WIN_START_MASK_VK),
@@ -1829,16 +1954,25 @@ mod tests {
 
         // Foreign injected event (e.g. MotionWM StartMask::Chord above Wincast) interrupts tap.
         let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t1, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t1, |_| false),
+            HookAction::Pass
+        );
         assert_eq!(
             state.process_key_event(0xE8, LLKHF_INJECTED.0, 0x4D57_4D4B, true, t1, |_| false),
             HookAction::Pass
         );
-        assert_eq!(state.process_key_event(lwin, 0, 0, false, t1, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t1, |_| false),
+            HookAction::Pass
+        );
 
         // Foreign injected Win-up (e.g. MotionWM StartMask::Release above Wincast) clears held LWin.
         let t2 = t0 + Duration::from_secs(2);
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t2, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t2, |_| false),
+            HookAction::Pass
+        );
         assert_eq!(
             state.process_key_event(lwin, LLKHF_INJECTED.0, 0x4D57_5755, false, t2, |_| false),
             HookAction::Pass
@@ -1849,19 +1983,26 @@ mod tests {
         // Non-matching foreign injected Win-up (RWin up while LWin is down) interrupts LWin tap.
         let rwin = u32::from(VK_RWIN.0);
         let t2b = t0 + Duration::from_millis(2500);
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t2b, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t2b, |_| false),
+            HookAction::Pass
+        );
         assert_eq!(
             state.process_key_event(rwin, LLKHF_INJECTED.0, 0x1234, false, t2b, |_| false),
             HookAction::Pass
         );
-        assert_eq!(state.process_key_event(lwin, 0, 0, false, t2b, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t2b, |_| false),
+            HookAction::Pass
+        );
 
         // Foreign injected key-downs still match fallback hotkeys without creating a Win-tap candidate.
         let alt = u32::from(VK_LMENU.0);
         let space = u32::from(VK_SPACE.0);
-        state
-            .bindings
-            .insert(DEFAULT_TOGGLE_HOTKEY_ID, ((MOD_ALT | MOD_NOREPEAT).0, space));
+        state.bindings.insert(
+            DEFAULT_TOGGLE_HOTKEY_ID,
+            ((MOD_ALT | MOD_NOREPEAT).0, space),
+        );
         let t2c = t0 + Duration::from_millis(2800);
         assert_eq!(
             state.process_key_event(alt, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
@@ -1906,13 +2047,22 @@ mod tests {
         // Holding another physical modifier blocks bare Win tap; stale keys (not physically down) are pruned.
         let t3 = t0 + Duration::from_secs(3);
         state.held_vks.insert(lctrl);
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t3, |vk| vk == lctrl), HookAction::Pass);
-        assert_eq!(state.process_key_event(lwin, 0, 0, false, t3, |vk| vk == lctrl), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t3, |vk| vk == lctrl),
+            HookAction::Pass
+        );
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, false, t3, |vk| vk == lctrl),
+            HookAction::Pass
+        );
         assert!(state.held_vks.contains(&lctrl));
 
         // Missed key-up (e.g. after Win+L): stale key is pruned on next Win-down so bare tap works.
         let t4 = t0 + Duration::from_secs(4);
-        assert_eq!(state.process_key_event(lwin, 0, 0, true, t4, |_| false), HookAction::Pass);
+        assert_eq!(
+            state.process_key_event(lwin, 0, 0, true, t4, |_| false),
+            HookAction::Pass
+        );
         assert!(!state.held_vks.contains(&lctrl));
         assert_eq!(
             state.process_key_event(lwin, 0, 0, false, t4, |_| false),
@@ -1955,7 +2105,9 @@ mod tests {
         ));
         assert!(matches!(
             event_for_native_hotkey(WIN_TAP_HOTKEY_ID),
-            PlatformEvent::HotkeyTriggered { id: WIN_TAP_HOTKEY_ID }
+            PlatformEvent::HotkeyTriggered {
+                id: WIN_TAP_HOTKEY_ID
+            }
         ));
         assert!(matches!(
             event_for_fallback_hotkey(DEFAULT_TOGGLE_HOTKEY_ID),
@@ -2063,7 +2215,10 @@ mod tests {
             choose_clipboard_format(false, false, false, false, true, None),
             Some(ClipboardFormatChoice::Dib)
         );
-        assert_eq!(choose_clipboard_format(false, false, false, false, false, None), None);
+        assert_eq!(
+            choose_clipboard_format(false, false, false, false, false, None),
+            None
+        );
     }
 
     #[test]
@@ -2071,7 +2226,9 @@ mod tests {
         let wide: Vec<u16> = "hello\0ignored".encode_utf16().collect();
         let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
         match decode_utf16_clipboard_text(&bytes, Some("Code".into())) {
-            Some(PlatformEvent::ClipboardText { text, source_app, .. }) => {
+            Some(PlatformEvent::ClipboardText {
+                text, source_app, ..
+            }) => {
                 assert_eq!(text, "hello");
                 assert_eq!(source_app.as_deref(), Some("Code"));
             }
@@ -2101,7 +2258,11 @@ mod tests {
             wide_raw.extend_from_slice(&unit.to_le_bytes());
         }
         match decode_dropfiles_clipboard(&wide_raw, Some("explorer".into())) {
-            Some(PlatformEvent::ClipboardFiles { hash, paths, source_app }) => {
+            Some(PlatformEvent::ClipboardFiles {
+                hash,
+                paths,
+                source_app,
+            }) => {
                 assert!(!hash.is_empty());
                 assert_eq!(
                     paths,
@@ -2115,7 +2276,10 @@ mod tests {
         let mut ansi_raw = vec![0u8; hdr_len];
         ansi_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
         ansi_raw.extend_from_slice(b"C:\\one.txt\0\0");
-        assert_eq!(parse_dropfiles_payload(&ansi_raw), vec![PathBuf::from(r"C:\one.txt")]);
+        assert_eq!(
+            parse_dropfiles_payload(&ansi_raw),
+            vec![PathBuf::from(r"C:\one.txt")]
+        );
 
         let mut empty_raw = vec![0u8; hdr_len];
         empty_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());

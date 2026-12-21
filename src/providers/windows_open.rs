@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -89,7 +89,10 @@ impl OpenWindowsProvider {
     }
 
     pub fn enumerate(&self) -> Vec<OpenWindowInfo> {
-        self.window_entries().iter().map(WindowEntry::to_info).collect()
+        self.window_entries()
+            .iter()
+            .map(WindowEntry::to_info)
+            .collect()
     }
 
     fn window_entries(&self) -> Vec<WindowEntry> {
@@ -100,8 +103,7 @@ impl OpenWindowsProvider {
             return entries.clone();
         }
 
-        let entries =
-            enumerate_visible_windows(self.launcher_hwnd.load(Ordering::Relaxed));
+        let entries = enumerate_visible_windows(self.launcher_hwnd.load(Ordering::Relaxed));
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some((Instant::now(), entries.clone()));
         }
@@ -197,12 +199,8 @@ impl Provider for OpenWindowsProvider {
 
         match action_id {
             "" | "focus" => {
-                if let Err(reason) =
-                    verify_window_identity(hwnd, pid, expected_creation_time)
-                {
-                    return Ok(ExecOutcome::Toast(format!(
-                        "Cannot focus window: {reason}"
-                    )));
+                if let Err(reason) = verify_window_identity(hwnd, pid, expected_creation_time) {
+                    return Ok(ExecOutcome::Toast(format!("Cannot focus window: {reason}")));
                 }
                 if focus_window_robust(hwnd, pid) {
                     self.invalidate_cache();
@@ -214,12 +212,8 @@ impl Provider for OpenWindowsProvider {
                 }
             }
             "close" => {
-                if let Err(reason) =
-                    verify_window_identity(hwnd, pid, expected_creation_time)
-                {
-                    return Ok(ExecOutcome::Toast(format!(
-                        "Cannot close window: {reason}"
-                    )));
+                if let Err(reason) = verify_window_identity(hwnd, pid, expected_creation_time) {
+                    return Ok(ExecOutcome::Toast(format!("Cannot close window: {reason}")));
                 }
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -229,17 +223,12 @@ impl Provider for OpenWindowsProvider {
                 Ok(ExecOutcome::RefreshResults)
             }
             "quit_app" => {
-                if let Err(reason) =
-                    verify_window_identity(hwnd, pid, expected_creation_time)
-                {
-                    return Ok(ExecOutcome::Toast(format!(
-                        "Cannot quit app: {reason}"
-                    )));
+                if let Err(reason) = verify_window_identity(hwnd, pid, expected_creation_time) {
+                    return Ok(ExecOutcome::Toast(format!("Cannot quit app: {reason}")));
                 }
                 let Some(expected_ct) = expected_creation_time else {
                     return Ok(ExecOutcome::Toast(
-                        "Cannot quit app: process identity unavailable; refresh window list"
-                            .into(),
+                        "Cannot quit app: process identity unavailable; refresh window list".into(),
                     ));
                 };
                 let Some(target_exe) = query_verified_process_image(pid, expected_ct) else {
@@ -247,13 +236,10 @@ impl Provider for OpenWindowsProvider {
                         "Cannot quit app: process identity changed; refresh window list".into(),
                     ));
                 };
-                let all = enumerate_visible_windows(
-                    self.launcher_hwnd.load(Ordering::Relaxed),
-                );
+                let all = enumerate_visible_windows(self.launcher_hwnd.load(Ordering::Relaxed));
                 let mut closed_hwnds = Vec::new();
                 for w in all {
-                    let same_pid =
-                        w.pid == pid && w.creation_time == expected_creation_time;
+                    let same_pid = w.pid == pid && w.creation_time == expected_creation_time;
                     let same_exe = w
                         .exe_path
                         .as_deref()
@@ -271,12 +257,8 @@ impl Provider for OpenWindowsProvider {
                     }
                 }
                 if closed_hwnds.is_empty() {
-                    if let Err(reason) =
-                        verify_window_identity(hwnd, pid, expected_creation_time)
-                    {
-                        return Ok(ExecOutcome::Toast(format!(
-                            "Cannot quit app: {reason}"
-                        )));
+                    if let Err(reason) = verify_window_identity(hwnd, pid, expected_creation_time) {
+                        return Ok(ExecOutcome::Toast(format!("Cannot quit app: {reason}")));
                     }
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -322,10 +304,8 @@ impl Provider for OpenWindowsProvider {
                             ));
                         }
                         let mut is_critical = BOOL(0);
-                        let critical_ok = unsafe {
-                            IsProcessCritical(h, &mut is_critical as *mut BOOL)
-                        }
-                        .is_ok();
+                        let critical_ok =
+                            unsafe { IsProcessCritical(h, &mut is_critical as *mut BOOL) }.is_ok();
                         if !critical_ok || is_critical.as_bool() {
                             unsafe {
                                 let _ = CloseHandle(h);
@@ -387,7 +367,11 @@ fn focus_window_robust(hwnd: HWND, pid: u32) -> bool {
             return true;
         }
         let fg = GetForegroundWindow();
-        let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
         let cur_tid = GetCurrentThreadId();
         let target_tid = GetWindowThreadProcessId(hwnd, None);
         let attached_fg =
@@ -411,9 +395,9 @@ fn focus_window_robust(hwnd: HWND, pid: u32) -> bool {
 fn wait_for_windows_closed(hwnds: &[HWND], timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        let all_gone = hwnds.iter().all(|&h| unsafe {
-            !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool()
-        });
+        let all_gone = hwnds
+            .iter()
+            .all(|&h| unsafe { !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() });
         if all_gone {
             return;
         }
@@ -571,7 +555,10 @@ fn enumerate_visible_windows(skip_hwnd: isize) -> Vec<WindowEntry> {
         creation_cache: HashMap::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut EnumState as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut state as *mut EnumState as isize),
+        );
     }
     state.out
 }
@@ -669,8 +656,7 @@ fn is_critical_process_path(path: &str) -> bool {
     if is_critical_process(name) {
         return true;
     }
-    !name.to_ascii_lowercase().ends_with(".exe")
-        && is_critical_process(&format!("{name}.exe"))
+    !name.to_ascii_lowercase().ends_with(".exe") && is_critical_process(&format!("{name}.exe"))
 }
 
 #[cfg(test)]
@@ -684,9 +670,6 @@ mod tests {
             parse_window_item_id("win:42:7:1234").unwrap(),
             (42, 7, Some(1234))
         );
-        assert_eq!(
-            parse_window_item_id("win:42:7:0").unwrap(),
-            (42, 7, None)
-        );
+        assert_eq!(parse_window_item_id("win:42:7:0").unwrap(), (42, 7, None));
     }
 }

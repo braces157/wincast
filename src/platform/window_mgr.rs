@@ -52,7 +52,12 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     pub fn width(self) -> i32 {
@@ -186,7 +191,11 @@ pub fn move_window_to_monitor(target_hwnd: isize, target_monitor: isize) -> Resu
     let desired = if was_maximized {
         dst_work
     } else {
-        transfer_rect_to_monitor(query_visible_rect(hwnd).unwrap_or(src_work), src_work, dst_work)
+        transfer_rect_to_monitor(
+            query_visible_rect(hwnd).unwrap_or(src_work),
+            src_work,
+            dst_work,
+        )
     };
 
     if let Err(err) = position_visible_rect(hwnd, desired, insets, !was_maximized) {
@@ -225,7 +234,10 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
             if monitors.len() <= 1 {
                 return Ok(SnapOutcome::Snapped);
             }
-            let idx = monitors.iter().position(|(h, _)| h.0 == current_mon.0).unwrap_or(0);
+            let idx = monitors
+                .iter()
+                .position(|(h, _)| h.0 == current_mon.0)
+                .unwrap_or(0);
             let next = if action == SnapAction::NextMonitor {
                 (idx + 1) % monitors.len()
             } else {
@@ -246,7 +258,11 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
     let desired = match action {
         SnapAction::NextMonitor | SnapAction::PrevMonitor if !was_maximized => {
             let src_work = monitor_work_rect(current_mon);
-            transfer_rect_to_monitor(query_visible_rect(hwnd).unwrap_or(src_work), src_work, target_work)
+            transfer_rect_to_monitor(
+                query_visible_rect(hwnd).unwrap_or(src_work),
+                src_work,
+                target_work,
+            )
         }
         _ => compute_snap_rect(target_work, action),
     };
@@ -268,8 +284,16 @@ pub fn apply_snap(target_hwnd: isize, action: SnapAction) -> Result<SnapOutcome>
 fn transfer_rect_to_monitor(win: Rect, src: Rect, dst: Rect) -> Rect {
     let w = win.width().min(dst.width()).max(200);
     let h = win.height().min(dst.height()).max(150);
-    let rel_x = if src.width() > 0 { (win.left - src.left) as f64 / src.width() as f64 } else { 0.1 };
-    let rel_y = if src.height() > 0 { (win.top - src.top) as f64 / src.height() as f64 } else { 0.1 };
+    let rel_x = if src.width() > 0 {
+        (win.left - src.left) as f64 / src.width() as f64
+    } else {
+        0.1
+    };
+    let rel_y = if src.height() > 0 {
+        (win.top - src.top) as f64 / src.height() as f64
+    } else {
+        0.1
+    };
     let left = (dst.left + (rel_x * dst.width() as f64).round() as i32)
         .clamp(dst.left, (dst.right - w).max(dst.left));
     let top = (dst.top + (rel_y * dst.height() as f64).round() as i32)
@@ -318,7 +342,10 @@ fn query_visible_rect(hwnd: HWND) -> Option<Rect> {
 }
 
 fn monitor_work_rect(hmon: HMONITOR) -> Rect {
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
         let r = info.rcWork;
         Rect::new(r.left, r.top, r.right, r.bottom)
@@ -354,19 +381,46 @@ mod tests {
 
     #[test]
     fn halves_cover_work_area() {
-        assert_eq!(compute_snap_rect(WORK, SnapAction::LeftHalf), Rect::new(0, 0, 960, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::RightHalf), Rect::new(960, 0, 1920, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::TopHalf), Rect::new(0, 0, 1920, 520));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::BottomHalf), Rect::new(0, 520, 1920, 1040));
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::LeftHalf),
+            Rect::new(0, 0, 960, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::RightHalf),
+            Rect::new(960, 0, 1920, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::TopHalf),
+            Rect::new(0, 0, 1920, 520)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::BottomHalf),
+            Rect::new(0, 520, 1920, 1040)
+        );
     }
 
     #[test]
     fn thirds_and_two_thirds() {
-        assert_eq!(compute_snap_rect(WORK, SnapAction::FirstThird), Rect::new(0, 0, 640, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::CenterThird), Rect::new(640, 0, 1280, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::LastThird), Rect::new(1280, 0, 1920, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::FirstTwoThirds), Rect::new(0, 0, 1280, 1040));
-        assert_eq!(compute_snap_rect(WORK, SnapAction::LastTwoThirds), Rect::new(640, 0, 1920, 1040));
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::FirstThird),
+            Rect::new(0, 0, 640, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::CenterThird),
+            Rect::new(640, 0, 1280, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::LastThird),
+            Rect::new(1280, 0, 1920, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::FirstTwoThirds),
+            Rect::new(0, 0, 1280, 1040)
+        );
+        assert_eq!(
+            compute_snap_rect(WORK, SnapAction::LastTwoThirds),
+            Rect::new(640, 0, 1920, 1040)
+        );
     }
 
     #[test]
@@ -376,16 +430,35 @@ mod tests {
         assert_eq!(c.height(), (1040.0_f64 * 0.70).round() as i32);
 
         let left_mon = Rect::new(-1920, -100, 0, 980);
-        assert_eq!(compute_snap_rect(left_mon, SnapAction::RightHalf), Rect::new(-960, -100, 0, 980));
+        assert_eq!(
+            compute_snap_rect(left_mon, SnapAction::RightHalf),
+            Rect::new(-960, -100, 0, 980)
+        );
     }
 
     #[test]
     fn dwm_shadow_inset_compensation_100_and_150_dpi() {
         let target = compute_snap_rect(WORK, SnapAction::LeftHalf);
-        let adj_100 = compensate_frame_insets(target, FrameInsets { left: 7, top: 0, right: 7, bottom: 7 });
+        let adj_100 = compensate_frame_insets(
+            target,
+            FrameInsets {
+                left: 7,
+                top: 0,
+                right: 7,
+                bottom: 7,
+            },
+        );
         assert_eq!(adj_100, Rect::new(-7, 0, 967, 1047));
 
-        let adj_150 = compensate_frame_insets(target, FrameInsets { left: 11, top: 0, right: 11, bottom: 11 });
+        let adj_150 = compensate_frame_insets(
+            target,
+            FrameInsets {
+                left: 11,
+                top: 0,
+                right: 11,
+                bottom: 11,
+            },
+        );
         assert_eq!(adj_150, Rect::new(-11, 0, 971, 1051));
     }
 

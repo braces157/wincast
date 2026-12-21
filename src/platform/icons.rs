@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use lru::LruCache;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    BI_BITFIELDS, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
-    GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+    BI_BITFIELDS, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject,
+    GetDC, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
@@ -163,15 +163,16 @@ impl NegativeCache {
         let now = Instant::now();
         self.entries
             .retain(|_, recorded| now.duration_since(*recorded) < NEGATIVE_CACHE_TTL);
-        if self.entries.len() >= NEGATIVE_CACHE_MAX && !self.entries.contains_key(&key)
+        if self.entries.len() >= NEGATIVE_CACHE_MAX
+            && !self.entries.contains_key(&key)
             && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, recorded)| **recorded)
                 .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        {
+            self.entries.remove(&oldest);
+        }
         self.entries.insert(key, now);
     }
 }
@@ -252,11 +253,7 @@ impl IconLoader {
             Err(_) => return,
         };
         if queue.in_flight.contains(&cache_key) {
-            queue
-                .followers
-                .entry(cache_key)
-                .or_default()
-                .push(on_ready);
+            queue.followers.entry(cache_key).or_default().push(on_ready);
             return;
         }
         while queue.pending.len() >= ICON_PENDING_CAP {
@@ -447,12 +444,13 @@ fn process_icon_request(
 
     if loaded.is_none() {
         loaded = if let Some(png_path) = key.strip_prefix(PNG_THUMB_PREFIX) {
-            crate::core::load_png_rgba_scaled(Path::new(png_path), PNG_THUMB_MAX_PX)
-                .map(|(width, height, rgba, _, _)| RgbaIcon {
+            crate::core::load_png_rgba_scaled(Path::new(png_path), PNG_THUMB_MAX_PX).map(
+                |(width, height, rgba, _, _)| RgbaIcon {
                     width,
                     height,
                     rgba,
-                })
+                },
+            )
         } else {
             extract_shell_icon(key).map(|icon| {
                 let (icon, _) = shrink_shell_icon(icon);
@@ -500,21 +498,21 @@ fn preview_worker_loop(
             }
             continue;
         }
-        let loaded =
-            crate::core::load_png_rgba_scaled(&req.path, req.max_dim).map(|(w, h, rgba, ow, oh)| {
-                PreviewBitmap {
-                    icon: Arc::new(RgbaIcon {
-                        width: w,
-                        height: h,
-                        rgba,
-                    }),
-                    meta_text: crate::core::format_image_meta(&req.path, ow, oh),
-                }
-            });
+        let loaded = crate::core::load_png_rgba_scaled(&req.path, req.max_dim).map(
+            |(w, h, rgba, ow, oh)| PreviewBitmap {
+                icon: Arc::new(RgbaIcon {
+                    width: w,
+                    height: h,
+                    rgba,
+                }),
+                meta_text: crate::core::format_image_meta(&req.path, ow, oh),
+            },
+        );
         if let Some(ref bmp) = loaded
-            && let Ok(mut guard) = cache.lock() {
-                guard.put(cache_key, bmp.clone());
-            }
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.put(cache_key, bmp.clone());
+        }
         if req.generation == latest_gen.load(Ordering::SeqCst) {
             (req.on_ready)(req.generation, loaded);
         }
@@ -950,9 +948,7 @@ fn load_png_file(path: &Path) -> Option<RgbaIcon> {
     let file = std::fs::File::open(path).ok()?;
     let mut decoder = png::Decoder::new(file);
     decoder.set_transformations(
-        png::Transformations::EXPAND
-            | png::Transformations::ALPHA
-            | png::Transformations::STRIP_16,
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
     );
     let mut reader = decoder.read_info().ok()?;
     let (width, height) = {
@@ -1023,7 +1019,10 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         0
     };
     let offset = hdr_size.checked_add(extra)?;
-    let stride = w.checked_mul(usize::from(bpp))?.div_ceil(32).checked_mul(4)?;
+    let stride = w
+        .checked_mul(usize::from(bpp))?
+        .div_ceil(32)
+        .checked_mul(4)?;
     let pixel_bytes = stride.checked_mul(h)?;
     let rgba_len = w.checked_mul(h)?.checked_mul(4)?;
     if rgba_len > MAX_DIB_RGBA_BYTES {
@@ -1146,7 +1145,9 @@ mod tests {
         let icon = RgbaIcon {
             width: 2,
             height: 2,
-            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128],
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+            ],
         };
         save_png_file(&path, &icon).unwrap();
         let loaded = load_png_file(&path).unwrap();
@@ -1225,13 +1226,7 @@ mod tests {
         assert_eq!(decode_pixel(&rgba_dib), vec![10, 20, 30, 40]);
 
         // Zero alpha mask means the alpha byte is meaningless and must be forced opaque.
-        let opaque_dib = build(
-            [30, 20, 10, 0],
-            0x00FF_0000,
-            0x0000_FF00,
-            0x0000_00FF,
-            0,
-        );
+        let opaque_dib = build([30, 20, 10, 0], 0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0);
         assert_eq!(decode_pixel(&opaque_dib), vec![10, 20, 30, 255]);
     }
 
@@ -1262,7 +1257,10 @@ mod tests {
         let mut reader = png::Decoder::new(&png24[..]).read_info().unwrap();
         let mut buf = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut buf).unwrap();
-        assert_eq!(&buf[..info.buffer_size()], &[30, 20, 10, 255, 60, 50, 40, 255]);
+        assert_eq!(
+            &buf[..info.buffer_size()],
+            &[30, 20, 10, 255, 60, 50, 40, 255]
+        );
 
         // 32-bit top-down 1x1 BITMAPINFOHEADER (alpha byte ignored -> forced opaque 255).
         let header32 = BITMAPINFOHEADER {
@@ -1325,10 +1323,16 @@ mod tests {
             if px[3] > 20 && px[3] < 235 {
                 semi_count += 1;
                 // Premultiplied Lanczos must keep white straight RGB on semi-transparent edges (no dark halo).
-                assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250, "dark halo on edge: {px:?}");
+                assert!(
+                    px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+                    "dark halo on edge: {px:?}"
+                );
             }
         }
-        assert!(semi_count >= 40, "expected smooth anti-aliased edge pixels, got {semi_count}");
+        assert!(
+            semi_count >= 40,
+            "expected smooth anti-aliased edge pixels, got {semi_count}"
+        );
     }
 
     #[test]
@@ -1342,7 +1346,10 @@ mod tests {
         assert_eq!((no_up.width, no_up.height), (32, 32));
         let up = resample_rgba_lanczos3(&small, 84, true);
         assert_eq!((up.width, up.height), (84, 84));
-        assert_eq!(&up.rgba[(42 * 84 + 42) * 4..(42 * 84 + 42) * 4 + 4], &[64, 160, 240, 255]);
+        assert_eq!(
+            &up.rgba[(42 * 84 + 42) * 4..(42 * 84 + 42) * 4 + 4],
+            &[64, 160, 240, 255]
+        );
     }
 
     #[test]
@@ -1445,7 +1452,10 @@ mod tests {
         };
         let thumb = resample_rgba_lanczos3(&large, 128, false);
         assert_eq!((thumb.width, thumb.height), (128, 82));
-        assert_eq!(&thumb.rgba[(40 * 128 + 64) * 4..(40 * 128 + 64) * 4 + 4], &[42, 128, 220, 255]);
+        assert_eq!(
+            &thumb.rgba[(40 * 128 + 64) * 4..(40 * 128 + 64) * 4 + 4],
+            &[42, 128, 220, 255]
+        );
 
         let dir = std::env::temp_dir().join(format!("wincast-png-async-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1467,7 +1477,10 @@ mod tests {
                 let _ = tx.send(ic);
             }),
         );
-        let got_thumb = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        let got_thumb = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
         assert_eq!((got_thumb.width, got_thumb.height), (128, 72));
         assert!(loader.get_cached_png_thumb(&src_png).is_some());
 

@@ -3,9 +3,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,10 +106,7 @@ enum BoundedLine {
     Eof,
 }
 
-fn read_bounded_line(
-    reader: &mut impl BufRead,
-    max_bytes: usize,
-) -> std::io::Result<BoundedLine> {
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<BoundedLine> {
     let mut buf: Vec<u8> = Vec::new();
     let mut saw_data = false;
     let mut too_long = false;
@@ -187,12 +184,7 @@ impl ExtensionHost {
             .unwrap_or_default()
     }
 
-    pub fn call(
-        &self,
-        ext_id: &str,
-        method: &str,
-        params: serde_json::Value,
-    ) -> ExtensionView {
+    pub fn call(&self, ext_id: &str, method: &str, params: serde_json::Value) -> ExtensionView {
         let spec = match self.specs.lock().ok().and_then(|m| m.get(ext_id).cloned()) {
             Some(s) => s,
             None => return error_view(ext_id, "Extension is not registered."),

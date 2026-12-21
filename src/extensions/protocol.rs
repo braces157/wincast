@@ -126,7 +126,10 @@ mod action_item_vec_serde {
         destructive: bool,
     }
 
-    pub fn serialize<S: Serializer>(items: &[ActionItem], serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        items: &[ActionItem],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let wire: Vec<ActionWire> = items
             .iter()
             .map(|a| ActionWire {
@@ -203,8 +206,7 @@ mod tests {
             }),
             error: None,
         };
-        let d_rt: RpcResponse =
-            decode_ndjson_line(&encode_ndjson_line(&detail).unwrap()).unwrap();
+        let d_rt: RpcResponse = decode_ndjson_line(&encode_ndjson_line(&detail).unwrap()).unwrap();
         assert_eq!(detail, d_rt);
 
         let form = RpcResponse {

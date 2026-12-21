@@ -107,7 +107,10 @@ pub fn resolve_file_preview(item_id: &str) -> PreviewContent {
         .map(|p| shorten_home_path(&p.to_string_lossy()))
         .unwrap_or_else(|| shorten_home_path(path_str));
     let meta_fs = std::fs::metadata(path).ok();
-    let is_dir = meta_fs.as_ref().map(|m| m.is_dir()).unwrap_or_else(|| path.is_dir());
+    let is_dir = meta_fs
+        .as_ref()
+        .map(|m| m.is_dir())
+        .unwrap_or_else(|| path.is_dir());
     let ext_lower = path
         .extension()
         .and_then(|e| e.to_str())
@@ -137,7 +140,11 @@ pub fn resolve_file_preview(item_id: &str) -> PreviewContent {
 
     let (image_path, text, is_code) = if !is_dir && ext_lower.as_deref() == Some("png") {
         (Some(PathBuf::from(path_str)), String::new(), false)
-    } else if !is_dir && ext_lower.as_deref().is_some_and(|e| TEXT_CODE_EXTS.contains(&e)) {
+    } else if !is_dir
+        && ext_lower
+            .as_deref()
+            .is_some_and(|e| TEXT_CODE_EXTS.contains(&e))
+    {
         match read_text_snippet(path) {
             Some(snippet) => (None, snippet, true),
             None => (None, String::new(), false),
@@ -231,7 +238,11 @@ impl Provider for FilesSearchProvider {
                 Ok(ExecOutcome::Toast("Copied path to clipboard".into()))
             }
             "open_terminal" => {
-                let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+                let dir = if path.is_dir() {
+                    path
+                } else {
+                    path.parent().unwrap_or(path)
+                };
                 open_terminal_in_dir(dir, env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
@@ -489,7 +500,9 @@ where
             return Vec::new();
         }
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         let ext = path
             .extension()
@@ -513,7 +526,12 @@ where
         .enumerate()
         .map(|(i, (is_dir, _, name, path))| {
             file_hit_to_result(
-                FileHit { name, path: path.to_string_lossy().to_string(), is_dir, score: 0 },
+                FileHit {
+                    name,
+                    path: path.to_string_lossy().to_string(),
+                    is_dir,
+                    score: 0,
+                },
                 i,
                 false,
             )
@@ -564,7 +582,11 @@ fn file_hit_to_result(hit: FileHit, idx: usize, is_root_inline: bool) -> ResultI
 fn file_actions(is_root_inline: bool) -> Vec<ActionItem> {
     let mut actions = vec![ActionItem::new("open", "Open", "Enter")];
     if is_root_inline {
-        actions.push(ActionItem::new("show_in_files", "Show in Search Files", "Ctrl+Shift+F"));
+        actions.push(ActionItem::new(
+            "show_in_files",
+            "Show in Search Files",
+            "Ctrl+Shift+F",
+        ));
     }
     actions.extend([
         ActionItem::new("reveal", "Reveal in File Explorer", "Ctrl+Shift+R"),
@@ -582,7 +604,11 @@ fn folder_actions(is_root_inline: bool) -> Vec<ActionItem> {
         ActionItem::new("browse", "Browse Folder", "Tab"),
     ];
     if is_root_inline {
-        actions.push(ActionItem::new("show_in_files", "Show in Search Files", "Ctrl+Shift+F"));
+        actions.push(ActionItem::new(
+            "show_in_files",
+            "Show in Search Files",
+            "Ctrl+Shift+F",
+        ));
     }
     actions.extend([
         ActionItem::new("reveal", "Reveal in File Explorer", "Ctrl+Shift+R"),
@@ -725,7 +751,11 @@ fn open_terminal_in_dir(dir: &Path, target_monitor: isize) -> Result<()> {
 }
 
 fn move_to_recycle_bin(path: &Path) -> Result<()> {
-    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0, 0]).collect();
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0, 0])
+        .collect();
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
@@ -758,8 +788,7 @@ mod tests {
             let home = user_dirs.home_dir().to_string_lossy();
             let home_trim = home.trim_end_matches('\\');
             if !home_trim.is_empty() {
-                let boundary_path =
-                    format!("{}日\\file.txt", "a".repeat(home_trim.len() - 1));
+                let boundary_path = format!("{}日\\file.txt", "a".repeat(home_trim.len() - 1));
                 assert_eq!(shorten_home_path(&boundary_path), boundary_path.as_str());
             }
         }
@@ -774,8 +803,11 @@ mod tests {
         let docs_dir = root.join("docs");
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::create_dir_all(&docs_dir).unwrap();
-        std::fs::write(src_dir.join("engine.rs"), "pub fn run() {\n    println!(\"ok\");\n}\n")
-            .unwrap();
+        std::fs::write(
+            src_dir.join("engine.rs"),
+            "pub fn run() {\n    println!(\"ok\");\n}\n",
+        )
+        .unwrap();
         std::fs::write(docs_dir.join("engine.md"), "# Engine docs").unwrap();
 
         let mgr = Arc::new(FileIndexManager::start_for_roots(
@@ -807,18 +839,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(40));
         }
 
-        assert!(results.iter().any(|r| r.title == "engine.rs" && r.badge == "RS"));
+        assert!(
+            results
+                .iter()
+                .any(|r| r.title == "engine.rs" && r.badge == "RS")
+        );
         assert!(!results.iter().any(|r| r.title == "engine.md"));
         assert_eq!(results[0].preview, PreviewContent::None);
 
         // Lazy preview produces Rich code preview + structured metadata
         let preview = provider.resolve_preview(&results[0].id);
         match preview {
-            PreviewContent::Rich { title, text, is_code, meta, .. } => {
+            PreviewContent::Rich {
+                title,
+                text,
+                is_code,
+                meta,
+                ..
+            } => {
                 assert_eq!(title, "engine.rs");
                 assert!(is_code);
                 assert!(text.contains("pub fn run()"));
-                assert!(meta.iter().any(|m| m.label == "Name" && m.value == "engine.rs"));
+                assert!(
+                    meta.iter()
+                        .any(|m| m.label == "Name" && m.value == "engine.rs")
+                );
                 assert!(meta.iter().any(|m| m.label == "Size"));
             }
             other => panic!("expected Rich preview, got {other:?}"),
@@ -838,7 +883,10 @@ mod tests {
         assert!(root_hits.iter().all(|r| r.preview == PreviewContent::None));
 
         let root_disabled = QueryContext {
-            prefs: SearchPrefs { root_include_files: false, ..SearchPrefs::default() },
+            prefs: SearchPrefs {
+                root_include_files: false,
+                ..SearchPrefs::default()
+            },
             ..root_ctx
         };
         assert!(provider.query(&root_disabled).is_empty());

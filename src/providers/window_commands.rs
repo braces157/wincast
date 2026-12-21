@@ -26,124 +26,213 @@ struct WindowCmdDef {
 
 const WINDOW_COMMANDS: &[WindowCmdDef] = &[
     WindowCmdDef {
-        id: "wm:left_half", title: "Left Half",
+        id: "wm:left_half",
+        title: "Left Half",
         subtitle: "Snap active window to the left half of the screen",
-        badge: "Window", symbol: "snap_left", action: WindowCmdAction::Snap(SnapAction::LeftHalf),
+        badge: "Window",
+        symbol: "snap_left",
+        action: WindowCmdAction::Snap(SnapAction::LeftHalf),
         keywords: &["left", "half", "snap", "window", "tile"],
     },
     WindowCmdDef {
-        id: "wm:right_half", title: "Right Half",
+        id: "wm:right_half",
+        title: "Right Half",
         subtitle: "Snap active window to the right half of the screen",
-        badge: "Window", symbol: "snap_right", action: WindowCmdAction::Snap(SnapAction::RightHalf),
+        badge: "Window",
+        symbol: "snap_right",
+        action: WindowCmdAction::Snap(SnapAction::RightHalf),
         keywords: &["right", "half", "snap", "window", "tile"],
     },
     WindowCmdDef {
-        id: "wm:top_half", title: "Top Half",
+        id: "wm:top_half",
+        title: "Top Half",
         subtitle: "Snap active window to the top half of the screen",
-        badge: "Window", symbol: "snap_top", action: WindowCmdAction::Snap(SnapAction::TopHalf),
+        badge: "Window",
+        symbol: "snap_top",
+        action: WindowCmdAction::Snap(SnapAction::TopHalf),
         keywords: &["top", "up", "half", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:bottom_half", title: "Bottom Half",
+        id: "wm:bottom_half",
+        title: "Bottom Half",
         subtitle: "Snap active window to the bottom half of the screen",
-        badge: "Window", symbol: "snap_bottom", action: WindowCmdAction::Snap(SnapAction::BottomHalf),
+        badge: "Window",
+        symbol: "snap_bottom",
+        action: WindowCmdAction::Snap(SnapAction::BottomHalf),
         keywords: &["bottom", "down", "half", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:first_third", title: "First Third",
+        id: "wm:first_third",
+        title: "First Third",
         subtitle: "Snap active window to the left third of the screen",
-        badge: "Window", symbol: "snap_left", action: WindowCmdAction::Snap(SnapAction::FirstThird),
+        badge: "Window",
+        symbol: "snap_left",
+        action: WindowCmdAction::Snap(SnapAction::FirstThird),
         keywords: &["first", "left", "third", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:center_third", title: "Center Third",
+        id: "wm:center_third",
+        title: "Center Third",
         subtitle: "Snap active window to the middle third of the screen",
-        badge: "Window", symbol: "snap_center", action: WindowCmdAction::Snap(SnapAction::CenterThird),
+        badge: "Window",
+        symbol: "snap_center",
+        action: WindowCmdAction::Snap(SnapAction::CenterThird),
         keywords: &["center", "middle", "third", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:last_third", title: "Last Third",
+        id: "wm:last_third",
+        title: "Last Third",
         subtitle: "Snap active window to the right third of the screen",
-        badge: "Window", symbol: "snap_right", action: WindowCmdAction::Snap(SnapAction::LastThird),
+        badge: "Window",
+        symbol: "snap_right",
+        action: WindowCmdAction::Snap(SnapAction::LastThird),
         keywords: &["last", "right", "third", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:first_two_thirds", title: "First Two Thirds",
+        id: "wm:first_two_thirds",
+        title: "First Two Thirds",
         subtitle: "Snap active window to the left two-thirds of the screen",
-        badge: "Window", symbol: "snap_left", action: WindowCmdAction::Snap(SnapAction::FirstTwoThirds),
+        badge: "Window",
+        symbol: "snap_left",
+        action: WindowCmdAction::Snap(SnapAction::FirstTwoThirds),
         keywords: &["first", "two", "thirds", "2/3", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:last_two_thirds", title: "Last Two Thirds",
+        id: "wm:last_two_thirds",
+        title: "Last Two Thirds",
         subtitle: "Snap active window to the right two-thirds of the screen",
-        badge: "Window", symbol: "snap_right", action: WindowCmdAction::Snap(SnapAction::LastTwoThirds),
+        badge: "Window",
+        symbol: "snap_right",
+        action: WindowCmdAction::Snap(SnapAction::LastTwoThirds),
         keywords: &["last", "two", "thirds", "2/3", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:center_70", title: "Center (70%)",
+        id: "wm:center_70",
+        title: "Center (70%)",
         subtitle: "Center active window at 70% of the work area",
-        badge: "Window", symbol: "snap_center", action: WindowCmdAction::Snap(SnapAction::Center70),
+        badge: "Window",
+        symbol: "snap_center",
+        action: WindowCmdAction::Snap(SnapAction::Center70),
         keywords: &["center", "70", "focus", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:maximize", title: "Maximize",
+        id: "wm:maximize",
+        title: "Maximize",
         subtitle: "Fill the entire monitor work area",
-        badge: "Window", symbol: "snap_max", action: WindowCmdAction::Snap(SnapAction::Maximize),
+        badge: "Window",
+        symbol: "snap_max",
+        action: WindowCmdAction::Snap(SnapAction::Maximize),
         keywords: &["maximize", "max", "full", "snap", "window"],
     },
     WindowCmdDef {
-        id: "wm:next_monitor", title: "Next Monitor",
+        id: "wm:next_monitor",
+        title: "Next Monitor",
         subtitle: "Move active window to the next display",
-        badge: "Window", symbol: "monitor", action: WindowCmdAction::Snap(SnapAction::NextMonitor),
+        badge: "Window",
+        symbol: "monitor",
+        action: WindowCmdAction::Snap(SnapAction::NextMonitor),
         keywords: &["next", "monitor", "display", "screen", "move"],
     },
     WindowCmdDef {
-        id: "wm:prev_monitor", title: "Previous Monitor",
+        id: "wm:prev_monitor",
+        title: "Previous Monitor",
         subtitle: "Move active window to the previous display",
-        badge: "Window", symbol: "monitor", action: WindowCmdAction::Snap(SnapAction::PrevMonitor),
+        badge: "Window",
+        symbol: "monitor",
+        action: WindowCmdAction::Snap(SnapAction::PrevMonitor),
         keywords: &["previous", "prev", "monitor", "display", "screen", "move"],
     },
     WindowCmdDef {
-        id: "wm:next_desktop", title: "Next Desktop",
+        id: "wm:next_desktop",
+        title: "Next Desktop",
         subtitle: "Switch to the next virtual desktop",
-        badge: "Desktop", symbol: "desktop",
+        badge: "Desktop",
+        symbol: "desktop",
         action: WindowCmdAction::Desktop(DesktopAction::NextDesktop),
-        keywords: &["next", "right", "desktop", "virtual", "space", "switch", "workspace"],
+        keywords: &[
+            "next",
+            "right",
+            "desktop",
+            "virtual",
+            "space",
+            "switch",
+            "workspace",
+        ],
     },
     WindowCmdDef {
-        id: "wm:prev_desktop", title: "Previous Desktop",
+        id: "wm:prev_desktop",
+        title: "Previous Desktop",
         subtitle: "Switch to the previous virtual desktop",
-        badge: "Desktop", symbol: "desktop",
+        badge: "Desktop",
+        symbol: "desktop",
         action: WindowCmdAction::Desktop(DesktopAction::PrevDesktop),
-        keywords: &["previous", "prev", "left", "desktop", "virtual", "space", "switch", "workspace"],
+        keywords: &[
+            "previous",
+            "prev",
+            "left",
+            "desktop",
+            "virtual",
+            "space",
+            "switch",
+            "workspace",
+        ],
     },
     WindowCmdDef {
-        id: "wm:new_desktop", title: "New Desktop",
+        id: "wm:new_desktop",
+        title: "New Desktop",
         subtitle: "Create and switch to a new virtual desktop",
-        badge: "Desktop", symbol: "desktop",
+        badge: "Desktop",
+        symbol: "desktop",
         action: WindowCmdAction::Desktop(DesktopAction::NewDesktop),
-        keywords: &["new", "create", "add", "desktop", "virtual", "space", "workspace"],
+        keywords: &[
+            "new",
+            "create",
+            "add",
+            "desktop",
+            "virtual",
+            "space",
+            "workspace",
+        ],
     },
     WindowCmdDef {
-        id: "wm:close_desktop", title: "Close Desktop",
+        id: "wm:close_desktop",
+        title: "Close Desktop",
         subtitle: "Close current virtual desktop (windows move to adjacent desktop)",
-        badge: "Desktop", symbol: "desktop",
+        badge: "Desktop",
+        symbol: "desktop",
         action: WindowCmdAction::Desktop(DesktopAction::CloseDesktop),
-        keywords: &["close", "remove", "delete", "desktop", "virtual", "space", "workspace"],
+        keywords: &[
+            "close",
+            "remove",
+            "delete",
+            "desktop",
+            "virtual",
+            "space",
+            "workspace",
+        ],
     },
     WindowCmdDef {
-        id: "wm:move_next_desktop", title: "Move Window to Next Desktop",
+        id: "wm:move_next_desktop",
+        title: "Move Window to Next Desktop",
         subtitle: "Move active window to the next virtual desktop and switch to it",
-        badge: "Desktop", symbol: "desktop",
+        badge: "Desktop",
+        symbol: "desktop",
         action: WindowCmdAction::Desktop(DesktopAction::MoveWindowNextDesktop),
-        keywords: &["move", "send", "next", "right", "desktop", "virtual", "window", "space", "switch"],
+        keywords: &[
+            "move", "send", "next", "right", "desktop", "virtual", "window", "space", "switch",
+        ],
     },
     WindowCmdDef {
-        id: "wm:move_prev_desktop", title: "Move Window to Previous Desktop",
+        id: "wm:move_prev_desktop",
+        title: "Move Window to Previous Desktop",
         subtitle: "Move active window to the previous virtual desktop and switch to it",
-        badge: "Desktop", symbol: "desktop",
+        badge: "Desktop",
+        symbol: "desktop",
         action: WindowCmdAction::Desktop(DesktopAction::MoveWindowPrevDesktop),
-        keywords: &["move", "send", "previous", "prev", "left", "desktop", "virtual", "window", "space", "switch"],
+        keywords: &[
+            "move", "send", "previous", "prev", "left", "desktop", "virtual", "window", "space",
+            "switch",
+        ],
     },
 ];
 
@@ -162,17 +251,23 @@ impl Default for WindowCommandsProvider {
 }
 
 pub fn snap_action_for_id(id: &str) -> Option<SnapAction> {
-    WINDOW_COMMANDS.iter().find(|c| c.id == id).and_then(|c| match c.action {
-        WindowCmdAction::Snap(a) => Some(a),
-        WindowCmdAction::Desktop(_) => None,
-    })
+    WINDOW_COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .and_then(|c| match c.action {
+            WindowCmdAction::Snap(a) => Some(a),
+            WindowCmdAction::Desktop(_) => None,
+        })
 }
 
 pub fn desktop_action_for_id(id: &str) -> Option<DesktopAction> {
-    WINDOW_COMMANDS.iter().find(|c| c.id == id).and_then(|c| match c.action {
-        WindowCmdAction::Desktop(a) => Some(a),
-        WindowCmdAction::Snap(_) => None,
-    })
+    WINDOW_COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .and_then(|c| match c.action {
+            WindowCmdAction::Desktop(a) => Some(a),
+            WindowCmdAction::Snap(_) => None,
+        })
 }
 
 pub fn execute_snap_by_id(id: &str, target_hwnd: isize) -> Result<ExecOutcome> {
@@ -319,7 +414,10 @@ mod tests {
             "wm:move_next_desktop",
             "wm:move_prev_desktop",
         ] {
-            assert!(all_desktop.contains(&expected.to_string()), "missing {expected}");
+            assert!(
+                all_desktop.contains(&expected.to_string()),
+                "missing {expected}"
+            );
             assert!(desktop_action_for_id(expected).is_some());
         }
     }

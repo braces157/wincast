@@ -41,7 +41,12 @@ impl Rgba {
             let g: f64 = parts[1].parse().expect("valid rgba g");
             let b: f64 = parts[2].parse().expect("valid rgba b");
             let a: f64 = parts[3].parse().expect("valid rgba a");
-            return Self { r: r / 255.0, g: g / 255.0, b: b / 255.0, a };
+            return Self {
+                r: r / 255.0,
+                g: g / 255.0,
+                b: b / 255.0,
+                a,
+            };
         }
         panic!("unsupported Slint color literal: {t:?}");
     }
@@ -133,14 +138,23 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
 
     // surface_window has 3 dark modes (Acrylic, Solid, Mica) then 3 light modes (Acrylic, Solid, Mica).
     let surfaces = extract_color_literals(extract_theme_property(&theme_src, "surface_window"));
-    assert_eq!(surfaces.len(), 6, "surface_window must define 3 dark + 3 light glass tokens");
+    assert_eq!(
+        surfaces.len(),
+        6,
+        "surface_window must define 3 dark + 3 light glass tokens"
+    );
     let dark_surfaces = &surfaces[0..3];
     let light_surfaces = &surfaces[3..6];
 
     let dark_backdrops = [Rgba::from_hex("#101218"), Rgba::from_hex("#222633")];
     let light_backdrops = [Rgba::from_hex("#FFFFFF"), Rgba::from_hex("#DCE2EC")];
 
-    for prop in ["text_primary", "text_secondary", "text_muted", "destructive"] {
+    for prop in [
+        "text_primary",
+        "text_secondary",
+        "text_muted",
+        "destructive",
+    ] {
         let (dark_fg, light_fg) = parse_dark_light_pair(&theme_src, prop);
         for &surf in dark_surfaces {
             for &bg in &dark_backdrops {
@@ -192,7 +206,11 @@ fn theme_tokens_meet_wcag_aa_contrast_and_brand_palette() {
 
     // 6 Accent presets (indices 1..=5 then default 0 in dark, then 1..=5 then default 0 in light)
     let accents = extract_color_literals(extract_theme_property(&theme_src, "accent"));
-    assert_eq!(accents.len(), 12, "Theme.accent must define 6 dark + 6 light presets");
+    assert_eq!(
+        accents.len(),
+        12,
+        "Theme.accent must define 6 dark + 6 light presets"
+    );
     let dark_accents = &accents[0..6];
     let light_accents = &accents[6..12];
 
@@ -286,7 +304,11 @@ fn slint_ui_uses_theme_tokens_and_preserves_software_renderer_budget() {
 
     let mut drop_shadow_files = BTreeSet::new();
     for path in slint_files {
-        let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let src = fs::read_to_string(&path).expect("read slint file");
 
         if rel != "ui/theme.slint" {
@@ -306,7 +328,9 @@ fn slint_ui_uses_theme_tokens_and_preserves_software_renderer_budget() {
 
     // DWM owns the outer window shadow; only the floating Action Panel overlay may cast a Slint shadow.
     assert!(
-        drop_shadow_files.iter().all(|p| p == "ui/components/action_panel.slint"),
+        drop_shadow_files
+            .iter()
+            .all(|p| p == "ui/components/action_panel.slint"),
         "unexpected Slint drop-shadow outside floating Action Panel overlay: {drop_shadow_files:?}"
     );
 }
@@ -317,10 +341,14 @@ fn brand_master_svgs_pass_flat_vector_and_palette_audit() {
     let masters_dir = root.join("assets/brand/masters");
     let mut svgs = Vec::new();
     collect_files(&masters_dir, "svg", &mut svgs);
-    assert!(svgs.len() >= 10, "expected brand master SVGs under assets/brand/masters");
+    assert!(
+        svgs.len() >= 10,
+        "expected brand master SVGs under assets/brand/masters"
+    );
 
-    let allowed_hexes: BTreeSet<&str> =
-        ["#18181C", "#0052A3", "#60CDFF", "#FFFFFF"].into_iter().collect();
+    let allowed_hexes: BTreeSet<&str> = ["#18181C", "#0052A3", "#60CDFF", "#FFFFFF"]
+        .into_iter()
+        .collect();
 
     for path in svgs {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap();
@@ -402,7 +430,10 @@ fn brand_windows_and_web_assets_exist() {
         serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read site.webmanifest"))
             .expect("valid site.webmanifest json");
     for icon in manifest["icons"].as_array().expect("manifest icons array") {
-        let src = icon["src"].as_str().expect("icon src").trim_start_matches('/');
+        let src = icon["src"]
+            .as_str()
+            .expect("icon src")
+            .trim_start_matches('/');
         let target = root.join("assets/brand/web-icons").join(src);
         assert!(
             target.is_file(),
@@ -419,8 +450,14 @@ fn dwm_zero_flash_uncloak_contract_is_present() {
         fs::read_to_string(root.join("src/platform/window_host.rs")).expect("read window_host.rs");
     let main_src = fs::read_to_string(root.join("src/main.rs")).expect("read main.rs");
 
-    assert!(host_src.contains("DWMWA_CLOAK"), "window_host.rs must maintain DWMWA_CLOAK support");
-    assert!(host_src.contains("DwmFlush()"), "window_host.rs must latch frame presentation via DwmFlush()");
+    assert!(
+        host_src.contains("DWMWA_CLOAK"),
+        "window_host.rs must maintain DWMWA_CLOAK support"
+    );
+    assert!(
+        host_src.contains("DwmFlush()"),
+        "window_host.rs must latch frame presentation via DwmFlush()"
+    );
     assert!(
         main_src.contains("take_pending_uncloak") && main_src.contains("uncloak_if_open"),
         "main.rs must uncloak only after frame presentation"
@@ -435,11 +472,16 @@ fn accent_preset_bounds_stay_synced_across_theme_settings_and_ui() {
         fs::read_to_string(root.join("src/core/settings.rs")).expect("read src/core/settings.rs");
     let settings_ui_src =
         fs::read_to_string(root.join("src/settings_ui.rs")).expect("read src/settings_ui.rs");
-    let appearance_src = fs::read_to_string(root.join("ui/components/settings_appearance_tab.slint"))
-        .expect("read settings_appearance_tab.slint");
+    let appearance_src =
+        fs::read_to_string(root.join("ui/components/settings_appearance_tab.slint"))
+            .expect("read settings_appearance_tab.slint");
 
     let accent_count = extract_color_literals(extract_theme_property(&theme_src, "accent")).len();
-    assert_eq!(accent_count % 2, 0, "Theme.accent must have equal dark and light preset counts");
+    assert_eq!(
+        accent_count % 2,
+        0,
+        "Theme.accent must have equal dark and light preset counts"
+    );
     let max_idx = (accent_count / 2) - 1;
 
     assert!(
@@ -466,7 +508,11 @@ fn markdown_docs_have_valid_relative_links_and_no_machine_paths() {
     collect_files(&root, "md", &mut md_files);
 
     for path in md_files {
-        let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let src = fs::read_to_string(&path).expect("read markdown file");
         let lower = src.to_ascii_lowercase();
 

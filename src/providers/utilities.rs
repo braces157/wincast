@@ -177,7 +177,12 @@ impl Provider for UtilitiesProvider {
                     ActionItem::new("copy", "Copy Password", "Enter"),
                     ActionItem::new("paste", "Paste Password", "Ctrl+Enter"),
                 ],
-                keywords: vec!["password".into(), "pass".into(), "secret".into(), "random".into()],
+                keywords: vec![
+                    "password".into(),
+                    "pass".into(),
+                    "secret".into(),
+                    "random".into(),
+                ],
             });
         }
 
@@ -199,7 +204,12 @@ impl Provider for UtilitiesProvider {
                     ActionItem::new("copy", "Copy Unix Timestamp", "Enter"),
                     ActionItem::new("paste", "Paste Unix Timestamp", "Ctrl+Enter"),
                 ],
-                keywords: vec!["timestamp".into(), "unix".into(), "epoch".into(), "time".into()],
+                keywords: vec![
+                    "timestamp".into(),
+                    "unix".into(),
+                    "epoch".into(),
+                    "time".into(),
+                ],
             });
             results.push(ResultItem {
                 id: format!("util:copy:{iso}"),
@@ -303,7 +313,10 @@ fn detect_direct_url(raw: &str) -> Option<String> {
 
 fn is_direct_windows_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
         || raw.starts_with(r"\\")
 }
 
@@ -346,7 +359,22 @@ pub fn generate_uuid_v4() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -417,7 +445,11 @@ pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     if d < 1e-6 {
         return (0, 0, (l * 100.0).round() as u8);
     }
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
     let mut h = if (max - rf).abs() < 1e-6 {
         (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
     } else if (max - gf).abs() < 1e-6 {
@@ -426,7 +458,11 @@ pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
         (rf - gf) / d + 4.0
     };
     h *= 60.0;
-    ((h.round() as i32).rem_euclid(360) as u16, (s * 100.0).round() as u8, (l * 100.0).round() as u8)
+    (
+        (h.round() as i32).rem_euclid(360) as u16,
+        (s * 100.0).round() as u8,
+        (l * 100.0).round() as u8,
+    )
 }
 
 fn hsl_to_rgb(h_deg: f64, s_pct: f64, l_pct: f64) -> (u8, u8, u8) {
@@ -437,14 +473,28 @@ fn hsl_to_rgb(h_deg: f64, s_pct: f64, l_pct: f64) -> (u8, u8, u8) {
         let v = (l * 255.0).round() as u8;
         return (v, v, v);
     }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
     let p = 2.0 * l - q;
     let hue2rgb = |mut t: f64| {
-        if t < 0.0 { t += 1.0; }
-        if t > 1.0 { t -= 1.0; }
-        if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t; }
-        if t < 0.5 { return q; }
-        if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0; }
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 0.5 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
         p
     };
     (
@@ -519,6 +569,9 @@ mod tests {
     #[test]
     fn formats_unix_timestamp_accurately() {
         assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14 22:13:20 UTC");
-        assert_eq!(parse_unix_timestamp_input("1700000000").as_deref(), Some("2023-11-14 22:13:20 UTC"));
+        assert_eq!(
+            parse_unix_timestamp_input("1700000000").as_deref(),
+            Some("2023-11-14 22:13:20 UTC")
+        );
     }
 }

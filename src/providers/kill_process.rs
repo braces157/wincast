@@ -182,22 +182,29 @@ impl Provider for KillProcessProvider {
         }
         let target = parse_process_item_id(item_id)?;
         let (pid, creation_time, exe_hash, name, is_app_group) = match &target {
-            ProcessTarget::App { primary_pid, primary_creation_time, exe_hash, name } => {
-                (*primary_pid, *primary_creation_time, exe_hash.as_deref(), name.as_str(), true)
-            }
-            ProcessTarget::SinglePid { pid, creation_time, name } => {
-                (*pid, *creation_time, None, name.as_str(), false)
-            }
+            ProcessTarget::App {
+                primary_pid,
+                primary_creation_time,
+                exe_hash,
+                name,
+            } => (
+                *primary_pid,
+                *primary_creation_time,
+                exe_hash.as_deref(),
+                name.as_str(),
+                true,
+            ),
+            ProcessTarget::SinglePid {
+                pid,
+                creation_time,
+                name,
+            } => (*pid, *creation_time, None, name.as_str(), false),
         };
 
         match action_id {
             "" | "kill" => {
                 let outcome = if is_app_group {
-                    kill_app_group_and_trees(
-                        name,
-                        exe_hash,
-                        Some((pid, creation_time)),
-                    )
+                    kill_app_group_and_trees(name, exe_hash, Some((pid, creation_time)))
                 } else {
                     kill_single_pid_or_tree(pid, creation_time, name, true)
                 };
@@ -206,11 +213,8 @@ impl Provider for KillProcessProvider {
             }
             "kill_all" => {
                 if is_app_group {
-                    let outcome = kill_app_group_and_trees(
-                        name,
-                        exe_hash,
-                        Some((pid, creation_time)),
-                    );
+                    let outcome =
+                        kill_app_group_and_trees(name, exe_hash, Some((pid, creation_time)));
                     self.invalidate_cache();
                     outcome
                 } else {
@@ -239,16 +243,10 @@ impl Provider for KillProcessProvider {
                             live.name
                         )));
                     }
-                    let resolved_hash = live
-                        .exe_path
-                        .as_deref()
-                        .map(hash_exe_path)
-                        .or_else(|| {
-                            query_process_image_verified(pid, expected_ct)
-                                .map(|p| hash_exe_path(&p))
-                        });
-                    let outcome =
-                        kill_app_group_and_trees(name, resolved_hash.as_deref(), None);
+                    let resolved_hash = live.exe_path.as_deref().map(hash_exe_path).or_else(|| {
+                        query_process_image_verified(pid, expected_ct).map(|p| hash_exe_path(&p))
+                    });
+                    let outcome = kill_app_group_and_trees(name, resolved_hash.as_deref(), None);
                     self.invalidate_cache();
                     outcome
                 }
@@ -275,9 +273,7 @@ impl Provider for KillProcessProvider {
                             .find(|p| matches_app_group(p, name, exe_hash) && p.exe_path.is_some())
                             .and_then(|p| p.exe_path)
                     })
-                    .ok_or_else(|| {
-                        anyhow!("Executable path unavailable for {name} (PID {pid})")
-                    })?;
+                    .ok_or_else(|| anyhow!("Executable path unavailable for {name} (PID {pid})"))?;
                 reveal_in_explorer(Path::new(&exe), env.target_monitor)?;
                 Ok(ExecOutcome::Hide)
             }
@@ -302,8 +298,8 @@ fn kill_app_group_and_trees(
         )));
     }
     let self_pid = current_pid();
-    let snapshot = try_enumerate_running_processes()
-        .context("Failed to enumerate running processes")?;
+    let snapshot =
+        try_enumerate_running_processes().context("Failed to enumerate running processes")?;
     if let Some((primary_pid, Some(expected_ct))) = expected_identity {
         let identity_matches = snapshot.iter().any(|p| {
             p.creation_time == Some(expected_ct)
@@ -439,7 +435,8 @@ fn kill_app_group_and_trees(
         }
     };
 
-    let surviving = count_surviving_targets(&final_snap, name, exe_hash, &targeted_identities, self_pid);
+    let surviving =
+        count_surviving_targets(&final_snap, name, exe_hash, &targeted_identities, self_pid);
 
     if surviving == 0 {
         if total_targeted == 1 {
@@ -480,16 +477,14 @@ fn kill_single_pid_or_tree(
             "Cannot verify {expected_name} (PID {pid}) identity; refresh process list"
         )));
     };
-    let snapshot = try_enumerate_running_processes()
-        .context("Failed to enumerate running processes")?;
+    let snapshot =
+        try_enumerate_running_processes().context("Failed to enumerate running processes")?;
     let Some(live) = snapshot.iter().find(|p| p.pid == pid) else {
         return Ok(ExecOutcome::RefreshAndToast(format!(
             "{expected_name} (PID {pid}) already exited"
         )));
     };
-    if !live.name.eq_ignore_ascii_case(expected_name)
-        || live.creation_time != Some(expected_ct)
-    {
+    if !live.name.eq_ignore_ascii_case(expected_name) || live.creation_time != Some(expected_ct) {
         return Ok(ExecOutcome::RefreshAndToast(format!(
             "PID {pid} was reassigned to a new process ({}); list refreshed",
             live.name
@@ -588,7 +583,10 @@ fn collect_followup_seeds(
             let parent_reused = live_by_pid
                 .get(&p.parent_pid)
                 .is_some_and(|lp| lp.creation_time != Some(*parent_ct));
-            if !parent_reused && p.creation_time.is_some_and(|child_ct| child_ct >= *parent_ct) {
+            if !parent_reused
+                && p.creation_time
+                    .is_some_and(|child_ct| child_ct >= *parent_ct)
+            {
                 seeds.push(p.pid);
             }
         }
@@ -632,7 +630,10 @@ fn matches_app_group(proc: &ProcessInfo, name: &str, exe_hash: Option<&str>) -> 
         return false;
     }
     match exe_hash {
-        Some(want) => proc.exe_path.as_deref().is_some_and(|p| hash_exe_path(p) == want),
+        Some(want) => proc
+            .exe_path
+            .as_deref()
+            .is_some_and(|p| hash_exe_path(p) == want),
         None => proc.exe_path.is_none(),
     }
 }
@@ -659,15 +660,11 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Vec<ProcessGroup> {
 
         // Pick the best primary PID: prefer a root process (parent not in group) with a visible
         // window, then a root process with the highest memory, then highest memory overall.
-        let Some(primary) = members
-            .iter()
-            .copied()
-            .max_by_key(|p| {
-                let is_root = !member_pids.contains(&p.parent_pid);
-                let has_window = p.window_title.is_some();
-                (is_root, has_window, p.memory_bytes)
-            })
-        else {
+        let Some(primary) = members.iter().copied().max_by_key(|p| {
+            let is_root = !member_pids.contains(&p.parent_pid);
+            let has_window = p.window_title.is_some();
+            (is_root, has_window, p.memory_bytes)
+        }) else {
             continue;
         };
 
@@ -679,10 +676,12 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Vec<ProcessGroup> {
                     .is_some_and(|&parent_ct| cand.creation_time.is_some_and(|ct| ct >= parent_ct))
         });
 
-        let total_memory_bytes: u64 =
-            members.iter().fold(0u64, |acc, p| acc.saturating_add(p.memory_bytes));
-        let total_threads: u32 =
-            members.iter().fold(0u32, |acc, p| acc.saturating_add(p.threads));
+        let total_memory_bytes: u64 = members
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.memory_bytes));
+        let total_threads: u32 = members
+            .iter()
+            .fold(0u32, |acc, p| acc.saturating_add(p.threads));
         let exe_path = primary
             .exe_path
             .clone()
@@ -724,7 +723,11 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Vec<ProcessGroup> {
     groups.sort_by(|a, b| {
         b.total_memory_bytes
             .cmp(&a.total_memory_bytes)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.primary_pid.cmp(&b.primary_pid))
     });
     groups
@@ -749,7 +752,9 @@ where
     let groups = group_processes(processes);
     let mut name_group_counts: HashMap<String, usize> = HashMap::new();
     for g in &groups {
-        *name_group_counts.entry(g.name.to_ascii_lowercase()).or_insert(0) += 1;
+        *name_group_counts
+            .entry(g.name.to_ascii_lowercase())
+            .or_insert(0) += 1;
     }
 
     let mut results = Vec::new();
@@ -949,7 +954,11 @@ where
             meta.push(PreviewMetaRow::new("Executable", exe.clone()));
         }
 
-        let mut actions = vec![ActionItem::destructive("kill", "Kill Process & Tree", "Enter")];
+        let mut actions = vec![ActionItem::destructive(
+            "kill",
+            "Kill Process & Tree",
+            "Enter",
+        )];
         if proc.instance_count > 1 {
             actions.push(ActionItem::destructive(
                 "kill_all",
@@ -1009,14 +1018,24 @@ pub fn format_single_pid_item_id(pid: u32, creation_time: Option<u64>, name: &st
 pub fn parse_process_item_id(id: &str) -> Result<ProcessTarget> {
     if let Some(rest) = id.strip_prefix("proc_app:") {
         let mut parts = rest.splitn(4, ':');
-        let pid_str = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let ct_str = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let hash_str = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let name = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let primary_pid: u32 =
-            pid_str.parse().map_err(|_| anyhow!("Invalid PID in process item id: {id}"))?;
-        let ct_raw: u64 =
-            ct_str.parse().map_err(|_| anyhow!("Invalid creation time in item id: {id}"))?;
+        let pid_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let ct_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let hash_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let name = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let primary_pid: u32 = pid_str
+            .parse()
+            .map_err(|_| anyhow!("Invalid PID in process item id: {id}"))?;
+        let ct_raw: u64 = ct_str
+            .parse()
+            .map_err(|_| anyhow!("Invalid creation time in item id: {id}"))?;
         if name.is_empty() {
             return Err(anyhow!("Missing process name in id: {id}"));
         }
@@ -1029,13 +1048,21 @@ pub fn parse_process_item_id(id: &str) -> Result<ProcessTarget> {
     }
     if let Some(rest) = id.strip_prefix("proc:") {
         let mut parts = rest.splitn(3, ':');
-        let pid_str = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let ct_str = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let name = parts.next().ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
-        let pid: u32 =
-            pid_str.parse().map_err(|_| anyhow!("Invalid PID in process item id: {id}"))?;
-        let ct_raw: u64 =
-            ct_str.parse().map_err(|_| anyhow!("Invalid creation time in item id: {id}"))?;
+        let pid_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let ct_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let name = parts
+            .next()
+            .ok_or_else(|| anyhow!("Malformed process item id: {id}"))?;
+        let pid: u32 = pid_str
+            .parse()
+            .map_err(|_| anyhow!("Invalid PID in process item id: {id}"))?;
+        let ct_raw: u64 = ct_str
+            .parse()
+            .map_err(|_| anyhow!("Invalid creation time in item id: {id}"))?;
         if name.is_empty() {
             return Err(anyhow!("Missing process name in id: {id}"));
         }
@@ -1124,7 +1151,9 @@ pub fn collect_multi_root_tree_pids(
         };
         if let Some(kids) = children_by_parent.get(&pid) {
             for kid in kids {
-                let valid_edge = kid.creation_time.is_some_and(|child_ct| child_ct >= parent_ct);
+                let valid_edge = kid
+                    .creation_time
+                    .is_some_and(|child_ct| child_ct >= parent_ct);
                 if valid_edge
                     && kid.pid != self_pid
                     && kid.pid != 0
@@ -1156,7 +1185,10 @@ pub fn order_parents_first(snapshot: &[ProcessInfo], target_pids: &[u32]) -> Vec
             if !target_set.contains(&ppid) || !seen.insert(ppid) {
                 break;
             }
-            let valid_edge = match (by_pid.get(&ppid).and_then(|p| p.creation_time), proc.creation_time) {
+            let valid_edge = match (
+                by_pid.get(&ppid).and_then(|p| p.creation_time),
+                proc.creation_time,
+            ) {
                 (Some(pt), Some(ct)) => ct >= pt,
                 _ => false,
             };
@@ -1188,9 +1220,7 @@ pub fn try_enumerate_running_processes() -> Result<Vec<ProcessInfo>> {
     try_enumerate_running_processes_with_cancel(&never_cancel)
 }
 
-fn try_enumerate_running_processes_with_cancel<F>(
-    is_cancelled: &F,
-) -> Result<Vec<ProcessInfo>>
+fn try_enumerate_running_processes_with_cancel<F>(is_cancelled: &F) -> Result<Vec<ProcessInfo>>
 where
     F: Fn() -> bool,
 {
@@ -1206,7 +1236,9 @@ where
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .context("CreateToolhelp32Snapshot failed")?;
     if snapshot == INVALID_HANDLE_VALUE {
-        return Err(anyhow!("CreateToolhelp32Snapshot returned INVALID_HANDLE_VALUE"));
+        return Err(anyhow!(
+            "CreateToolhelp32Snapshot returned INVALID_HANDLE_VALUE"
+        ));
     }
 
     let mut raw = Vec::new();
@@ -1250,9 +1282,7 @@ where
                         memory_bytes,
                         threads: entry.cntThreads,
                         instance_count: 1,
-                        window_title: window_titles
-                            .get(&pid)
-                            .map(|titles| titles.join(" · ")),
+                        window_title: window_titles.get(&pid).map(|titles| titles.join(" · ")),
                     });
                 }
                 entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -1278,18 +1308,28 @@ where
 
     let mut counts: HashMap<(String, Option<String>), usize> = HashMap::new();
     for p in &raw {
-        let key = (p.name.to_ascii_lowercase(), p.exe_path.as_deref().map(hash_exe_path));
+        let key = (
+            p.name.to_ascii_lowercase(),
+            p.exe_path.as_deref().map(hash_exe_path),
+        );
         *counts.entry(key).or_insert(0) += 1;
     }
     for p in &mut raw {
-        let key = (p.name.to_ascii_lowercase(), p.exe_path.as_deref().map(hash_exe_path));
+        let key = (
+            p.name.to_ascii_lowercase(),
+            p.exe_path.as_deref().map(hash_exe_path),
+        );
         p.instance_count = *counts.get(&key).unwrap_or(&1);
     }
 
     raw.sort_by(|a, b| {
         b.memory_bytes
             .cmp(&a.memory_bytes)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.pid.cmp(&b.pid))
     });
     Ok(raw)
@@ -1381,7 +1421,11 @@ fn query_working_set_from_handle(handle: HANDLE) -> u64 {
     };
     // SAFETY: `pmc.cb` matches `size_of::<PROCESS_MEMORY_COUNTERS>()` and `handle` is valid.
     let ok = unsafe {
-        K32GetProcessMemoryInfo(handle, &mut pmc, size_of::<PROCESS_MEMORY_COUNTERS>() as u32)
+        K32GetProcessMemoryInfo(
+            handle,
+            &mut pmc,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
     };
     if ok.as_bool() {
         pmc.WorkingSetSize as u64
@@ -1406,11 +1450,7 @@ fn query_creation_time_from_handle(handle: HANDLE) -> Option<u64> {
     }
 }
 
-fn terminate_pid(
-    pid: u32,
-    expected_creation_time: Option<u64>,
-    wait_ms: u32,
-) -> TerminateOutcome {
+fn terminate_pid(pid: u32, expected_creation_time: Option<u64>, wait_ms: u32) -> TerminateOutcome {
     let Some(expected_ct) = expected_creation_time else {
         return TerminateOutcome::IdentityMismatch;
     };
@@ -1452,9 +1492,7 @@ fn terminate_pid(
     }
 
     let mut is_critical = BOOL(0);
-    let critical_check = unsafe {
-        IsProcessCritical(handle, &mut is_critical as *mut BOOL)
-    };
+    let critical_check = unsafe { IsProcessCritical(handle, &mut is_critical as *mut BOOL) };
     if critical_check.is_err() || is_critical.as_bool() {
         unsafe {
             let _ = CloseHandle(handle);
@@ -1521,7 +1559,9 @@ fn collect_visible_window_titles() -> HashMap<u32, Vec<String>> {
             if len <= 0 {
                 return BOOL(1);
             }
-            let title = String::from_utf16_lossy(&title_buf[..len as usize]).trim().to_string();
+            let title = String::from_utf16_lossy(&title_buf[..len as usize])
+                .trim()
+                .to_string();
             if title.is_empty() {
                 return BOOL(1);
             }
@@ -1633,7 +1673,10 @@ mod tests {
         assert_eq!(format_memory_bytes(512 * 1024), "512 KB");
         assert_eq!(format_memory_bytes(3 * 1024 * 1024 + 512 * 1024), "3.5 MB");
         assert_eq!(format_memory_bytes(256 * 1024 * 1024), "256 MB");
-        assert_eq!(format_memory_bytes(2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024), "2.5 GB");
+        assert_eq!(
+            format_memory_bytes(2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024),
+            "2.5 GB"
+        );
     }
 
     #[test]
@@ -1689,9 +1732,33 @@ mod tests {
     #[test]
     fn grouping_separates_distinct_executables_sharing_basename() {
         let procs = vec![
-            mk_proc(100, 1, "worker.exe", Some(r"C:\appA\worker.exe"), Some(10), 200 * 1024 * 1024, None),
-            mk_proc(101, 100, "worker.exe", Some(r"C:\appA\worker.exe"), Some(12), 100 * 1024 * 1024, None),
-            mk_proc(200, 1, "worker.exe", Some(r"C:\appB\worker.exe"), Some(20), 50 * 1024 * 1024, None),
+            mk_proc(
+                100,
+                1,
+                "worker.exe",
+                Some(r"C:\appA\worker.exe"),
+                Some(10),
+                200 * 1024 * 1024,
+                None,
+            ),
+            mk_proc(
+                101,
+                100,
+                "worker.exe",
+                Some(r"C:\appA\worker.exe"),
+                Some(12),
+                100 * 1024 * 1024,
+                None,
+            ),
+            mk_proc(
+                200,
+                1,
+                "worker.exe",
+                Some(r"C:\appB\worker.exe"),
+                Some(20),
+                50 * 1024 * 1024,
+                None,
+            ),
         ];
         let groups = group_processes(&procs);
         assert_eq!(groups.len(), 2);
@@ -1721,9 +1788,15 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, "chrome.exe");
         assert_eq!(groups[0].process_count, 2);
-        assert_eq!(groups[0].primary_pid, 4200, "should pick root browser PID over heavier renderer child");
+        assert_eq!(
+            groups[0].primary_pid, 4200,
+            "should pick root browser PID over heavier renderer child"
+        );
         assert_eq!(groups[0].total_memory_bytes, (180 + 512) * 1024 * 1024);
-        assert_eq!(groups[0].window_title.as_deref(), Some("GitHub - Google Chrome"));
+        assert_eq!(
+            groups[0].window_title.as_deref(),
+            Some("GitHub - Google Chrome")
+        );
         assert_eq!(groups[1].name, "node.exe");
     }
 
@@ -1740,7 +1813,11 @@ mod tests {
             mk_proc(40, 10, "wincast.exe", None, Some(520), 0, None),
         ];
         let tree = collect_process_tree_pids(&snap, 10, 40);
-        assert_eq!(tree, vec![10, 30], "must exclude older unrelated process and self PID");
+        assert_eq!(
+            tree,
+            vec![10, 30],
+            "must exclude older unrelated process and self PID"
+        );
     }
 
     #[test]
@@ -1754,7 +1831,8 @@ mod tests {
     }
 
     #[test]
-    fn followup_seeds_catches_late_descendant_after_parent_exited_without_pid_reuse_false_positive() {
+    fn followup_seeds_catches_late_descendant_after_parent_exited_without_pid_reuse_false_positive()
+    {
         let mut prior = HashMap::new();
         prior.insert(10, Some(100)); // exited parent A.exe (created at t=100)
         prior.insert(20, Some(100)); // exited parent B.exe whose PID 20 was reused at t=500
@@ -1767,14 +1845,8 @@ mod tests {
             // Child of the new PID 20 (must NOT be selected because PID 20 was reused)
             mk_proc(40, 20, "other_child.exe", None, Some(510), 0, None),
         ];
-        let seeds = collect_followup_seeds(
-            &follow_up,
-            "A.exe",
-            None,
-            &prior,
-            &HashSet::new(),
-            9999,
-        );
+        let seeds =
+            collect_followup_seeds(&follow_up, "A.exe", None, &prior, &HashSet::new(), 9999);
         assert_eq!(seeds, vec![30]);
     }
 
@@ -1792,8 +1864,24 @@ mod tests {
     #[test]
     fn single_instance_with_child_uses_tree_aware_label_and_offers_single_pid_action() {
         let procs = vec![
-            mk_proc(100, 1, "app.exe", Some(r"C:\apps\app.exe"), Some(100), 100 * 1024 * 1024, None),
-            mk_proc(200, 100, "helper.exe", Some(r"C:\tools\helper.exe"), Some(110), 10 * 1024 * 1024, None),
+            mk_proc(
+                100,
+                1,
+                "app.exe",
+                Some(r"C:\apps\app.exe"),
+                Some(100),
+                100 * 1024 * 1024,
+                None,
+            ),
+            mk_proc(
+                200,
+                100,
+                "helper.exe",
+                Some(r"C:\tools\helper.exe"),
+                Some(110),
+                10 * 1024 * 1024,
+                None,
+            ),
         ];
         let results = build_process_results("kill_process", &procs, "app", || false);
         assert_eq!(results.len(), 1);
@@ -1807,10 +1895,11 @@ mod tests {
         targeted.insert(100, Some(100)); // A.exe (exited)
         targeted.insert(200, Some(110)); // helper.exe (still running)
 
-        let final_snap = vec![
-            mk_proc(200, 100, "helper.exe", None, Some(110), 0, None),
-        ];
-        assert_eq!(count_surviving_targets(&final_snap, "A.exe", None, &targeted, 9999), 1);
+        let final_snap = vec![mk_proc(200, 100, "helper.exe", None, Some(110), 0, None)];
+        assert_eq!(
+            count_surviving_targets(&final_snap, "A.exe", None, &targeted, 9999),
+            1
+        );
     }
 
     #[test]
@@ -1837,8 +1926,14 @@ mod tests {
     fn live_enumeration_returns_running_processes_excluding_self_and_critical() {
         let self_pid = current_pid();
         let list = try_enumerate_running_processes().expect("live snapshot must succeed");
-        assert!(!list.is_empty(), "expected at least one running user process");
-        assert!(list.iter().all(|p| p.pid != self_pid && p.pid != 0 && p.pid != 4));
+        assert!(
+            !list.is_empty(),
+            "expected at least one running user process"
+        );
+        assert!(
+            list.iter()
+                .all(|p| p.pid != self_pid && p.pid != 0 && p.pid != 4)
+        );
         assert!(list.iter().all(|p| !is_critical_process(&p.name)));
         assert!(list.iter().any(|p| p.memory_bytes > 0));
         assert!(list.iter().any(|p| p.creation_time.is_some()));
@@ -1911,7 +2006,11 @@ mod tests {
         let status = child.wait().expect("reap terminated child");
         assert!(!status.success(), "terminated process should exit non-zero");
 
-        let scores = storage.lock().unwrap().all_frecency_scores(1_700_000_000).unwrap();
+        let scores = storage
+            .lock()
+            .unwrap()
+            .all_frecency_scores(1_700_000_000)
+            .unwrap();
         assert!(!scores.contains_key(&target.id));
     }
 
@@ -1951,7 +2050,9 @@ mod tests {
         let hits = engine.query(&format!("kill {fixture_name}"), ViewMode::Root);
         let group_item = hits
             .iter()
-            .find(|item| item.id.starts_with("proc_app:") && item.title.eq_ignore_ascii_case(&fixture_name))
+            .find(|item| {
+                item.id.starts_with("proc_app:") && item.title.eq_ignore_ascii_case(&fixture_name)
+            })
             .expect("grouped fixture entry must appear");
         assert!(group_item.actions[0].title.contains("Kill All"));
 

@@ -89,13 +89,19 @@ impl SearchEngine {
     }
 
     pub fn invalidate_frecency_cache(&self) {
-        *self.frecency_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .frecency_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn frecency_scores(&self, now_epoch: i64) -> Arc<HashMap<String, f64>> {
         let wall_now = now_epoch_secs();
         {
-            let guard = self.frecency_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self
+                .frecency_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = guard.as_ref()
                 && wall_now.saturating_sub(cache.loaded_at) < FRECENCY_CACHE_TTL_SECS
                 && now_epoch.abs_diff(cache.now_epoch) <= FRECENCY_CACHE_TTL_SECS as u64
@@ -110,7 +116,10 @@ impl SearchEngine {
                 .and_then(|s| s.all_frecency_scores(now_epoch).ok())
                 .unwrap_or_default(),
         );
-        *self.frecency_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(FrecencyCache {
+        *self
+            .frecency_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(FrecencyCache {
             now_epoch,
             loaded_at: wall_now,
             scores: Arc::clone(&scores),
@@ -192,7 +201,8 @@ impl SearchEngine {
         generation: u64,
         now_epoch: i64,
     ) -> Option<Vec<ResultItem>> {
-        self.query_with_meta(raw_query, mode, generation, now_epoch).map(|(r, _, _)| r)
+        self.query_with_meta(raw_query, mode, generation, now_epoch)
+            .map(|(r, _, _)| r)
     }
 
     pub fn query_with_meta(
@@ -208,7 +218,10 @@ impl SearchEngine {
 
     fn route_decision(&self, raw_query: &str, current_mode: &ViewMode) -> RouteDecision {
         let (mode, effective_query) = self.route_query(raw_query, current_mode);
-        RouteDecision { mode, effective_query }
+        RouteDecision {
+            mode,
+            effective_query,
+        }
     }
 
     fn query_with_decision(
@@ -243,8 +256,9 @@ impl SearchEngine {
                 if is_provider_disabled(p.id(), &prefs.disabled_providers) {
                     continue;
                 }
-                if let Some(rest) =
-                    p.prefix().and_then(|pfx| strip_ascii_prefix_ci(trimmed_raw, pfx))
+                if let Some(rest) = p
+                    .prefix()
+                    .and_then(|pfx| strip_ascii_prefix_ci(trimmed_raw, pfx))
                 {
                     matched_prefix = Some((p.id(), rest.trim().to_string()));
                     break;
@@ -338,7 +352,10 @@ impl QueryWorker {
         F: Fn(QueryResponse) + Send + 'static,
     {
         let mailbox: Arc<(Mutex<MailboxState>, Condvar)> = Arc::new((
-            Mutex::new(MailboxState { pending: None, closed: false }),
+            Mutex::new(MailboxState {
+                pending: None,
+                closed: false,
+            }),
             Condvar::new(),
         ));
         let worker_mailbox = Arc::clone(&mailbox);
@@ -396,7 +413,11 @@ impl QueryWorker {
         let (lock, cvar) = &*self.mailbox;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.engine.next_generation();
-        state.pending = Some(QueryRequest { raw_query, mode, generation });
+        state.pending = Some(QueryRequest {
+            raw_query,
+            mode,
+            generation,
+        });
         drop(state);
         cvar.notify_one();
         generation
@@ -419,7 +440,8 @@ impl Drop for QueryWorker {
 
 fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let head = input.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| &input[prefix.len()..])
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &input[prefix.len()..])
 }
 
 fn is_provider_disabled(provider_id: &str, disabled: &std::collections::HashSet<String>) -> bool {
@@ -488,7 +510,11 @@ fn rank_results(
     };
     let q = stripped.trim();
     let is_smart_paste = matches!(ctx.mode, ViewMode::SmartPaste);
-    let q_lower = if is_smart_paste { String::new() } else { q.to_lowercase() };
+    let q_lower = if is_smart_paste {
+        String::new()
+    } else {
+        q.to_lowercase()
+    };
     let pattern = (!q.is_empty() && !is_smart_paste)
         .then(|| Pattern::parse(q, CaseMatching::Smart, Normalization::Smart));
     let mut utf32_buf = Vec::new();
@@ -600,7 +626,10 @@ fn rank_results(
         });
         let suggestion_cap = 6;
         let overflow: Vec<RankedCandidate> = if frecency_hits.len() > suggestion_cap {
-            frecency_hits.drain(suggestion_cap..).map(|(item, _)| item).collect()
+            frecency_hits
+                .drain(suggestion_cap..)
+                .map(|(item, _)| item)
+                .collect()
         } else {
             Vec::new()
         };
@@ -613,7 +642,9 @@ fn rank_results(
                 .then_with(|| a.title_lower.cmp(&b.title_lower))
         });
         let favorite_count = fav_hits.len().min(MAX_RESULTS);
-        let suggestion_count = frecency_hits.len().min(MAX_RESULTS.saturating_sub(favorite_count));
+        let suggestion_count = frecency_hits
+            .len()
+            .min(MAX_RESULTS.saturating_sub(favorite_count));
         let mut out: Vec<ResultItem> = fav_hits.into_iter().map(|(_, c)| c.item).collect();
         out.extend(frecency_hits.into_iter().map(|(c, _)| c.item));
         out.extend(ranked.into_iter().map(|c| c.item));
@@ -677,10 +708,7 @@ fn score_item_match(
         bonus += 50_000;
     } else if title_lower.starts_with(q_lower) {
         bonus += 20_000;
-    } else if q_lower.len() >= 2
-        && q_lower.len() <= 16
-        && !title_lower.starts_with(q_lower)
-    {
+    } else if q_lower.len() >= 2 && q_lower.len() <= 16 && !title_lower.starts_with(q_lower) {
         fill_acronym(&item.title, acronym_scratch);
         if acronym_scratch.as_str() == q_lower {
             bonus += 22_000;
@@ -688,7 +716,10 @@ fn score_item_match(
             bonus += 18_000 + (2_000 / (acronym_scratch.len().max(1) as i64));
         }
     }
-    if title_lower.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q_lower) && !w.is_empty()) {
+    if title_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.starts_with(q_lower) && !w.is_empty())
+    {
         bonus += 6_000;
     }
     if let Some(s) = pattern.score(Utf32Str::new(&item.title, buf), matcher) {
@@ -729,14 +760,18 @@ fn fill_acronym(title: &str, out: &mut String) {
 }
 
 pub fn ensure_known_action<'a>(action_id: &'a str, allowed: &[&str]) -> Result<&'a str> {
-    if allowed.contains(&action_id) { Ok(action_id) } else { bail!("unsupported action: {action_id}") }
+    if allowed.contains(&action_id) {
+        Ok(action_id)
+    } else {
+        bail!("unsupported action: {action_id}")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
     use crate::core::types::{IconSource, PreviewContent};
+    use std::sync::mpsc;
 
     struct StaticProvider {
         id: &'static str,
@@ -746,20 +781,35 @@ mod tests {
     }
 
     impl Provider for StaticProvider {
-        fn id(&self) -> &'static str { self.id }
-        fn supports_mode(&self, mode: &ViewMode) -> bool { *mode == self.mode }
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn supports_mode(&self, mode: &ViewMode) -> bool {
+            *mode == self.mode
+        }
         fn query(&self, ctx: &QueryContext) -> Vec<ResultItem> {
-            if self.abort_check { ctx.cancel_gen.fetch_add(1, Ordering::SeqCst); }
+            if self.abort_check {
+                ctx.cancel_gen.fetch_add(1, Ordering::SeqCst);
+            }
             self.items.clone()
         }
-        fn execute(&self, _: &str, _: &str, _: &ExecEnv) -> Result<ExecOutcome> { Ok(ExecOutcome::Hide) }
+        fn execute(&self, _: &str, _: &str, _: &ExecEnv) -> Result<ExecOutcome> {
+            Ok(ExecOutcome::Hide)
+        }
     }
 
     fn item(id: &str, title: &str) -> ResultItem {
         ResultItem {
-            id: id.into(), provider_id: "apps", title: title.into(), subtitle: String::new(),
-            badge: "App".into(), icon: IconSource::None, score: 0, preview: PreviewContent::None,
-            actions: Vec::new(), keywords: Vec::new(),
+            id: id.into(),
+            provider_id: "apps",
+            title: title.into(),
+            subtitle: String::new(),
+            badge: "App".into(),
+            icon: IconSource::None,
+            score: 0,
+            preview: PreviewContent::None,
+            actions: Vec::new(),
+            keywords: Vec::new(),
         }
     }
 
@@ -767,10 +817,14 @@ mod tests {
     fn acronym_prefix_priority_and_frecency_top_50() {
         let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
         let prov = Arc::new(StaticProvider {
-            id: "apps", mode: ViewMode::Root, abort_check: false,
+            id: "apps",
+            mode: ViewMode::Root,
+            abort_check: false,
             items: vec![
-                item("app:vsc", "Visual Studio Code"), item("app:wt", "Windows Terminal"),
-                item("app:other", "Very Slow Converter Utility"), item("app:vivaldi", "Vivaldi Browser"),
+                item("app:vsc", "Visual Studio Code"),
+                item("app:wt", "Windows Terminal"),
+                item("app:other", "Very Slow Converter Utility"),
+                item("app:vivaldi", "Vivaldi Browser"),
             ],
         });
         let engine = SearchEngine::new(vec![prov], Arc::clone(&storage));
@@ -778,11 +832,29 @@ mod tests {
         assert_eq!(engine.query("wt", ViewMode::Root)[0].id, "app:wt");
 
         let now = 1_700_000_000;
-        for _ in 0..8 { storage.lock().unwrap().record_launch_at("app:55", now - 60).unwrap(); }
-        let items = (0..80).map(|i| item(&format!("app:{i}"), &format!("Tool {i}"))).collect();
-        let engine2 = SearchEngine::new(vec![Arc::new(StaticProvider { id: "apps", mode: ViewMode::Root, items, abort_check: false })], storage);
+        for _ in 0..8 {
+            storage
+                .lock()
+                .unwrap()
+                .record_launch_at("app:55", now - 60)
+                .unwrap();
+        }
+        let items = (0..80)
+            .map(|i| item(&format!("app:{i}"), &format!("Tool {i}")))
+            .collect();
+        let engine2 = SearchEngine::new(
+            vec![Arc::new(StaticProvider {
+                id: "apps",
+                mode: ViewMode::Root,
+                items,
+                abort_check: false,
+            })],
+            storage,
+        );
         let generation = engine2.next_generation();
-        let res = engine2.query_with_generation("Tool", ViewMode::Root, generation, now).unwrap();
+        let res = engine2
+            .query_with_generation("Tool", ViewMode::Root, generation, now)
+            .unwrap();
         assert_eq!((res.len(), res[0].id.as_str()), (MAX_RESULTS, "app:55"));
     }
 
@@ -790,29 +862,84 @@ mod tests {
     fn prefix_routing_atomic_abort_and_worker() {
         let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
         let engine = SearchEngine::new(vec![], Arc::clone(&storage));
-        assert_eq!(engine.route_query("f report.pdf", &ViewMode::Root), (ViewMode::Files, "report.pdf".into()));
-        assert_eq!(engine.route_query("'Cargo.toml", &ViewMode::Root), (ViewMode::Files, "Cargo.toml".into()));
-        assert_eq!(engine.route_query("cb hello", &ViewMode::Root), (ViewMode::Clipboard, "hello".into()));
-        assert_eq!(engine.route_query("ai rust", &ViewMode::Root), (ViewMode::AiChat, "rust".into()));
-        assert_eq!(engine.route_query("kill chrome", &ViewMode::Root), (ViewMode::KillProcess, "chrome".into()));
-        assert_eq!(engine.route_query("Kill ", &ViewMode::Root), (ViewMode::KillProcess, "".into()));
-        assert_eq!(engine.route_query("kp node", &ViewMode::Root), (ViewMode::KillProcess, "node".into()));
-        assert_eq!(engine.route_query("sp 今天天气真不错", &ViewMode::Root), (ViewMode::SmartPaste, "今天天气真不错".into()));
-        assert_eq!(engine.route_query("SP ", &ViewMode::Root), (ViewMode::SmartPaste, "".into()));
-        assert_eq!(engine.route_query("你好", &ViewMode::Root), (ViewMode::Root, "你好".into()));
-        assert_eq!(engine.route_query("éé", &ViewMode::Root), (ViewMode::Root, "éé".into()));
+        assert_eq!(
+            engine.route_query("f report.pdf", &ViewMode::Root),
+            (ViewMode::Files, "report.pdf".into())
+        );
+        assert_eq!(
+            engine.route_query("'Cargo.toml", &ViewMode::Root),
+            (ViewMode::Files, "Cargo.toml".into())
+        );
+        assert_eq!(
+            engine.route_query("cb hello", &ViewMode::Root),
+            (ViewMode::Clipboard, "hello".into())
+        );
+        assert_eq!(
+            engine.route_query("ai rust", &ViewMode::Root),
+            (ViewMode::AiChat, "rust".into())
+        );
+        assert_eq!(
+            engine.route_query("kill chrome", &ViewMode::Root),
+            (ViewMode::KillProcess, "chrome".into())
+        );
+        assert_eq!(
+            engine.route_query("Kill ", &ViewMode::Root),
+            (ViewMode::KillProcess, "".into())
+        );
+        assert_eq!(
+            engine.route_query("kp node", &ViewMode::Root),
+            (ViewMode::KillProcess, "node".into())
+        );
+        assert_eq!(
+            engine.route_query("sp 今天天气真不错", &ViewMode::Root),
+            (ViewMode::SmartPaste, "今天天气真不错".into())
+        );
+        assert_eq!(
+            engine.route_query("SP ", &ViewMode::Root),
+            (ViewMode::SmartPaste, "".into())
+        );
+        assert_eq!(
+            engine.route_query("你好", &ViewMode::Root),
+            (ViewMode::Root, "你好".into())
+        );
+        assert_eq!(
+            engine.route_query("éé", &ViewMode::Root),
+            (ViewMode::Root, "éé".into())
+        );
 
-        let stale = Arc::new(StaticProvider { id: "apps", mode: ViewMode::Root, items: vec![item("app:1", "Notepad")], abort_check: true });
+        let stale = Arc::new(StaticProvider {
+            id: "apps",
+            mode: ViewMode::Root,
+            items: vec![item("app:1", "Notepad")],
+            abort_check: true,
+        });
         let engine2 = SearchEngine::new(vec![stale], Arc::clone(&storage));
         let generation = engine2.next_generation();
-        assert!(engine2.query_with_generation("note", ViewMode::Root, generation, 1_700_000_000).is_none());
+        assert!(
+            engine2
+                .query_with_generation("note", ViewMode::Root, generation, 1_700_000_000)
+                .is_none()
+        );
 
-        let live = Arc::new(StaticProvider { id: "apps", mode: ViewMode::Root, items: vec![item("app:np", "Notepad")], abort_check: false });
+        let live = Arc::new(StaticProvider {
+            id: "apps",
+            mode: ViewMode::Root,
+            items: vec![item("app:np", "Notepad")],
+            abort_check: false,
+        });
         let (tx, rx) = mpsc::channel();
-        let worker = QueryWorker::spawn(Arc::new(SearchEngine::new(vec![live], storage)), move |resp| { let _ = tx.send(resp); });
+        let worker = QueryWorker::spawn(
+            Arc::new(SearchEngine::new(vec![live], storage)),
+            move |resp| {
+                let _ = tx.send(resp);
+            },
+        );
         let g = worker.submit("note", ViewMode::Root);
         let resp = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        assert_eq!((resp.generation, resp.results[0].id.as_str()), (g, "app:np"));
+        assert_eq!(
+            (resp.generation, resp.results[0].id.as_str()),
+            (g, "app:np")
+        );
         assert_eq!(resp.routed_query, None);
     }
 
@@ -824,10 +951,16 @@ mod tests {
 
         let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
         let apps = Arc::new(StaticProvider {
-            id: "apps", mode: ViewMode::Root, items: vec![item("app:1", "Alpha")], abort_check: false,
+            id: "apps",
+            mode: ViewMode::Root,
+            items: vec![item("app:1", "Alpha")],
+            abort_check: false,
         });
         let sys = Arc::new(StaticProvider {
-            id: "system_commands", mode: ViewMode::Root, items: vec![item("sys:settings", "Wincast Settings")], abort_check: false,
+            id: "system_commands",
+            mode: ViewMode::Root,
+            items: vec![item("sys:settings", "Wincast Settings")],
+            abort_check: false,
         });
         let engine = SearchEngine::new(vec![apps, sys], storage);
         engine.update_prefs(|p| {
@@ -836,6 +969,9 @@ mod tests {
         });
         // "apps" is skipped, "system_commands" always remains active for Settings
         assert!(engine.query("Alpha", ViewMode::Root).is_empty());
-        assert_eq!(engine.query("Settings", ViewMode::Root)[0].id, "sys:settings");
+        assert_eq!(
+            engine.query("Settings", ViewMode::Root)[0].id,
+            "sys:settings"
+        );
     }
 }

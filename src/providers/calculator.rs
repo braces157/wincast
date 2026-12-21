@@ -55,7 +55,9 @@ impl InFlightGuard {
     fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self { flag: Arc::clone(flag) })
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
     }
 }
 
@@ -127,11 +129,7 @@ impl CalculatorProvider {
 
         let from_rate = *rates.get(&req.from)?;
         let to_rate = *rates.get(&req.to)?;
-        if !from_rate.is_finite()
-            || !to_rate.is_finite()
-            || from_rate <= 0.0
-            || to_rate <= 0.0
-        {
+        if !from_rate.is_finite() || !to_rate.is_finite() || from_rate <= 0.0 || to_rate <= 0.0 {
             return None;
         }
         let converted = req.amount / from_rate * to_rate;
@@ -145,9 +143,10 @@ impl CalculatorProvider {
     fn load_cached_rates(&self) -> Option<(Arc<HashMap<String, f64>>, bool)> {
         if let Ok(guard) = self.rates_cache.lock()
             && let Some(cached) = guard.as_ref()
-                && cached.loaded_at.elapsed() < CURRENCY_CACHE_TTL {
-                    return Some((Arc::clone(&cached.rates), cached.stale));
-                }
+            && cached.loaded_at.elapsed() < CURRENCY_CACHE_TTL
+        {
+            return Some((Arc::clone(&cached.rates), cached.stale));
+        }
 
         let rows = {
             let guard = self.storage.lock().ok()?;
@@ -181,10 +180,7 @@ impl CalculatorProvider {
     }
 
     fn retry_backoff_active(&self) -> bool {
-        let guard = self
-            .next_retry_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().is_some_and(|until| Instant::now() < *until)
     }
 
@@ -205,9 +201,7 @@ impl CalculatorProvider {
             .spawn(move || {
                 let _in_flight = in_flight;
                 let outcome = fetch_and_store_rates(&storage);
-                let mut retry = retry_for_thread
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut retry = retry_for_thread.lock().unwrap_or_else(|e| e.into_inner());
                 match outcome {
                     Ok(()) => {
                         *retry = None;
@@ -222,9 +216,7 @@ impl CalculatorProvider {
                 }
             });
         if spawn.is_err() {
-            let mut retry = next_retry_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut retry = next_retry_at.lock().unwrap_or_else(|e| e.into_inner());
             *retry = Some(Instant::now() + CURRENCY_RETRY_BACKOFF);
         }
     }
@@ -243,8 +235,8 @@ impl Provider for CalculatorProvider {
         if !matches!(ctx.mode, ViewMode::Root) || ctx.is_cancelled() {
             return Vec::new();
         }
-        let Some((value, subtitle)) =
-            self.evaluate_with_live_currency(&ctx.query, Some(ctx.prefs.enable_live_currency_rates))
+        let Some((value, subtitle)) = self
+            .evaluate_with_live_currency(&ctx.query, Some(ctx.prefs.enable_live_currency_rates))
         else {
             return Vec::new();
         };
@@ -342,9 +334,12 @@ fn looks_like_expression(s: &str) -> bool {
     if !has_digit {
         return false;
     }
-    let has_op = s
-        .bytes()
-        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'(' | b')' | b'!'));
+    let has_op = s.bytes().any(|b| {
+        matches!(
+            b,
+            b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'(' | b')' | b'!'
+        )
+    });
     if has_op || has_superscript {
         return true;
     }
@@ -468,7 +463,10 @@ mod tests {
         let start = Instant::now();
         let out = evaluate_math_bounded("999999^999999", EVAL_DEADLINE);
         let elapsed = start.elapsed();
-        assert!(out.is_none(), "expected abort on huge exponent, got {out:?}");
+        assert!(
+            out.is_none(),
+            "expected abort on huge exponent, got {out:?}"
+        );
         assert!(
             elapsed < Duration::from_millis(25),
             "abort took too long: {elapsed:?}"

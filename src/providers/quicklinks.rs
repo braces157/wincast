@@ -117,7 +117,12 @@ impl Provider for QuicklinksSnippetsProvider {
                 score: 100,
                 preview: PreviewContent::None,
                 actions: vec![ActionItem::new("open", "Open Library Settings", "Enter")],
-                keywords: vec!["create".into(), "new".into(), "add".into(), "quicklink".into()],
+                keywords: vec![
+                    "create".into(),
+                    "new".into(),
+                    "add".into(),
+                    "quicklink".into(),
+                ],
             });
         }
         if raw.is_empty() && matches!(ctx.mode, ViewMode::Snippets) {
@@ -131,7 +136,12 @@ impl Provider for QuicklinksSnippetsProvider {
                 score: 100,
                 preview: PreviewContent::None,
                 actions: vec![ActionItem::new("open", "Open Library Settings", "Enter")],
-                keywords: vec!["create".into(), "new".into(), "add".into(), "snippet".into()],
+                keywords: vec![
+                    "create".into(),
+                    "new".into(),
+                    "add".into(),
+                    "snippet".into(),
+                ],
             });
         }
 
@@ -145,7 +155,10 @@ impl Provider for QuicklinksSnippetsProvider {
         if let Some(rest) = item_id.strip_prefix("quicklink:") {
             let (ql_id, arg) = rest.split_once('\x1f').unwrap_or((rest, ""));
             if action_id == "delete" {
-                let guard = env.storage.lock().map_err(|_| anyhow!("storage poisoned"))?;
+                let guard = env
+                    .storage
+                    .lock()
+                    .map_err(|_| anyhow!("storage poisoned"))?;
                 guard.delete_quicklink(ql_id)?;
                 return Ok(ExecOutcome::RefreshResults);
             }
@@ -176,7 +189,10 @@ impl Provider for QuicklinksSnippetsProvider {
 
         if let Some(snip_id) = item_id.strip_prefix("snippet:") {
             if action_id == "delete" {
-                let guard = env.storage.lock().map_err(|_| anyhow!("storage poisoned"))?;
+                let guard = env
+                    .storage
+                    .lock()
+                    .map_err(|_| anyhow!("storage poisoned"))?;
                 guard.delete_snippet(snip_id)?;
                 return Ok(ExecOutcome::RefreshResults);
             }
@@ -412,7 +428,10 @@ mod tests {
 
         // Disable quicklinks only -> snippets still appear
         let mut ctx_no_ql = make_ctx("github", ViewMode::Root);
-        ctx_no_ql.prefs.disabled_providers.insert("quicklinks".into());
+        ctx_no_ql
+            .prefs
+            .disabled_providers
+            .insert("quicklinks".into());
         let res_no_ql = provider.query(&ctx_no_ql);
         assert!(res_no_ql.iter().all(|r| r.badge == "Snippet"));
         assert!(res_no_ql.iter().any(|r| r.id == "snippet:snip:gh"));

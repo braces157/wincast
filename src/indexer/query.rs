@@ -39,7 +39,9 @@ impl MatchPattern {
     /// Zero-allocation match for an ASCII haystack against an already-lowercased pattern.
     pub fn matches_ascii_ci(&self, haystack_ascii: &str) -> bool {
         match self {
-            Self::Substring(needle) => contains_ascii_ci(haystack_ascii.as_bytes(), needle.as_bytes()),
+            Self::Substring(needle) => {
+                contains_ascii_ci(haystack_ascii.as_bytes(), needle.as_bytes())
+            }
             Self::Wildcard(parts, starts_star, ends_star) => {
                 wildcard_match_ascii_ci(haystack_ascii.as_bytes(), parts, *starts_star, *ends_star)
             }
@@ -104,7 +106,10 @@ impl ParsedQuery {
                 }
                 continue;
             }
-            if let Some(rest) = lower.strip_prefix("folder:").or_else(|| lower.strip_prefix("dir:")) {
+            if let Some(rest) = lower
+                .strip_prefix("folder:")
+                .or_else(|| lower.strip_prefix("dir:"))
+            {
                 if !negated {
                     kind = KindFilter::FoldersOnly;
                 }
@@ -352,7 +357,11 @@ impl ParsedQuery {
                 return false;
             }
             let actual_ext = extract_ext_lower(lower_name);
-            if !self.extensions.iter().any(|(_, e)| e.as_str() == actual_ext) {
+            if !self
+                .extensions
+                .iter()
+                .any(|(_, e)| e.as_str() == actual_ext)
+            {
                 return false;
             }
         }
@@ -392,7 +401,10 @@ impl ParsedQuery {
 
     pub fn score_candidate(&self, lower_name: &str, is_dir: bool, depth: u8) -> i64 {
         let mut score: i64 = 10_000;
-        let name_stem = lower_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(lower_name);
+        let name_stem = lower_name
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(lower_name);
 
         for term in &self.terms {
             if term.negated || term.match_path {
@@ -575,10 +587,7 @@ fn find_qmark_substring<'a>(text: &'a str, pat: &str) -> Option<&'a str> {
 
 #[inline]
 pub(crate) fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
 }
 
 #[inline]
@@ -610,8 +619,7 @@ fn find_byte_pair(haystack: &[u8], lo: u8, hi: u8) -> Option<usize> {
         ]);
         let xlo = chunk ^ lo_mask;
         let xhi = chunk ^ hi_mask;
-        let m = (xlo.wrapping_sub(ONES) & !xlo & HIGHS)
-            | (xhi.wrapping_sub(ONES) & !xhi & HIGHS);
+        let m = (xlo.wrapping_sub(ONES) & !xlo & HIGHS) | (xhi.wrapping_sub(ONES) & !xhi & HIGHS);
         if m != 0 {
             let rel = (m.trailing_zeros() as usize) >> 3;
             if rel < 8 {

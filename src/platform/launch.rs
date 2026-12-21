@@ -93,7 +93,9 @@ pub fn shell_execute_on_monitor(opts: LaunchOptions<'_>) -> Result<()> {
     } else {
         HashSet::new()
     };
-    let expected_exe_lower = should_watch.then(|| resolve_expected_exe_lower(opts.file)).flatten();
+    let expected_exe_lower = should_watch
+        .then(|| resolve_expected_exe_lower(opts.file))
+        .flatten();
 
     // Delegate through Explorer's shell desktop COM object so launched apps are parented to
     // `explorer.exe` instead of `wincast.exe` (preventing Task Manager from rolling windowless
@@ -150,7 +152,9 @@ impl ComApartmentGuard {
         if hr.is_ok() {
             Ok(Self { needs_uninit: true })
         } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self { needs_uninit: false })
+            Ok(Self {
+                needs_uninit: false,
+            })
         } else {
             Err(hr.into())
         }
@@ -253,8 +257,14 @@ fn shell_execute_direct(opts: LaunchOptions<'_>) -> Result<Option<u32>> {
         fMask: mask,
         lpVerb: PCWSTR(verb_w.as_ptr()),
         lpFile: PCWSTR(file_w.as_ptr()),
-        lpParameters: args_w.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null()),
-        lpDirectory: dir_w.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null()),
+        lpParameters: args_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        lpDirectory: dir_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
         nShow: SW_SHOWNORMAL.0,
         Anonymous: if opts.target_monitor != 0 {
             SHELLEXECUTEINFOW_0 {
@@ -487,8 +497,10 @@ fn pick_new_window_candidate(
     identity: &LaunchIdentity,
     foreground_hwnd: isize,
 ) -> Option<isize> {
-    let new_windows: Vec<&WindowCandidate> =
-        current.iter().filter(|w| !before_hwnds.contains(&w.hwnd)).collect();
+    let new_windows: Vec<&WindowCandidate> = current
+        .iter()
+        .filter(|w| !before_hwnds.contains(&w.hwnd))
+        .collect();
     if new_windows.is_empty() {
         return None;
     }
@@ -590,7 +602,10 @@ fn inspect_app_window(hwnd: HWND, self_pid: u32) -> Option<WindowCandidate> {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
         }
-        if GetWindow(hwnd, GW_OWNER).ok().is_some_and(|owner| !owner.0.is_null()) {
+        if GetWindow(hwnd, GW_OWNER)
+            .ok()
+            .is_some_and(|owner| !owner.0.is_null())
+        {
             return None;
         }
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -672,11 +687,31 @@ mod tests {
     fn picks_spawned_pid_then_expected_exe_then_foreground_then_first_new_window() {
         let before: HashSet<isize> = [10, 20].into_iter().collect();
         let current = vec![
-            WindowCandidate { hwnd: 10, pid: 100, exe_lower: Some("old.exe".into()) },
-            WindowCandidate { hwnd: 20, pid: 200, exe_lower: Some("old2.exe".into()) },
-            WindowCandidate { hwnd: 30, pid: 300, exe_lower: Some("unrelated.exe".into()) },
-            WindowCandidate { hwnd: 40, pid: 400, exe_lower: Some("target.exe".into()) },
-            WindowCandidate { hwnd: 50, pid: 500, exe_lower: Some("target.exe".into()) },
+            WindowCandidate {
+                hwnd: 10,
+                pid: 100,
+                exe_lower: Some("old.exe".into()),
+            },
+            WindowCandidate {
+                hwnd: 20,
+                pid: 200,
+                exe_lower: Some("old2.exe".into()),
+            },
+            WindowCandidate {
+                hwnd: 30,
+                pid: 300,
+                exe_lower: Some("unrelated.exe".into()),
+            },
+            WindowCandidate {
+                hwnd: 40,
+                pid: 400,
+                exe_lower: Some("target.exe".into()),
+            },
+            WindowCandidate {
+                hwnd: 50,
+                pid: 500,
+                exe_lower: Some("target.exe".into()),
+            },
         ];
 
         // Prefers exact spawned PID match even if another new window is foreground
@@ -684,7 +719,10 @@ mod tests {
             pick_new_window_candidate(
                 &current,
                 &before,
-                &LaunchIdentity { spawned_pid: Some(400), expected_exe_lower: None },
+                &LaunchIdentity {
+                    spawned_pid: Some(400),
+                    expected_exe_lower: None
+                },
                 30,
             ),
             Some(40)
@@ -742,7 +780,10 @@ mod tests {
             pick_new_window_candidate(
                 &current[..2],
                 &before,
-                &LaunchIdentity { spawned_pid: Some(100), expected_exe_lower: None },
+                &LaunchIdentity {
+                    spawned_pid: Some(100),
+                    expected_exe_lower: None
+                },
                 10,
             ),
             None
@@ -752,7 +793,9 @@ mod tests {
     #[test]
     fn uri_scheme_and_missing_local_path_detection() {
         assert!(has_uri_scheme("https://example.com"));
-        assert!(has_uri_scheme("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(has_uri_scheme(
+            "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
         assert!(has_uri_scheme("ms-settings:appsfeatures"));
         assert!(!has_uri_scheme("C:\\Windows\\System32\\cmd.exe"));
         assert!(!has_uri_scheme("wt.exe"));
@@ -760,16 +803,30 @@ mod tests {
 
         let cmd_exe = test_system32_exe("cmd.exe");
         let cmd_exe_str = cmd_exe.to_string_lossy();
-        assert!(is_missing_local_path("C:\\wincast_missing_dir_9f2a\\nope.exe"));
+        assert!(is_missing_local_path(
+            "C:\\wincast_missing_dir_9f2a\\nope.exe"
+        ));
         assert!(!is_missing_local_path("shell:AppsFolder\\SomeApp!App"));
         assert!(!is_missing_local_path("https://example.com/path"));
         assert!(!is_missing_local_path("cmd.exe"));
         assert!(!is_missing_local_path(&cmd_exe_str));
 
-        assert_eq!(resolve_expected_exe_lower(&cmd_exe_str).as_deref(), Some("cmd.exe"));
-        assert_eq!(resolve_expected_exe_lower("WT.EXE").as_deref(), Some("wt.exe"));
-        assert_eq!(resolve_expected_exe_lower("https://example.com/app.exe"), None);
-        assert_eq!(resolve_expected_exe_lower("shell:AppsFolder\\Foo!App"), None);
+        assert_eq!(
+            resolve_expected_exe_lower(&cmd_exe_str).as_deref(),
+            Some("cmd.exe")
+        );
+        assert_eq!(
+            resolve_expected_exe_lower("WT.EXE").as_deref(),
+            Some("wt.exe")
+        );
+        assert_eq!(
+            resolve_expected_exe_lower("https://example.com/app.exe"),
+            None
+        );
+        assert_eq!(
+            resolve_expected_exe_lower("shell:AppsFolder\\Foo!App"),
+            None
+        );
 
         assert!(find_executable_on_path("cmd.exe").is_some());
         assert!(find_executable_on_path("wincast_definitely_missing_bin_9f2a.exe").is_none());
