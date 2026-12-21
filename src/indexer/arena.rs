@@ -2794,4 +2794,115 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, r"C:\test.rs");
     }
+
+    #[test]
+    fn snapshot_v1_golden_bytes_and_interned_names() {
+        let mut arena = FileArena::new();
+        let root = arena.add_root(r"C:\", 0, Some(5));
+        arena.begin_ntfs_bulk_load();
+        let a = arena.add_ntfs_node(root, "A", true, 1, 0, 6);
+        let dead = arena.add_ntfs_node(root, "gone", false, 1, 0, 7);
+        let b = arena.add_ntfs_node(root, "B", true, 1, 0, 8);
+        let first = arena.add_ntfs_node(a, "x", false, 2, 0, 9);
+        let second = arena.add_ntfs_node(b, "x", false, 2, 0, 10);
+        assert_eq!(
+            arena.nodes[first as usize].name_off,
+            arena.nodes[second as usize].name_off
+        );
+        arena.mark_dead(dead);
+        arena.cursors.push(VolumeCursor {
+            volume_id: 2,
+            drive_letter: b'C',
+            journal_id: 0x0102,
+            next_usn: -2,
+        });
+        let path = snapshot_temp_path(&std::env::temp_dir().join("golden.bin"));
+        arena.save_snapshot(&path).unwrap();
+        let expected = b"TCFX\x01\0\0\0\x01\0\0\0\x03\0\0\0C:\\\
+            \x01\0\0\0\x02C\x02\x01\0\0\0\0\0\0\xfe\xff\xff\xff\xff\xff\xff\xff\
+            \x05\0\0\0\x07\0\0\0\0\0\0\0\
+            \xff\xff\xff\xff\0\0\0\0\x03\0\0\0\x03\0\0\
+            \0\0\0\0\x03\0\0\0\x01\0\0\0\x03\x01\0\
+            \0\0\0\0\x04\0\0\0\x01\0\0\0\x03\x01\0\
+            \x01\0\0\0\x05\0\0\0\x01\0\0\0\x02\x02\0\
+            \x02\0\0\0\x06\0\0\0\x01\0\0\0\x02\x02\0C:\\ABxx";
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let loaded = FileArena::load_snapshot(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(loaded.reconstruct_path(3), r"C:\A\x");
+        assert_eq!(loaded.reconstruct_path(4), r"C:\B\x");
+    }
+
+    #[test]
+    fn optimized_search_matches_reference() {
+        let mut arena = FileArena::new();
+        let root = arena.add_root(r"C:\", 0, None);
+        let dir = arena.add_child(root, "Docs", true, 0, None, false);
+        let collision = (0..100_000)
+            .map(|n| format!("alpha.x{n}"))
+            .find(|name| hash_ext_raw(name) == hash_ext_raw("alpha.rs"))
+            .unwrap();
+        for name in [
+            "Alpha.RS",
+            "pre-alpha.txt",
+            "alphabet.rs",
+            "ALPHA-old.rs",
+            "CAFÉ.rs",
+            "café.TXT",
+            &collision,
+        ] {
+            arena.add_child(dir, name, false, 0, None, false);
+        }
+        for size in [
+            PARALLEL_SEARCH_THRESHOLD - 1,
+            PARALLEL_SEARCH_THRESHOLD,
+            PARALLEL_SEARCH_THRESHOLD + 1,
+        ] {
+            while arena.nodes.len() + 1 < size {
+                arena.add_child(root, "noise", false, 0, None, false);
+            }
+            arena.add_child(root, &format!("alpha-{size}.rs"), false, 0, None, false);
+            for query in [
+                "alpha",
+                "CAFÉ",
+                "alpha !old",
+                "file:al?h*.rs",
+                "ext:rs alpha",
+                r"path:docs alpha",
+                "folder:Docs",
+            ] {
+                let parsed = ParsedQuery::parse(query);
+                let mut reference = Vec::new();
+                for (id, &node) in arena.nodes.iter().enumerate() {
+                    let lower = arena.node_name(node).to_lowercase();
+                    if node.is_alive()
+                        && parsed.matches_name_fast(&lower, node.ext_hash(), node.is_dir())
+                        && (!parsed.needs_path
+                            || parsed
+                                .matches_path(&arena.reconstruct_path(id as u32).to_lowercase()))
+                    {
+                        reference.push((
+                            id,
+                            parsed.score_candidate(&lower, node.is_dir(), node.depth()),
+                        ));
+                    }
+                }
+                reference.sort_by_key(|&(id, score)| (Reverse(score), id));
+                assert!(!reference.is_empty(), "{query}");
+                let actual: Vec<_> = arena
+                    .search(query, 32, || false)
+                    .into_iter()
+                    .map(|hit| {
+                        let id = reference
+                            .iter()
+                            .find(|&&(id, _)| arena.reconstruct_path(id as u32) == hit.path)
+                            .unwrap()
+                            .0;
+                        (id, hit.score)
+                    })
+                    .collect();
+                assert_eq!(actual, reference, "{query} at {size}");
+            }
+        }
+    }
 }
