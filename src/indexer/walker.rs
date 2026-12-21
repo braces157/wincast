@@ -651,7 +651,14 @@ fn watch_root_loop(
                         rescan_requested.store(true, Ordering::Release);
                     }
                 } else {
-                    let events = parse_notify_buffer(&buf[..bytes_transferred as usize]);
+                    let events = buf
+                        .get(..bytes_transferred as usize)
+                        .map(parse_notify_buffer)
+                        .unwrap_or_default();
+                    if events.is_empty() {
+                        rescan_requested.store(true, Ordering::Release);
+                        continue;
+                    }
                     apply_watch_events(
                         &root_str,
                         volume_id,
@@ -829,48 +836,37 @@ fn entry_is_excluded(
     should_skip_walk_entry_with_excludes(name, attrs, is_dir, extra_excludes)
 }
 
-pub fn parse_notify_buffer(buf: &[u8]) -> Vec<(u32, String)> {
+pub fn parse_notify_buffer(mut buf: &[u8]) -> Vec<(u32, String)> {
+    const HEADER: usize = 12;
     let mut out = Vec::new();
-    let mut offset = 0usize;
-    while offset + 12 <= buf.len() {
-        let next_entry = u32::from_le_bytes([
-            buf[offset],
-            buf[offset + 1],
-            buf[offset + 2],
-            buf[offset + 3],
-        ]) as usize;
-        let action = u32::from_le_bytes([
-            buf[offset + 4],
-            buf[offset + 5],
-            buf[offset + 6],
-            buf[offset + 7],
-        ]);
-        let name_bytes = u32::from_le_bytes([
-            buf[offset + 8],
-            buf[offset + 9],
-            buf[offset + 10],
-            buf[offset + 11],
-        ]) as usize;
-        let name_start = offset + 12;
-        let Some(name_end) = name_start.checked_add(name_bytes) else {
-            break;
+    loop {
+        let Some(header) = buf.get(..HEADER) else {
+            return Vec::new();
         };
-        if name_end > buf.len() {
-            break;
+        let field = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+        let next = field(0) as usize;
+        let action = field(4);
+        let len = field(8) as usize;
+        if len == 0 || !len.is_multiple_of(2) || len > buf.len() - HEADER {
+            return Vec::new();
         }
-        let units: Vec<u16> = buf[name_start..name_end]
+        let end = HEADER + len;
+        let units: Vec<_> = buf[HEADER..end]
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|c| u16::from_le_bytes(*c))
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         out.push((action, String::from_utf16_lossy(&units)));
-        if next_entry == 0 {
-            break;
+        if next == 0 {
+            return out;
         }
-        offset = offset.saturating_add(next_entry);
+        if next < end || !next.is_multiple_of(4) || next > buf.len() - HEADER {
+            return Vec::new();
+        }
+        buf = &buf[next..];
     }
-    out
 }
 
 fn relative_path_has_skipped_dir(rel_path: &str, extra_excludes: &[String]) -> bool {

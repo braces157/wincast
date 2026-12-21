@@ -177,11 +177,11 @@ fn scan_single_ntfs_volume(
             return Err(err)
                 .with_context(|| format!("FSCTL_ENUM_USN_DATA pass 1 failed on {letter}:"));
         }
-        if bytes_returned < 8 {
-            break;
+        if !(8..=buf.len()).contains(&(bytes_returned as usize)) {
+            return Err(anyhow!("invalid MFT response length"));
         }
         let next_frn = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
-        for_each_usn_record_v2(
+        visit_usn_records(
             &buf[8..bytes_returned as usize],
             |frn, parent_frn, _usn, _reason, attributes, raw_name| {
                 if (attributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 || frn == root_frn {
@@ -209,7 +209,7 @@ fn scan_single_ntfs_volume(
                 });
                 dir_pos_by_frn.insert(frn, pos);
             },
-        );
+        )?;
         med.StartFileReferenceNumber = next_frn;
     }
 
@@ -320,11 +320,11 @@ fn scan_single_ntfs_volume(
             return Err(err)
                 .with_context(|| format!("FSCTL_ENUM_USN_DATA pass 2 failed on {letter}:"));
         }
-        if bytes_returned < 8 {
-            break;
+        if !(8..=buf.len()).contains(&(bytes_returned as usize)) {
+            return Err(anyhow!("invalid MFT response length"));
         }
         let next_frn = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
-        for_each_usn_record_v2(
+        visit_usn_records(
             &buf[8..bytes_returned as usize],
             |frn, parent_frn, _usn, _reason, attributes, raw_name| {
                 if (attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
@@ -344,7 +344,7 @@ fn scan_single_ntfs_volume(
                 let depth = arena.node_depth(parent_idx).saturating_add(1);
                 arena.add_ntfs_node(parent_idx, name, false, depth, volume_id, frn);
             },
-        );
+        )?;
         med.StartFileReferenceNumber = next_frn;
     }
 
@@ -430,17 +430,16 @@ fn tail_usn_journal(
             thread::sleep(Duration::from_millis(500));
             continue;
         }
-        if bytes_returned < 8 {
-            thread::sleep(Duration::from_millis(250));
-            continue;
+        if !(8..=buf.len()).contains(&(bytes_returned as usize)) {
+            request_rebuild();
+            return;
         }
         let next_usn = i64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
-        read_data.StartUsn = next_usn;
 
         let mut had_records = false;
         if bytes_returned > 8 {
             let mut ops: Vec<TailUsnOp> = Vec::new();
-            for_each_usn_record_v2(
+            if visit_usn_records(
                 &buf[8..bytes_returned as usize],
                 |frn, parent_frn, usn, reason, attributes, raw_name| {
                     had_records = true;
@@ -507,7 +506,13 @@ fn tail_usn_journal(
                         name: decode_utf16le(raw_name),
                     }));
                 },
-            );
+            )
+            .is_err()
+            {
+                // Discard this batch and its pending renames without skipping a corrupt record.
+                request_rebuild();
+                return;
+            }
 
             if !ops.is_empty()
                 && let Ok(mut guard) = arena.write()
@@ -542,6 +547,7 @@ fn tail_usn_journal(
                 }
             }
         }
+        read_data.StartUsn = next_usn;
         if !had_records {
             thread::sleep(Duration::from_millis(250));
         }
@@ -623,34 +629,46 @@ pub fn apply_usn_record(arena: &mut FileArena, volume_id: u8, rec: &UsnRecord) {
     arena.upsert_by_frn(volume_id, rec.frn, rec.parent_frn, &rec.name, rec.is_dir());
 }
 
-pub fn for_each_usn_record_v2(buf: &[u8], mut f: impl FnMut(u64, u64, i64, u32, u32, &[u8])) {
-    let mut off = 0usize;
-    while off + 60 <= buf.len() {
-        let rec_len =
-            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-        if rec_len < 60 || off + rec_len > buf.len() {
-            break;
-        }
-        let major = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-        if major == 2 {
-            let frn = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap_or([0; 8]));
-            let parent_frn =
-                u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap_or([0; 8]));
-            let usn = i64::from_le_bytes(buf[off + 24..off + 32].try_into().unwrap_or([0; 8]));
-            let reason = u32::from_le_bytes(buf[off + 40..off + 44].try_into().unwrap_or([0; 4]));
-            let attributes =
-                u32::from_le_bytes(buf[off + 52..off + 56].try_into().unwrap_or([0; 4]));
-            let name_len = u16::from_le_bytes([buf[off + 56], buf[off + 57]]) as usize;
-            let name_off = u16::from_le_bytes([buf[off + 58], buf[off + 59]]) as usize;
+pub fn for_each_usn_record_v2(buf: &[u8], f: impl FnMut(u64, u64, i64, u32, u32, &[u8])) {
+    let _ = visit_usn_records(buf, f);
+}
 
-            let start = off.saturating_add(name_off);
-            let end = start.saturating_add(name_len);
-            if end <= off + rec_len {
-                f(frn, parent_frn, usn, reason, attributes, &buf[start..end]);
-            }
+fn visit_usn_records(
+    mut buf: &[u8],
+    mut f: impl FnMut(u64, u64, i64, u32, u32, &[u8]),
+) -> Result<()> {
+    const HEADER: usize = 60;
+    while !buf.is_empty() {
+        let header = buf.get(..HEADER).context("truncated USN v2 header")?;
+        let len = u32::from_le_bytes(header[..4].try_into()?) as usize;
+        let major = u16::from_le_bytes(header[4..6].try_into()?);
+        if major != 2 || len < HEADER || len > buf.len() || !len.is_multiple_of(8) {
+            return Err(anyhow!("invalid USN v2 record"));
         }
-        off += rec_len;
+        let (record, rest) = buf.split_at(len);
+        let name_len = u16::from_le_bytes(header[56..58].try_into()?) as usize;
+        let offset = u16::from_le_bytes(header[58..60].try_into()?) as usize;
+        if offset < HEADER
+            || !offset.is_multiple_of(2)
+            || !name_len.is_multiple_of(2)
+            || name_len == 0
+        {
+            return Err(anyhow!("invalid USN filename range"));
+        }
+        let name = record
+            .get(offset..offset + name_len)
+            .context("truncated USN filename")?;
+        f(
+            u64::from_le_bytes(header[8..16].try_into()?),
+            u64::from_le_bytes(header[16..24].try_into()?),
+            i64::from_le_bytes(header[24..32].try_into()?),
+            u32::from_le_bytes(header[40..44].try_into()?),
+            u32::from_le_bytes(header[52..56].try_into()?),
+            name,
+        );
+        buf = rest;
     }
+    Ok(())
 }
 
 fn decode_utf16le_into(raw_bytes: &[u8], out: &mut String) {
@@ -673,7 +691,7 @@ fn decode_utf16le(raw_bytes: &[u8]) -> String {
 
 pub fn parse_usn_records_v2(buf: &[u8]) -> Vec<UsnRecord> {
     let mut out = Vec::new();
-    for_each_usn_record_v2(buf, |frn, parent_frn, usn, reason, attributes, raw_name| {
+    if visit_usn_records(buf, |frn, parent_frn, usn, reason, attributes, raw_name| {
         out.push(UsnRecord {
             frn,
             parent_frn,
@@ -682,7 +700,11 @@ pub fn parse_usn_records_v2(buf: &[u8]) -> Vec<UsnRecord> {
             attributes,
             name: decode_utf16le(raw_name),
         });
-    });
+    })
+    .is_err()
+    {
+        return Vec::new();
+    }
     out
 }
 
@@ -860,5 +882,37 @@ mod tests {
         assert!(arena.search("folder:moved", 1, || false)[0].is_dir);
         let child = arena.upsert_by_frn(0, 18, 17, "child", false);
         assert_eq!(arena.reconstruct_path(child), r"C:\moved\child");
+    }
+
+    #[test]
+    fn rejects_malformed_usn_and_notify_records() {
+        use crate::indexer::walker::parse_notify_buffer;
+        let record = build_usn_v2(10, 5, 1, USN_REASON_FILE_CREATE, 0, "a");
+        for n in 0..record.len() {
+            assert!(parse_usn_records_v2(&record[..n]).is_empty());
+        }
+        for (field, bad) in [
+            (0, 59u16),
+            (0, 65),
+            (4, 3),
+            (56, 3),
+            (56, 6),
+            (58, 58),
+            (58, 61),
+        ] {
+            let mut corrupt = record.clone();
+            corrupt[field..field + 2].copy_from_slice(&bad.to_le_bytes());
+            assert!(parse_usn_records_v2(&[&record[..], &corrupt].concat()).is_empty());
+        }
+
+        let notify = [0u8, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, b'x', 0, 0, 0];
+        for n in 0..14 {
+            assert!(parse_notify_buffer(&notify[..n]).is_empty());
+        }
+        for (field, bad) in [(0, 4), (0, 12), (0, 15), (0, 16), (0, 32), (8, 3), (8, 6)] {
+            let mut corrupt = notify;
+            corrupt[field] = bad;
+            assert!(parse_notify_buffer(&corrupt).is_empty());
+        }
     }
 }
