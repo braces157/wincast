@@ -41,7 +41,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::indexer::arena::{FileArena, FileHit};
+use crate::indexer::arena::{FileArena, FileHit, VolumeCursor};
 use crate::indexer::ntfs_usn::{scan_all_ntfs_volumes, spawn_usn_journal_watchers};
 
 pub const NTFS_SERVICE_NAME: &str = "WincastNtfsIndex";
@@ -64,12 +64,66 @@ pub struct ServiceStatusInfo {
     pub volumes: Vec<char>,
 }
 
+#[derive(Default)]
+enum ServicePhase {
+    #[default]
+    Scanning,
+    Ready(Vec<char>),
+    RebuildRequested,
+    Failed,
+}
+
+#[derive(Default)]
 struct ServiceShared {
     arena: Arc<RwLock<FileArena>>,
-    volumes: RwLock<Vec<char>>,
-    ready: AtomicBool,
-    rebuild_requested: Arc<AtomicBool>,
-    rebuild_in_progress: AtomicBool,
+    phase: RwLock<ServicePhase>,
+}
+
+impl ServiceShared {
+    fn request_rebuild(&self) {
+        let mut phase = self.phase.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(*phase, ServicePhase::Ready(_) | ServicePhase::Failed) {
+            *phase = ServicePhase::RebuildRequested;
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.phase
+            .read()
+            .is_ok_and(|p| matches!(*p, ServicePhase::Ready(_)))
+    }
+
+    fn status_response(&self) -> Vec<u8> {
+        if let Ok(phase) = self.phase.read()
+            && let ServicePhase::Ready(volumes) = &*phase
+            && let Ok(arena) = self.arena.read()
+        {
+            return encode_status_response(true, arena.alive_count() as u64, volumes);
+        }
+        encode_status_response(false, 0, &[])
+    }
+
+    fn rescan(
+        &self,
+        scan: impl FnOnce() -> Result<(FileArena, Vec<char>)>,
+    ) -> Result<Vec<VolumeCursor>> {
+        *self.phase.write().unwrap_or_else(|e| e.into_inner()) = ServicePhase::Scanning;
+        // Drop the previous arena before allocating a replacement.
+        *self.arena.write().unwrap_or_else(|e| e.into_inner()) = FileArena::new();
+        match scan() {
+            Ok((arena, volumes)) => {
+                let cursors = arena.cursors.clone();
+                *self.arena.write().unwrap_or_else(|e| e.into_inner()) = arena;
+                *self.phase.write().unwrap_or_else(|e| e.into_inner()) =
+                    ServicePhase::Ready(volumes);
+                Ok(cursors)
+            }
+            Err(err) => {
+                *self.phase.write().unwrap_or_else(|e| e.into_inner()) = ServicePhase::Failed;
+                Err(err)
+            }
+        }
+    }
 }
 
 struct OwnedScHandle(SC_HANDLE);
@@ -375,13 +429,7 @@ fn report_service_state(
 }
 
 fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()> {
-    let shared = Arc::new(ServiceShared {
-        arena: Arc::new(RwLock::new(FileArena::new())),
-        volumes: RwLock::new(Vec::new()),
-        ready: AtomicBool::new(false),
-        rebuild_requested: Arc::new(AtomicBool::new(false)),
-        rebuild_in_progress: AtomicBool::new(false),
-    });
+    let shared = Arc::new(ServiceShared::default());
 
     let indexer_shared = Arc::clone(&shared);
     let indexer_stop = Arc::clone(&stop);
@@ -483,16 +531,9 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
 
 fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
-        shared.rebuild_in_progress.store(true, Ordering::SeqCst);
-        shared.rebuild_requested.store(false, Ordering::SeqCst);
-        // Release any previous arena before scanning so rebuild never doubles peak RAM.
-        if let Ok(mut guard) = shared.arena.write() {
-            *guard = FileArena::new();
-        }
-        let (arena, vols) = match scan_all_ntfs_volumes(&stop) {
-            Ok(result) => result,
+        let cursors = match shared.rescan(|| scan_all_ntfs_volumes(&stop)) {
+            Ok(cursors) => cursors,
             Err(_) => {
-                shared.rebuild_in_progress.store(false, Ordering::SeqCst);
                 for _ in 0..20 {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -502,14 +543,6 @@ fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
                 continue;
             }
         };
-        let cursors = arena.cursors.clone();
-        if let Ok(mut guard) = shared.arena.write() {
-            *guard = arena;
-        }
-        if let Ok(mut vguard) = shared.volumes.write() {
-            *vguard = vols;
-        }
-        shared.ready.store(true, Ordering::SeqCst);
         // SAFETY: Compacting our own process heap and trimming the working set releases
         // temporary scan pages back to Windows.
         unsafe {
@@ -524,11 +557,12 @@ fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
             cursors,
             Arc::clone(&shared.arena),
             Arc::clone(&watch_stop),
-            Arc::clone(&shared.rebuild_requested),
+            {
+                let shared = Arc::clone(&shared);
+                Arc::new(move || shared.request_rebuild())
+            },
         );
-        shared.rebuild_in_progress.store(false, Ordering::SeqCst);
-
-        while !stop.load(Ordering::Relaxed) && !shared.rebuild_requested.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && shared.ready() {
             thread::sleep(Duration::from_millis(200));
         }
         watch_stop.store(true, Ordering::SeqCst);
@@ -547,34 +581,27 @@ fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, stop: HANDLE, shared: &Ser
         return;
     };
     let resp = match cmd {
-        CMD_STATUS => {
-            let count = shared
-                .arena
-                .read()
-                .map(|a| a.alive_count() as u64)
-                .unwrap_or(0);
-            let vols = shared.volumes.read().map(|v| v.clone()).unwrap_or_default();
-            encode_status_response(shared.ready.load(Ordering::Relaxed), count, &vols)
-        }
+        CMD_STATUS => shared.status_response(),
         CMD_SEARCH => {
-            let hits = if let Some((query, limit)) = decode_search_request(&req) {
-                shared
-                    .arena
-                    .read()
-                    .map(|a| a.search(&query, limit as usize, || io.cancelled()))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            let Some((query, limit)) = decode_search_request(&req) else {
+                return;
             };
-            encode_search_response(&hits)
+            let Ok(phase) = shared.phase.read() else {
+                return;
+            };
+            if !matches!(*phase, ServicePhase::Ready(_)) {
+                // A client may still have cached a previously ready status.
+                vec![0]
+            } else {
+                let Ok(arena) = shared.arena.read() else {
+                    return;
+                };
+                let hits = arena.search(&query, limit as usize, || io.cancelled());
+                encode_search_response(&hits)
+            }
         }
         CMD_REBUILD => {
-            if !shared.rebuild_in_progress.load(Ordering::SeqCst) {
-                shared.rebuild_requested.store(true, Ordering::SeqCst);
-                if shared.rebuild_in_progress.load(Ordering::SeqCst) {
-                    shared.rebuild_requested.store(false, Ordering::SeqCst);
-                }
-            }
+            shared.request_rebuild();
             vec![1u8]
         }
         _ => vec![0u8],
@@ -894,13 +921,8 @@ mod tests {
         let root = arena.add_root(r"D:\", 0, Some(5));
         arena.add_child(root, "needle.rs", false, 0, Some(6), false);
 
-        let shared = Arc::new(ServiceShared {
-            arena: Arc::new(RwLock::new(arena)),
-            volumes: RwLock::new(vec!['D']),
-            ready: AtomicBool::new(true),
-            rebuild_requested: Arc::new(AtomicBool::new(false)),
-            rebuild_in_progress: AtomicBool::new(false),
-        });
+        let shared = Arc::new(ServiceShared::default());
+        shared.rescan(|| Ok((arena, vec!['D']))).unwrap();
 
         let srv_pipe_name = pipe_name.clone();
         let srv_shared = Arc::clone(&shared);
@@ -1037,5 +1059,30 @@ mod tests {
         for h in [pipe, ev, stop] {
             unsafe { CloseHandle(h) }.unwrap();
         }
+    }
+
+    #[test]
+    fn rebuild_failure_reports_unready() {
+        let shared = ServiceShared::default();
+        let status = || decode_status_response(&shared.status_response()).unwrap();
+        shared.rescan(|| Ok((FileArena::new(), vec!['D']))).unwrap();
+        assert!(status().ready);
+        shared.request_rebuild();
+        assert!(!status().ready);
+        let result = shared.rescan(|| {
+            assert!(!status().ready);
+            bail!("scan failed")
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            status(),
+            ServiceStatusInfo {
+                ready: false,
+                indexed_count: 0,
+                volumes: vec![]
+            }
+        );
+        shared.rescan(|| Ok((FileArena::new(), vec!['C']))).unwrap();
+        assert!(status().ready);
     }
 }

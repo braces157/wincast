@@ -360,13 +360,13 @@ pub fn spawn_usn_journal_watchers(
     cursors: Vec<VolumeCursor>,
     arena: Arc<RwLock<FileArena>>,
     stop: Arc<AtomicBool>,
-    rebuild_requested: Arc<AtomicBool>,
+    request_rebuild: Arc<dyn Fn() + Send + Sync>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
     for cursor in cursors {
         let arena_c = Arc::clone(&arena);
         let stop_c = Arc::clone(&stop);
-        let rebuild_c = Arc::clone(&rebuild_requested);
+        let rebuild_c = Arc::clone(&request_rebuild);
         let h = thread::Builder::new()
             .name(format!("wincast-usn-{}", cursor.drive_letter as char))
             .spawn(move || {
@@ -383,7 +383,7 @@ fn tail_usn_journal(
     cursor: VolumeCursor,
     arena: Arc<RwLock<FileArena>>,
     stop: Arc<AtomicBool>,
-    rebuild_requested: Arc<AtomicBool>,
+    request_rebuild: Arc<dyn Fn() + Send + Sync>,
 ) {
     let letter = cursor.drive_letter as char;
     let Ok(vol_handle) = open_volume_handle(letter) else {
@@ -424,7 +424,7 @@ fn tail_usn_journal(
             let err = unsafe { GetLastError() }.0;
             // ERROR_JOURNAL_NOT_ACTIVE (1179) or ERROR_JOURNAL_ENTRY_DELETED (1181)
             if err == 1179 || err == 1181 {
-                rebuild_requested.store(true, Ordering::SeqCst);
+                request_rebuild();
                 return;
             }
             thread::sleep(Duration::from_millis(500));

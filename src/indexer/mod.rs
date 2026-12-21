@@ -240,7 +240,7 @@ impl FileIndexManager {
             .read()
             .map(|a| a.search(query, limit, is_cancelled))
             .unwrap_or_default();
-        (hits, self.status())
+        (hits, self.local_status())
     }
 
     pub fn status(&self) -> IndexBackendStatus {
@@ -251,6 +251,10 @@ impl FileIndexManager {
                 ready: svc.ready,
             };
         }
+        self.local_status()
+    }
+
+    fn local_status(&self) -> IndexBackendStatus {
         let (count, roots) = self
             .arena
             .read()
@@ -307,6 +311,8 @@ impl FileIndexManager {
             && svc.ready
             && trigger_service_rebuild()
         {
+            self.cached_service_status(true);
+            self.notify_wake();
             return;
         }
         self.rebuild_requested.store(true, Ordering::SeqCst);
@@ -390,11 +396,11 @@ fn local_indexer_loop(
     if enable_service_probe {
         let fresh = query_service_status();
         last_service_probe = Some(Instant::now());
-        service_active = fresh.is_some();
+        service_active = service_ready(fresh.as_ref());
         update_service_cache(service_cache.as_ref(), ntfs_active_cached.as_ref(), fresh);
     }
 
-    // Only load the local snapshot into RAM if the NTFS service is NOT active.
+    // A reachable service can still be scanning or retrying a failed scan.
     if !service_active && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path) {
         if cached.total_slots() > cached.alive_count() {
             cached.compact();
@@ -415,11 +421,12 @@ fn local_indexer_loop(
             let probe_due = last_service_probe
                 .map(|probed_at| probed_at.elapsed() >= SERVICE_PROBE_INTERVAL)
                 .unwrap_or(true)
-                || rebuild_now;
+                || rebuild_now
+                || service_active != ntfs_active_cached.load(Ordering::Acquire);
             if probe_due {
                 let fresh = query_service_status();
                 last_service_probe = Some(Instant::now());
-                let now_active = fresh.is_some();
+                let now_active = service_ready(fresh.as_ref());
                 update_service_cache(service_cache.as_ref(), ntfs_active_cached.as_ref(), fresh);
                 if now_active != service_active {
                     service_active = now_active;
@@ -427,11 +434,18 @@ fn local_indexer_loop(
                         if let Some(w) = watcher.take() {
                             w.stop();
                         }
+                        if dirty.load(Ordering::Acquire) {
+                            save_snapshot_now(&arena, &snapshot_path, &dirty);
+                        }
                         // Free local arena RAM while the NTFS service owns indexing.
                         if let Ok(mut guard) = arena.write() {
                             *guard = FileArena::new();
                         }
                         dirty.store(false, Ordering::Release);
+                    } else if let Ok(cached) = FileArena::load_snapshot(&snapshot_path)
+                        && let Ok(mut guard) = arena.write()
+                    {
+                        *guard = cached;
                     }
                     first_pass = true;
                 }
@@ -506,12 +520,16 @@ fn local_indexer_loop(
     }
 }
 
+fn service_ready(status: Option<&ServiceStatusInfo>) -> bool {
+    status.is_some_and(|status| status.ready)
+}
+
 fn update_service_cache(
     cache: &Mutex<ServiceCache>,
     ntfs_active_cached: &AtomicBool,
     status: Option<ServiceStatusInfo>,
 ) {
-    ntfs_active_cached.store(status.is_some(), Ordering::Release);
+    ntfs_active_cached.store(service_ready(status.as_ref()), Ordering::Release);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.checked_at = Some(Instant::now());
     guard.status = status;
@@ -607,5 +625,22 @@ mod tests {
         mgr.shutdown();
         assert!(snap.exists(), "snapshot file should be persisted");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unready_service_keeps_local_fallback() {
+        let mut status = ServiceStatusInfo {
+            ready: false,
+            indexed_count: 0,
+            volumes: vec![],
+        };
+        assert!(!service_ready(Some(&status)));
+        let active = AtomicBool::new(true);
+        let cache = Mutex::new(ServiceCache::default());
+        update_service_cache(&cache, &active, Some(status.clone()));
+        assert!(!active.load(Ordering::Acquire));
+        assert!(cache.lock().unwrap().status.is_some());
+        status.ready = true;
+        assert!(service_ready(Some(&status)));
     }
 }
