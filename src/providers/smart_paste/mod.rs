@@ -10,6 +10,7 @@ use crate::core::types::{ExecEnv, ExecOutcome, QueryContext, ResultItem, ViewMod
 use crate::extensions::ai_chat::AiConfig;
 use crate::providers::Provider;
 use anyhow::{Result, anyhow};
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
 use ai::run_ai_transform_blocking;
@@ -32,16 +33,18 @@ pub const ITEM_CLEAN_URL: &str = "sp:clean_url";
 pub const ITEM_FIX_GRAMMAR: &str = "sp:grammar";
 pub const ITEM_SUMMARIZE: &str = "sp:summarize";
 
+const MAX_RETAINED_SNAPSHOTS: usize = 16;
+
 pub struct SmartPasteProvider {
     ai_config: Arc<RwLock<AiConfig>>,
-    last_source: RwLock<Option<(u64, SourceSnapshot)>>,
+    snapshots: RwLock<VecDeque<(u64, SourceSnapshot)>>,
 }
 
 impl SmartPasteProvider {
     pub fn new(ai_config: Arc<RwLock<AiConfig>>) -> Self {
         Self {
             ai_config,
-            last_source: RwLock::new(None),
+            snapshots: RwLock::new(VecDeque::new()),
         }
     }
 
@@ -69,15 +72,25 @@ impl SmartPasteProvider {
             SourceSnapshot::Empty
         };
         let items = self.build_catalog(&snapshot, from_clipboard);
-        let mut last = self.last_source.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshots = self.snapshots.write().unwrap_or_else(|e| e.into_inner());
         if ctx.is_cancelled()
-            || last
-                .as_ref()
+            || snapshots
+                .back()
                 .is_some_and(|(generation, _)| *generation > ctx.generation)
         {
             return Vec::new();
         }
-        *last = Some((ctx.generation, snapshot));
+        if let Some((_, existing)) = snapshots
+            .iter_mut()
+            .find(|(generation, _)| *generation == ctx.generation)
+        {
+            *existing = snapshot;
+        } else {
+            if snapshots.len() >= MAX_RETAINED_SNAPSHOTS {
+                snapshots.pop_front();
+            }
+            snapshots.push_back((ctx.generation, snapshot));
+        }
         items
     }
 }
@@ -101,16 +114,25 @@ impl Provider for SmartPasteProvider {
 
     fn execute(&self, item_id: &str, action_id: &str, env: &ExecEnv) -> Result<ExecOutcome> {
         // Direct callers may provide an explicit source before the first query.
-        // Once queried, even an empty or oversized snapshot is authoritative.
-        let snapshot = self
-            .last_source
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(_, source)| source.clone())
-            .unwrap_or_else(|| {
-                SourceSnapshot::capture(env.clipboard_text.as_deref().unwrap_or_default())
-            });
+        // When a query generation is bound, only that immutable snapshot may run.
+        let snapshot = {
+            let snapshots = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(generation) = env.query_generation {
+                match snapshots.iter().rev().find(|(g, _)| *g == generation) {
+                    Some((_, source)) => source.clone(),
+                    None => {
+                        return Err(anyhow!("Smart Paste source changed — retry your selection"));
+                    }
+                }
+            } else {
+                snapshots
+                    .back()
+                    .map(|(_, source)| source.clone())
+                    .unwrap_or_else(|| {
+                        SourceSnapshot::capture(env.clipboard_text.as_deref().unwrap_or_default())
+                    })
+            }
+        };
         let source = match snapshot {
             SourceSnapshot::Empty => {
                 return Ok(ExecOutcome::Toast(

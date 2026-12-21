@@ -1,58 +1,36 @@
-use super::{RouteDecision, SearchEngine, ViewMode};
+use super::{SearchEngine, ViewMode};
 
 impl SearchEngine {
     pub fn detect_prefix_switch(raw_query: &str) -> Option<(ViewMode, String)> {
+        const PREFIXES: &[(&str, ViewMode)] = &[
+            ("f ", ViewMode::Files),
+            ("'", ViewMode::Files),
+            ("cb ", ViewMode::Clipboard),
+            ("ai ", ViewMode::AiChat),
+            ("sn ", ViewMode::Snippets),
+            ("ql ", ViewMode::Quicklinks),
+            ("wm ", ViewMode::WindowManager),
+            ("w ", ViewMode::WindowManager),
+            ("kill ", ViewMode::KillProcess),
+            ("kp ", ViewMode::KillProcess),
+            ("sp ", ViewMode::SmartPaste),
+        ];
         let trimmed = raw_query.trim_start();
-        if let Some(rest) =
-            strip_ascii_prefix_ci(trimmed, "f ").or_else(|| trimmed.strip_prefix('\''))
-        {
-            return Some((ViewMode::Files, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "cb ") {
-            return Some((ViewMode::Clipboard, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "ai ") {
-            return Some((ViewMode::AiChat, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "sn ") {
-            return Some((ViewMode::Snippets, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "ql ") {
-            return Some((ViewMode::Quicklinks, rest.trim().to_string()));
-        }
-        if let Some(rest) =
-            strip_ascii_prefix_ci(trimmed, "wm ").or_else(|| strip_ascii_prefix_ci(trimmed, "w "))
-        {
-            return Some((ViewMode::WindowManager, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "kill ") {
-            return Some((ViewMode::KillProcess, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "kp ") {
-            return Some((ViewMode::KillProcess, rest.trim().to_string()));
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "sp ") {
-            return Some((ViewMode::SmartPaste, rest.trim().to_string()));
+        for (prefix, mode) in PREFIXES {
+            if let Some(rest) = strip_ascii_prefix_ci(trimmed, prefix) {
+                return Some((mode.clone(), rest.trim().to_owned()));
+            }
         }
         None
     }
 
     pub fn route_query(&self, raw_query: &str, current_mode: &ViewMode) -> (ViewMode, String) {
-        if !current_mode.is_root() {
-            return (current_mode.clone(), raw_query.trim().to_string());
-        }
-        if let Some(switched) = Self::detect_prefix_switch(raw_query) {
+        if current_mode.is_root()
+            && let Some(switched) = Self::detect_prefix_switch(raw_query)
+        {
             return switched;
         }
-        (ViewMode::Root, raw_query.trim().to_string())
-    }
-
-    pub(super) fn route_decision(&self, raw_query: &str, current_mode: &ViewMode) -> RouteDecision {
-        let (mode, effective_query) = self.route_query(raw_query, current_mode);
-        RouteDecision {
-            mode,
-            effective_query,
-        }
+        (current_mode.clone(), raw_query.trim().to_owned())
     }
 }
 

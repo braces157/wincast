@@ -26,7 +26,6 @@ fn arena_search_mutations_and_snapshot_roundtrip() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, r"D:\wincast\src\main.rs");
 
-    // Live path upsert & rename
     arena.upsert_by_path(r"D:\wincast\README.md", false, 0);
     arena.rename_by_path(r"D:\wincast\README.md", r"D:\wincast\GUIDE.md", false, 0);
     assert!(arena.search("readme", 10, || false).is_empty());
@@ -34,11 +33,9 @@ fn arena_search_mutations_and_snapshot_roundtrip() {
     assert_eq!(guide.len(), 1);
     assert_eq!(guide[0].path, r"D:\wincast\GUIDE.md");
 
-    // Fuzzy fallback
     let fuzzy = arena.search("crgtl", 10, || false);
     assert!(fuzzy.iter().any(|h| h.name == "Cargo.toml"));
 
-    // Snapshot round-trip
     let tmp = std::env::temp_dir().join(format!("wincast_arena_{}.bin", std::process::id()));
     arena.save_snapshot(&tmp).unwrap();
     let loaded = FileArena::load_snapshot(&tmp).unwrap();
@@ -442,4 +439,27 @@ fn cancellation_can_reenter_fuzzy_search() {
         false
     });
     assert_eq!(hits[0].name, "alpha");
+}
+
+#[test]
+fn ntfs_volume_rollback_discards_partial_nodes() {
+    let mut arena = FileArena::with_capacity(16);
+    arena.begin_ntfs_bulk_load();
+    let c_root = arena.add_root(r"C:\", 0, Some(5));
+    arena.add_ntfs_node(c_root, "keep.txt", false, 1, 0, 10);
+
+    let checkpoint = arena.ntfs_checkpoint();
+    let d_root = arena.add_root(r"D:\", 1, Some(5));
+    let d_dir = arena.add_ntfs_node(d_root, "partial_dir", true, 1, 1, 20);
+    arena.add_ntfs_node(d_dir, "partial.txt", false, 2, 1, 21);
+
+    arena.rollback_ntfs_volume(1, checkpoint);
+    arena.finalize_ntfs();
+
+    assert_eq!(arena.alive_count(), 2);
+    assert!(arena.contains_frn(0, 5));
+    assert!(!arena.contains_frn(1, 5));
+    assert!(!arena.contains_frn(1, 20));
+    assert!(arena.search("partial", 10, || false).is_empty());
+    assert_eq!(arena.search("keep", 10, || false).len(), 1);
 }

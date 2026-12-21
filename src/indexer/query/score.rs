@@ -1,10 +1,6 @@
-use super::{
-    KindFilter, ParsedQuery, eq_ascii_ci, is_word_boundary_match_ascii_ci, starts_with_ascii_ci,
-};
+use super::{KindFilter, ParsedQuery, is_word_boundary_match_ascii_ci, starts_with_ascii_ci};
 
 impl ParsedQuery {
-    /// Zero-copy scoring for ASCII names: matches and scores directly on bytes
-    /// without allocating or lowercasing into a scratch buffer.
     pub fn score_candidate_ascii_ci(&self, raw_ascii: &str, is_dir: bool, depth: u8) -> i64 {
         let bytes = raw_ascii.as_bytes();
         let mut score: i64 = 10_000;
@@ -19,7 +15,7 @@ impl ParsedQuery {
             }
             if let Some(lit) = term.pattern.as_literal() {
                 let lit_bytes = lit.as_bytes();
-                if eq_ascii_ci(bytes, lit_bytes) || eq_ascii_ci(stem, lit_bytes) {
+                if bytes.eq_ignore_ascii_case(lit_bytes) || stem.eq_ignore_ascii_case(lit_bytes) {
                     score += 30_000;
                 } else if starts_with_ascii_ci(bytes, lit_bytes) {
                     score += 18_000;

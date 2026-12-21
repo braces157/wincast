@@ -30,16 +30,16 @@ fn root_empty_section_rank(item: &ResultItem) -> u8 {
 
 pub(super) fn rank_results(
     items: Vec<ResultItem>,
-    query: &str,
     frecency: &HashMap<String, f64>,
     ctx: &QueryContext,
 ) -> Option<(Vec<ResultItem>, usize, usize)> {
-    let stripped = if matches!(ctx.mode, ViewMode::Files) {
-        strip_file_operator_tokens(query)
+    let stripped;
+    let q = if matches!(ctx.mode, ViewMode::Files) {
+        stripped = strip_file_operator_tokens(&ctx.query);
+        stripped.trim()
     } else {
-        query.trim().to_string()
+        ctx.query.trim()
     };
-    let q = stripped.trim();
     let is_smart_paste = matches!(ctx.mode, ViewMode::SmartPaste);
     let q_lower = if is_smart_paste {
         String::new()
@@ -143,7 +143,6 @@ pub(super) fn rank_results(
         }
     }
 
-    // Raycast-style empty Root: Favorites -> Suggestions -> strictly grouped sections.
     if ctx.mode.is_root() && q.is_empty() {
         fav_hits.sort_by_key(|(pos, _)| *pos);
         frecency_hits.sort_by(|a, b| {
@@ -179,7 +178,6 @@ pub(super) fn rank_results(
         return Some((out, favorite_count, suggestion_count));
     }
 
-    // Raycast-style typed Root: Calculator -> relevance-ordered Results -> inline Files.
     if ctx.mode.is_root() {
         keep_top_and_sort(&mut ranked, MAX_RESULTS, |a, b| {
             let bucket = |it: &ResultItem| match it.provider_id {

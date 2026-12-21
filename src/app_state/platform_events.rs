@@ -76,7 +76,10 @@ pub fn handle_platform_event(
             }
         }
         PlatformEvent::ClipboardText {
-            text, source_app, ..
+            text,
+            source_app,
+            capture_epoch,
+            ..
         } => {
             let (allowed, limit) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
@@ -86,11 +89,14 @@ pub fn handle_platform_event(
                 )
             };
             if allowed {
-                rt.clip_tx.enqueue(ClipboardPersistJob::Text {
-                    text,
-                    source_app,
-                    limit,
-                });
+                rt.clip_tx.enqueue_at_epoch(
+                    capture_epoch,
+                    ClipboardPersistJob::Text {
+                        text,
+                        source_app,
+                        limit,
+                    },
+                );
             }
         }
         PlatformEvent::ClipboardImage {
@@ -99,6 +105,7 @@ pub fn handle_platform_event(
             width,
             height,
             source_app,
+            capture_epoch,
         } => {
             let (allowed, limit, max_image_mb) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
@@ -109,21 +116,25 @@ pub fn handle_platform_event(
                 )
             };
             if allowed {
-                rt.clip_tx.enqueue(ClipboardPersistJob::Image {
-                    hash,
-                    png_bytes,
-                    width,
-                    height,
-                    source_app,
-                    limit,
-                    max_image_mb,
-                });
+                rt.clip_tx.enqueue_at_epoch(
+                    capture_epoch,
+                    ClipboardPersistJob::Image {
+                        hash,
+                        png_bytes,
+                        width,
+                        height,
+                        source_app,
+                        limit,
+                        max_image_mb,
+                    },
+                );
             }
         }
         PlatformEvent::ClipboardFiles {
             hash,
             paths,
             source_app,
+            capture_epoch,
         } => {
             let (allowed, limit) = {
                 let s = rt.settings.read().unwrap_or_else(|e| e.into_inner());
@@ -133,12 +144,15 @@ pub fn handle_platform_event(
                 )
             };
             if allowed && !paths.is_empty() {
-                rt.clip_tx.enqueue(ClipboardPersistJob::Files {
-                    hash,
-                    paths,
-                    source_app,
-                    limit,
-                });
+                rt.clip_tx.enqueue_at_epoch(
+                    capture_epoch,
+                    ClipboardPersistJob::Files {
+                        hash,
+                        paths,
+                        source_app,
+                        limit,
+                    },
+                );
             }
         }
         PlatformEvent::HotkeyTriggered { id } => dispatch_custom_hotkey(rt, ui, win_weak, id),

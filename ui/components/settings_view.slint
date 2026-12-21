@@ -111,7 +111,6 @@ export component SettingsView inherits Rectangle {
     VerticalLayout {
         spacing: 0px;
 
-        // Top bar (46px)
         Rectangle {
             height: 46px;
             background: transparent;
@@ -288,7 +287,6 @@ export component SettingsView inherits Rectangle {
                         }
                     }
 
-                    // Theme-matched vertical scrollbar when content overflows
                     if pane_scroll.content-height > pane_scroll.height: Rectangle {
                         x: parent.width - 9px;
                         y: 6px;
@@ -331,7 +329,6 @@ export component SettingsView inherits Rectangle {
             }
         }
 
-        // Bottom strip (34px)
         Rectangle {
             height: 34px;
             background: Theme.surface_subtle;

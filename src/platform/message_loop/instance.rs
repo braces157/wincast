@@ -108,9 +108,7 @@ pub(super) fn create_broadcast_window(hinstance: Option<HINSTANCE>) -> Option<HW
     };
     let _ = unsafe { RegisterClassW(&wc) };
 
-    // Hidden top-level tool window (never shown) so HWND_BROADCAST messages such as
-    // Wincast_Toggle, Wincast_Show, and WM_SETTINGCHANGE reach Wincast even though
-    // Win32 never delivers broadcasts to HWND_MESSAGE windows.
+    // HWND_MESSAGE windows never receive HWND_BROADCAST, so use a hidden top-level window.
     unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

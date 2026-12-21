@@ -1,3 +1,4 @@
+use crate::core::to_wide_null;
 use crate::indexer::arena::FileHit;
 
 mod codec;
@@ -39,11 +40,5 @@ pub fn query_service_search(query: &str, limit: usize) -> Option<Vec<FileHit>> {
 }
 
 pub fn trigger_service_rebuild() -> bool {
-    send_pipe_request(&[CMD_REBUILD])
-        .ok()
-        .is_some_and(|r| r.first().copied() == Some(1))
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    send_pipe_request(&[CMD_REBUILD]).is_ok_and(|r| r.first() == Some(&1))
 }

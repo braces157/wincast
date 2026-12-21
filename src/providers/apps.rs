@@ -427,7 +427,7 @@ fn executable_path(path: &Path) -> Option<String> {
     if !ext.eq_ignore_ascii_case("lnk") {
         return None;
     }
-    let wide: Vec<u16> = path.to_str()?.encode_utf16().chain([0]).collect();
+    let wide = crate::core::to_wide_null(path.to_str()?);
     let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     // Drop both COM interfaces before balancing a successful CoInitializeEx.
     let resolved = (|| unsafe {

@@ -89,6 +89,30 @@ impl FileArena {
         self.nodes.len()
     }
 
+    pub(crate) fn ntfs_checkpoint(&self) -> (usize, usize, usize) {
+        (self.nodes.len(), self.names.len(), self.alive_count)
+    }
+
+    pub(crate) fn rollback_ntfs_volume(
+        &mut self,
+        volume_id: u8,
+        checkpoint: (usize, usize, usize),
+    ) {
+        let (nodes_len, names_len, alive_count) = checkpoint;
+        self.nodes.truncate(nodes_len);
+        self.names.truncate(names_len);
+        self.alive_count = alive_count;
+        if let Some(intern) = self.names_intern.as_deref_mut() {
+            let cutoff = names_len as u32;
+            for slot in intern.iter_mut() {
+                if slot.0 >= cutoff {
+                    *slot = (0, 0);
+                }
+            }
+        }
+        self.frn_store.clear_volume(volume_id);
+    }
+
     #[inline]
     pub(crate) fn get_frn(&self, volume_id: u8, frn: u64) -> Option<u32> {
         let idx = self.frn_store.get(volume_id, frn)?;

@@ -99,7 +99,7 @@ fn expand_command(command: &str) -> Option<String> {
         fn ExpandEnvironmentStringsW(source: *const u16, dest: *mut u16, size: u32) -> u32;
     }
 
-    let source: Vec<_> = command.encode_utf16().chain([0]).collect();
+    let source = crate::core::to_wide_null(command);
     let mut expanded = vec![0u16; MAX_STARTUP_VALUE_BYTES as usize / size_of::<u16>()];
     // SAFETY: source is NUL terminated and the capacity is in UTF-16 units.
     let written = unsafe {
@@ -166,7 +166,7 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
     if enabled {
         let exe = std::env::current_exe().context("resolve current executable path")?;
         let command = startup_command_for_exe(&exe);
-        let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = crate::core::to_wide_null(&command);
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 wide.as_ptr().cast::<u8>(),

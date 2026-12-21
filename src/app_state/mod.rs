@@ -31,7 +31,7 @@ use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 pub use actions::execute_selected_action;
-pub(crate) use actions::{handle_outcome, paste_or_warn, quicklink_hotkey_id};
+pub(crate) use actions::{handle_outcome, quicklink_hotkey_id};
 pub use clipboard_persist::{
     ClipboardPersistJob, ClipboardRuntime, spawn_clipboard_persist_worker,
 };
@@ -71,6 +71,7 @@ pub struct UiState {
     pub dock_targets: Vec<(String, &'static str)>,
     pub selected_index: usize,
     pub current_gen: u64,
+    pub results_generation: u64,
     launcher_session: u64,
     pub accept_responses: bool,
     pub all_actions: Vec<ActionItem>,
@@ -90,6 +91,7 @@ impl Default for UiState {
             dock_targets: Vec::new(),
             selected_index: 0,
             current_gen: 0,
+            results_generation: 0,
             launcher_session: 0,
             accept_responses: true,
             all_actions: Vec::new(),

@@ -58,8 +58,7 @@ struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
     fn acquire() -> anyhow::Result<Option<Self>> {
-        let name = single_instance_mutex_name();
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = crate::core::to_wide_null(&single_instance_mutex_name());
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }?;
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             let _ = unsafe { CloseHandle(handle) };
@@ -132,11 +131,7 @@ fn main() -> anyhow::Result<()> {
     let ui = Rc::new(RefCell::new(UiState::new()));
 
     let app = AppWindow::new()?;
-    let initial_settings = rt
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let initial_settings = rt.settings_snapshot();
     let sys_dark = system_uses_dark_mode();
     apply_settings_to_runtime(&rt, &app, &initial_settings, sys_dark);
     runtime::spawn_clipboard_cleanup(&rt, &initial_settings);
@@ -157,11 +152,12 @@ fn main() -> anyhow::Result<()> {
     wire_settings_callbacks(&app, &rt, &ui);
     window::wire_window_events(&app, &rt, &ui);
 
-    let msg_handle = MessageLoopHandle::start(move |evt| {
-        let _ = slint::invoke_from_event_loop(move || {
-            with_ui_ctx(|rt, ui, weak| handle_platform_event(rt, ui, weak, evt));
-        });
-    })?;
+    let msg_handle =
+        MessageLoopHandle::start_with_clear_epoch(rt.clip_tx.clear_epoch(), move |evt| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui_ctx(|rt, ui, weak| handle_platform_event(rt, ui, weak, evt));
+            });
+        })?;
     apply_initial_loop_settings(&initial_settings, &rt, &msg_handle);
     *rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg_handle);
 

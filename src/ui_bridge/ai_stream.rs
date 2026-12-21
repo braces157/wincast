@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use slint::{ModelRc, SharedString, VecModel, Weak};
 
-use crate::app_state::{SharedRuntime, UiState, cancel_ai_stream, paste_or_warn, show_toast};
+use crate::app_state::{SharedRuntime, UiState, cancel_ai_stream, handle_outcome, show_toast};
+use crate::core::types::ExecOutcome;
 use crate::extensions::ai_chat::{AiStreamEvent, start_stream};
 use crate::inspector::parse_ai_markdown_blocks;
 use crate::platform::paste::copy_text_to_clipboard;
@@ -135,7 +136,7 @@ pub fn handle_ai_copy_answer(
     win_weak: &Weak<AppWindow>,
     win: &AppWindow,
 ) {
-    let text = win.get_ai_response().to_string();
+    let text = win.get_ai_response();
     if text.trim().is_empty() {
         return;
     }
@@ -155,7 +156,7 @@ pub fn handle_ai_paste_answer(
     if text.trim().is_empty() {
         return;
     }
-    paste_or_warn(rt, ui, win_weak, win, Ok(text));
+    handle_outcome(rt, ui, win_weak, win, ExecOutcome::PasteText(text));
 }
 
 pub fn handle_ai_regenerate(rt: &Arc<SharedRuntime>, win_weak: &Weak<AppWindow>, win: &AppWindow) {

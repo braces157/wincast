@@ -2,7 +2,6 @@ use anyhow::{Result, anyhow};
 
 use super::win32::current_pid;
 
-/// Critical Windows kernel and session processes that must never be offered for termination.
 const CRITICAL_PROCESSES: &[&str] = &[
     "system",
     "idle",
@@ -34,14 +33,12 @@ pub struct ProcessInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessTarget {
-    /// Grouped application entry scoped by executable identity (`exe_hash` when available).
     App {
         primary_pid: u32,
         primary_creation_time: Option<u64>,
         exe_hash: Option<String>,
         name: String,
     },
-    /// Specific single PID validated by `creation_time` before termination.
     SinglePid {
         pid: u32,
         creation_time: Option<u64>,

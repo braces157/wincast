@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 use tray::init_tray;
@@ -73,6 +73,7 @@ pub enum PlatformEvent {
         hash: String,
         text: String,
         source_app: Option<String>,
+        capture_epoch: u64,
     },
     ClipboardImage {
         hash: String,
@@ -80,11 +81,13 @@ pub enum PlatformEvent {
         width: u32,
         height: u32,
         source_app: Option<String>,
+        capture_epoch: u64,
     },
     ClipboardFiles {
         hash: String,
         paths: Vec<PathBuf>,
         source_app: Option<String>,
+        capture_epoch: u64,
     },
     TrayOpen,
     TraySettings,
@@ -148,20 +151,32 @@ fn wake_loop(wake: &OwnedHandle) {
 }
 
 impl MessageLoopHandle {
-    pub fn start(on_event: impl Fn(PlatformEvent) + Send + Sync + 'static) -> Result<Self> {
+    pub fn start_with_clear_epoch(
+        clear_epoch: Arc<AtomicU64>,
+        on_event: impl Fn(PlatformEvent) + Send + Sync + 'static,
+    ) -> Result<Self> {
         let on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync> = Arc::new(on_event);
         let commands = Arc::new(Commands::default());
         // Auto-reset events coalesce sends without consuming Win32 message queue slots.
         let event = unsafe { CreateEventW(None, false, false, None)? };
         // SAFETY: CreateEventW returned a fresh handle and transfers ownership to us.
         let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
-        let image_encoder = ImageEncoder::spawn(Arc::clone(&wake))?;
+        let image_encoder = ImageEncoder::spawn(Arc::clone(&wake), Arc::clone(&clear_epoch))?;
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let th_commands = Arc::clone(&commands);
         let th_wake = Arc::clone(&wake);
         let join = std::thread::Builder::new()
             .name("wincast-win32-loop".to_string())
-            .spawn(move || run_loop(on_event, th_commands, th_wake, image_encoder, ready_tx))?;
+            .spawn(move || {
+                run_loop(
+                    on_event,
+                    th_commands,
+                    th_wake,
+                    clear_epoch,
+                    image_encoder,
+                    ready_tx,
+                )
+            })?;
 
         match ready_rx.recv() {
             Ok(Ok(_)) => {}
@@ -206,6 +221,7 @@ impl Drop for MessageLoopHandle {
 struct LoopState {
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     window_alive: Cell<bool>,
+    clear_epoch: Arc<AtomicU64>,
     image_encoder: ImageEncoder,
     launcher_messages: LauncherMessages,
     broadcast_hwnd: Cell<Option<HWND>>,
@@ -218,6 +234,7 @@ fn run_loop(
     on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     commands: Arc<Commands>,
     wake: Arc<OwnedHandle>,
+    clear_epoch: Arc<AtomicU64>,
     image_encoder: ImageEncoder,
     ready_tx: mpsc::Sender<Result<()>>,
 ) {
@@ -267,6 +284,7 @@ fn run_loop(
     let mut state = Box::new(LoopState {
         on_event: Arc::clone(&on_event),
         window_alive: Cell::new(true),
+        clear_epoch,
         image_encoder,
         launcher_messages,
         broadcast_hwnd: Cell::new(broadcast_hwnd),

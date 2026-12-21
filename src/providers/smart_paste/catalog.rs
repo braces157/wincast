@@ -98,7 +98,6 @@ impl SmartPasteProvider {
             ));
         }
 
-        // 1. Fast Translate -> English (Google Translate gtx)
         let tr_preview = if source.is_empty() {
             PreviewContent::Rich {
                 title: "Translate → English".into(),
@@ -109,15 +108,13 @@ impl SmartPasteProvider {
             }
         } else if let Some(hit) = cached_tr {
             let translated_chars = hit.translated.chars().count();
-            let translated_preview = hit.translated;
-            let detected_lang_name = hit.detected_lang_name;
             PreviewContent::Rich {
                 title: "Translate → English".into(),
-                text: translated_preview,
+                text: hit.translated,
                 is_code: false,
                 image_path: None,
                 meta: vec![
-                    PreviewMetaRow::new("Detected", detected_lang_name),
+                    PreviewMetaRow::new("Detected", hit.detected_lang_name),
                     PreviewMetaRow::new("Engine", "Google Translate (Cached)"),
                     PreviewMetaRow::new(
                         "Length",
@@ -167,7 +164,6 @@ impl SmartPasteProvider {
             tr_preview,
         ));
 
-        // 2. AI Natural Translate -> English
         let ai_cfg = self.current_ai_config();
         let ai_engine_label = format!("{} · {}", ai_cfg.backend.as_str(), ai_cfg.model);
         items.push(make_sp_item(
@@ -190,7 +186,6 @@ impl SmartPasteProvider {
             },
         ));
 
-        // 3. Clean Plain Text (Offline)
         let cleaned_chars = cleaned_text.chars().count();
         let cleaned_preview = if source.is_empty() {
             source_tag.clone()
@@ -220,7 +215,6 @@ impl SmartPasteProvider {
             },
         ));
 
-        // 4. Fix Grammar & Polish (AI)
         items.push(make_sp_item(
             ITEM_FIX_GRAMMAR,
             "Fix Grammar & Polish",
@@ -241,11 +235,10 @@ impl SmartPasteProvider {
             },
         ));
 
-        // 5. Join into Single Line (Offline)
         let single_line = join_cleaned_single_line(&cleaned_text);
         let single_line_chars = single_line.chars().count();
         let single_line_preview = if source.is_empty() {
-            source_tag.clone()
+            source_tag
         } else {
             preview_text(&single_line)
         };
@@ -272,7 +265,6 @@ impl SmartPasteProvider {
             },
         ));
 
-        // 6. Summarize (AI)
         items.push(make_sp_item(
             ITEM_SUMMARIZE,
             "Summarize",

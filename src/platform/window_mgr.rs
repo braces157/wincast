@@ -489,7 +489,7 @@ mod tests {
     fn transfer_rect_to_monitor_preserves_bounds_across_different_monitors() {
         let src = Rect::new(1920, 0, 3840, 1040);
         let dst = Rect::new(0, 0, 1280, 720);
-        let win = Rect::new(2120, 100, 3520, 1000); // 1400x900 on larger secondary monitor
+        let win = Rect::new(2120, 100, 3520, 1000);
 
         let moved = transfer_rect_to_monitor(win, src, dst);
         assert!(moved.left >= dst.left && moved.right <= dst.right);
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(moved.height(), 720);
 
         let left_dst = Rect::new(-1920, 0, 0, 1040);
-        let small = Rect::new(2220, 150, 3020, 750); // 800x600
+        let small = Rect::new(2220, 150, 3020, 750);
         let moved_left = transfer_rect_to_monitor(small, src, left_dst);
         assert!(moved_left.left >= left_dst.left && moved_left.right <= left_dst.right);
         assert_eq!((moved_left.width(), moved_left.height()), (800, 600));

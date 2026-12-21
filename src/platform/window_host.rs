@@ -44,9 +44,7 @@ pub enum LauncherSize {
     Compact,
     Default,
     Large,
-    /// Legacy alias mapped to `Default` (750x475) during transition.
     Normal,
-    /// Legacy alias mapped to `Default` (750x475); split preview never changes window size.
     SplitPreview,
     Custom(i32, i32),
 }
@@ -136,8 +134,7 @@ impl WindowHost {
     pub fn set_launcher_hwnd(&self, hwnd: isize) {
         self.launcher_hwnd.store(hwnd, Ordering::SeqCst);
         if hwnd != 0 {
-            // SAFETY: Win32 MonitorFromWindow accepts any HWND value and falls back
-            // safely to the primary monitor with MONITOR_DEFAULTTONEAREST.
+            // SAFETY: MonitorFromWindow accepts any HWND with MONITOR_DEFAULTTONEAREST.
             let hmon =
                 unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
             let (_, dpi) = monitor_work_area_and_dpi(hmon);
@@ -439,7 +436,6 @@ impl WindowHost {
     }
 
     pub fn resize_launcher(&self, size: LauncherSize) {
-        // SplitPreview and Normal never alter the user's fixed window dimensions.
         match size {
             LauncherSize::Normal | LauncherSize::SplitPreview => {}
             LauncherSize::Compact
@@ -903,15 +899,12 @@ mod tests {
         let expanded = compute_anchored_rect(work, 96, 720, 480, 580);
         let full = compute_anchored_rect(work, 96, 920, 580, 580);
 
-        // Top Y is strictly invariant across collapsed, expanded, and full modes
         assert_eq!(collapsed.1, full.1);
         assert_eq!(expanded.1, full.1);
-        // X is strictly invariant between collapsed bar and expanded single-column list
         assert_eq!(collapsed.0, expanded.0);
         assert_eq!((collapsed.2, collapsed.3), (720, 56));
         assert_eq!((expanded.2, expanded.3), (720, 480));
 
-        // High DPI (150%) preserves identical top Y anchor
         let collapsed_hi = compute_anchored_rect((0, 0, 2560, 1400), 144, 720, 56, 580);
         let expanded_hi = compute_anchored_rect((0, 0, 2560, 1400), 144, 720, 480, 580);
         assert_eq!(collapsed_hi.1, expanded_hi.1);

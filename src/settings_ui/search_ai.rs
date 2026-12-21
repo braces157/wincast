@@ -76,7 +76,7 @@ pub(super) fn wire(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiS
                 return;
             }
             let roots_pb: Vec<PathBuf> = next.indexed_roots.iter().map(PathBuf::from).collect();
-            let excludes = next.excluded_dirs.clone();
+            let excludes = next.excluded_dirs;
             let idx = Arc::clone(&rt.file_index);
             std::thread::spawn(move || idx.reconfigure(roots_pb, excludes));
             let refreshed =

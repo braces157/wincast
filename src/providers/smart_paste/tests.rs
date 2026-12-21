@@ -375,3 +375,26 @@ fn network_failure_falls_back_with_full_input_or_reports_original_error() {
     .unwrap_err();
     assert_eq!(error.to_string(), "network unavailable");
 }
+
+#[test]
+fn execute_uses_snapshot_bound_to_selected_query_generation() {
+    let provider = provider();
+    let first_ctx = context("  first   payload  ", 10);
+    let second_ctx = context("second payload", 11);
+
+    assert!(!provider.query(&first_ctx).is_empty());
+    assert!(!provider.query(&second_ctx).is_empty());
+
+    let first_env = environment().with_query_generation(10);
+    let outcome = provider
+        .execute(ITEM_CLEAN_TEXT, "paste", &first_env)
+        .unwrap();
+    assert!(matches!(outcome, ExecOutcome::PasteText(ref text) if text == "first payload"));
+
+    let stale_env = environment().with_query_generation(999);
+    assert!(
+        provider
+            .execute(ITEM_CLEAN_TEXT, "paste", &stale_env)
+            .is_err()
+    );
+}

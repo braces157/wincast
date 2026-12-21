@@ -141,7 +141,6 @@ export component IconBadge inherits Rectangle {
         : Theme.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.14);
     clip: root.needs_housing;
 
-    // 1. Native Win32 app & file icons rendered directly at exact DPI physical pixels (zero double-boxing)
     if root.has_icon && !root.has_swatch: Image {
         width: root.is_thumbnail ? (root.tile_size - 4px) : root.tile_size;
         height: root.is_thumbnail ? (root.tile_size - 4px) : root.tile_size;
@@ -152,7 +151,6 @@ export component IconBadge inherits Rectangle {
         image-rendering: smooth;
     }
 
-    // 2. Bespoke multi-layered 64x64 sculpted icons for core Wincast tools
     if root.is_crafted: Image {
         width: root.tile_size;
         height: root.tile_size;
@@ -175,7 +173,6 @@ export component IconBadge inherits Rectangle {
             : @image-url("../../assets/icons/crafted/script.svg");
     }
 
-    // 3. Restrained machined titanium tiles for secondary utility & snap glyphs (4px multiples for exact 1:1 HiDPI copy)
     if !root.has_icon && !root.has_swatch && !root.is_crafted: Image {
         width: root.tile_size >= 40px ? 24px : (root.tile_size >= 28px ? 16px : 12px);
         height: root.tile_size >= 40px ? 24px : (root.tile_size >= 28px ? 16px : 12px);

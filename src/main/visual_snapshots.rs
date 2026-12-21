@@ -160,7 +160,7 @@ fn render_visual_verification_snapshots() {
     let _ = std::fs::remove_dir_all(&temp_base);
     std::fs::create_dir_all(&temp_base).unwrap();
 
-    // Index the repository itself (src + root Cargo.toml/DESIGN.md) for clean, PII-free previews.
+    // Use repository fixtures so screenshots never expose personal files.
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let sw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock_ms = Rc::new(Cell::new(0u64));
@@ -274,14 +274,13 @@ fn render_visual_verification_snapshots() {
     const DARK_BG: [u8; 3] = [0x14, 0x1A, 0x2E];
     const LIGHT_BG: [u8; 3] = [0xDF, 0xE6, 0xF3];
 
-    // Pre-warm shell icons for indexed source files.
     for path in [
         repo_root.join("src\\main.rs"),
         repo_root.join("ui\\app.slint"),
     ] {
         let (tx, rx) = std::sync::mpsc::channel();
         rt.icons.request(
-            path.to_string_lossy().to_string(),
+            path.to_string_lossy().into_owned(),
             Box::new(move |_| {
                 let _ = tx.send(());
             }),
@@ -289,7 +288,6 @@ fn render_visual_verification_snapshots() {
         let _ = rx.recv_timeout(Duration::from_millis(400));
     }
 
-    // 1. Hero Root Search (Dark): Favorites Dock + Category Tiles + Live Inspector
     app.set_query(SharedString::new());
     run_sync_query(&rt, &ui, &app, "");
     assert_fixed_size(&app, &rt.host, "root_search_dark");
@@ -300,7 +298,6 @@ fn render_visual_verification_snapshots() {
         DARK_BG,
     );
 
-    // 2. Math & Currency (Dark): Calculator card + Big Metric Hero + Multi-FX breakdown
     app.set_query(SharedString::from("100 usd to vnd"));
     run_sync_query(&rt, &ui, &app, "100 usd to vnd");
     assert_fixed_size(&app, &rt.host, "math_currency_dark");
@@ -311,14 +308,12 @@ fn render_visual_verification_snapshots() {
         DARK_BG,
     );
 
-    // 3. Clipboard History (Dark): Filter pills + Live Color Swatch Hero (#60CDFF)
     ui.borrow_mut().mode = ViewMode::Clipboard;
     app.set_query(SharedString::new());
     run_sync_query(&rt, &ui, &app, "");
     assert_fixed_size(&app, &rt.host, "clipboard_dark");
     render_shot(&sw, &clock_ms, &out_dir.join("clipboard-dark.png"), DARK_BG);
 
-    // 4. Full-Canvas AI Answer (Dark) with structured monospace PowerShell code blocks
     ui.borrow_mut().mode = ViewMode::AiChat;
     app.set_mode_label(SharedString::from("AI Chat"));
     app.set_breadcrumb_text(SharedString::new());
@@ -334,7 +329,6 @@ fn render_visual_verification_snapshots() {
     render_shot(&sw, &clock_ms, &out_dir.join("ai-panel-dark.png"), DARK_BG);
     app.set_ai_panel_active(false);
 
-    // 5. Search Files (Dark): Colored mode scope chip, filter chip, split list + code preview
     ui.borrow_mut().mode = ViewMode::Files;
     app.set_query(SharedString::from("app.slint"));
     run_sync_query(&rt, &ui, &app, "app.slint");
@@ -348,7 +342,6 @@ fn render_visual_verification_snapshots() {
         DARK_BG,
     );
 
-    // 6. Action Panel (Dark): Selected target header + accent row + tactile keycaps
     app.set_action_panel_open(true);
     filter_actions(&ui, &app, "");
     assert_fixed_size(&app, &rt.host, "action_panel_dark");
@@ -360,7 +353,6 @@ fn render_visual_verification_snapshots() {
     );
     app.set_action_panel_open(false);
 
-    // 7. Settings Appearance (Dark): Visual Mica/Acrylic/Solid cards + 6 Accent Swatches
     open_settings_view(&rt, &app);
     app.set_settings_tab(1);
     assert_fixed_size(&app, &rt.host, "settings_appearance_dark");
@@ -371,7 +363,6 @@ fn render_visual_verification_snapshots() {
         DARK_BG,
     );
 
-    // 8. Light Mode: Settings Appearance + Hero Root Search
     {
         let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
         s.theme_mode = ThemeMode::Light;
@@ -401,7 +392,6 @@ fn render_visual_verification_snapshots() {
         LIGHT_BG,
     );
 
-    // 9. Exact 175% Windows DPI (168 DPI = 1.75x) with 256x256 smooth curved native app icon
     {
         let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
         s.theme_mode = ThemeMode::Dark;
@@ -441,17 +431,12 @@ fn render_visual_verification_snapshots() {
         DARK_BG,
     );
 
-    // 10. Simple Mode (Dark @ 2x DPI): Collapsed floating bar, expanded single-column list, and Settings card
     sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
     {
         let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
         s.simple_mode = true;
     }
-    let simple_settings = rt
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let simple_settings = rt.settings_snapshot();
     ui.borrow_mut().mode = ViewMode::Root;
     app.set_mode_label(SharedString::new());
     app.set_query(SharedString::new());
@@ -525,7 +510,6 @@ fn synthetic_curved_app_icon_256() -> crate::platform::icons::RgbaIcon {
             if alpha <= 0.0 {
                 continue;
             }
-            // Rainbow arch curve inside white rounded-square tile
             let arch_y = -62.0 + 0.022 * px * px;
             let dist_arch = (py - arch_y).abs();
             let in_arch = px.abs() < 68.0 && py < 66.0;

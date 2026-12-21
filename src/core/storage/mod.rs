@@ -35,6 +35,12 @@ pub(super) fn frecency_identity(id: &str) -> Option<&str> {
     if id.starts_with("script:") {
         return Some(id.split_once("::arg=").map_or(id, |(base, _)| base));
     }
+    if let Some(rest) = id.strip_prefix("quicklink:") {
+        let base_end = rest
+            .find('\x1f')
+            .map_or(id.len(), |pos| "quicklink:".len() + pos);
+        return Some(&id[..base_end]);
+    }
     Some(id)
 }
 

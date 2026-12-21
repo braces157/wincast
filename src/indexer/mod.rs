@@ -439,7 +439,6 @@ fn local_indexer_loop(
                         if dirty.load(Ordering::Acquire) {
                             save_snapshot_now(&arena, &snapshot_path, &dirty);
                         }
-                        // Free local arena RAM while the NTFS service owns indexing.
                         if let Ok(mut guard) = arena.write() {
                             *guard = FileArena::new();
                         }
@@ -625,7 +624,6 @@ mod tests {
         }
         assert!(found, "initial walk should index roadmap.md");
 
-        // Live file creation detected by ReadDirectoryChangesW without rebuild
         std::fs::write(root.join("docs\\live_added.txt"), "hello").unwrap();
         let live_deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_live = false;

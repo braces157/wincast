@@ -25,7 +25,6 @@ export component AppWindow inherits Window {
     background: transparent;
     default-font-family: Theme.font_sans;
 
-    // Fixed window dimensions controlled solely by user Settings preset (zero jumps)
     in property <length> window_width: 920px;
     in property <length> window_height: 580px;
     preferred-width: root.window_width;
@@ -57,7 +56,6 @@ export component AppWindow inherits Window {
     in property <bool> is_split_mode: false;
     in property <bool> show_preview: false;
 
-    // Rich Inspector state
     in property <string> preview_title: "";
     in property <string> preview_subtitle: "";
     in property <string> preview_eyebrow: "";
@@ -79,7 +77,6 @@ export component AppWindow inherits Window {
     in property <[UiPreviewChip]> preview_chips;
     in property <[UiMetaRow]> preview_meta;
 
-    // Full-canvas AI panel state
     in property <bool> ai_panel_active: false;
     in property <string> ai_prompt: "";
     in property <string> ai_response: "";
@@ -87,7 +84,6 @@ export component AppWindow inherits Window {
     in property <bool> ai_streaming: false;
     in property <string> ai_model_badge: "";
 
-    // Action Panel state + target header
     in-out property <bool> action_panel_open: false;
     in-out property <string> action_filter: "";
     in property <[UiActionItem]> actions;
@@ -105,7 +101,6 @@ export component AppWindow inherits Window {
     in property <bool> toast_is_warning: false;
     in property <string> empty_hint: "Type to search apps, calculate math, or press Ctrl+K for actions";
 
-    // In-app Settings view state
     in-out property <bool> settings_open: false;
     in-out property <int> settings_tab: 0;
     in property <string> settings_status: "";
@@ -143,7 +138,6 @@ export component AppWindow inherits Window {
     private property <int> settings_scroll_seq: 0;
     private property <length> settings_scroll_delta: 0px;
 
-    // Core launcher callbacks
     callback query_changed(string);
     callback activate_selected();
     callback execute_action(string);
@@ -166,13 +160,11 @@ export component AppWindow inherits Window {
     callback fallback_ask_ai();
     callback dispatch_key_chord(string) -> bool;
 
-    // Full-canvas AI panel callbacks
     callback ai_copy_answer();
     callback ai_paste_answer();
     callback ai_regenerate();
     callback ai_clear_answer();
 
-    // Settings callbacks
     callback toggle_settings();
     callback open_settings();
     callback settings_changed(UiSettingsState);
@@ -340,7 +332,6 @@ export component AppWindow inherits Window {
             + key;
     }
 
-    // Root keyboard router intercepts navigation & custom keybinds before child TextInputs
     key_scope := FocusScope {
         width: 100%;
         height: 100%;
@@ -497,7 +488,6 @@ export component AppWindow inherits Window {
             return reject;
         }
 
-        // Seamless Acrylic/Mica shell flush with Win11 DWMWCP_ROUND (zero double-border or corner gap)
         shell := Rectangle {
             x: 0px;
             y: 0px;
@@ -508,7 +498,6 @@ export component AppWindow inherits Window {
             border-width: 0px;
             clip: true;
 
-            // Main launcher surface
             VerticalLayout {
                 visible: !root.settings_open;
                 width: 100%;
@@ -541,7 +530,6 @@ export component AppWindow inherits Window {
                     open_settings => { root.open_settings(); }
                 }
 
-                // Favorites quick-launch dock on empty Root Search
                 if root.show_dock_now: FavoritesDock {
                     items: root.dock_items;
                     launch_dock_item(i) => { root.launch_dock_item(i); }
@@ -549,7 +537,6 @@ export component AppWindow inherits Window {
                     customize_favorites => { root.customize_favorites(); }
                 }
 
-                // Body: Full-canvas AI panel OR ResultList + Rich Inspector Pane
                 if !root.is_simple_collapsed: Rectangle {
                     vertical-stretch: 1;
                     clip: true;
@@ -640,7 +627,6 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // In-app Settings view inside the exact same fixed window (zero jump)
             if root.settings_open: settings_view := SettingsView {
                 width: 100%;
                 height: 100%;
@@ -691,7 +677,6 @@ export component AppWindow inherits Window {
                 reset_frecency => { root.settings_reset_frecency(); }
             }
 
-            // Action panel overlay anchored cleanly above docked FooterBar
             action_panel := ActionPanel {
                 is_open: root.action_panel_open && !root.settings_open && !root.ai_panel_active && !root.is_simple_collapsed;
                 x: 0px;
@@ -713,7 +698,6 @@ export component AppWindow inherits Window {
                 close_requested => { root.toggle_action_panel(); }
             }
 
-            // Animated floating pill toast centered cleanly above FooterBar
             Rectangle {
                 visible: self.opacity > 0.01;
                 opacity: root.toast_message != "" ? 1.0 : 0.0;

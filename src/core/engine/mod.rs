@@ -27,12 +27,6 @@ struct FrecencyCache {
     scores: Arc<HashMap<String, f64>>,
 }
 
-#[derive(Debug, Clone)]
-struct RouteDecision {
-    mode: ViewMode,
-    effective_query: String,
-}
-
 pub struct SearchEngine {
     providers: Vec<Arc<dyn Provider>>,
     storage: Arc<Mutex<Storage>>,
@@ -168,47 +162,46 @@ impl SearchEngine {
         generation: u64,
         now_epoch: i64,
     ) -> Option<(Vec<ResultItem>, usize, usize)> {
-        let decision = self.route_decision(raw_query, &mode);
-        self.query_with_decision(raw_query, mode, generation, now_epoch, &decision)
+        let (mode, query) = self.route_query(raw_query, &mode);
+        self.query_routed(raw_query, mode, query, generation, now_epoch)
     }
 
-    fn query_with_decision(
+    fn query_routed(
         &self,
         raw_query: &str,
         mode: ViewMode,
+        query: String,
         generation: u64,
         now_epoch: i64,
-        decision: &RouteDecision,
     ) -> Option<(Vec<ResultItem>, usize, usize)> {
         if matches!(mode, ViewMode::Settings) {
             return Some((Vec::new(), 0, 0));
         }
-        let routed_mode = decision.mode.clone();
-        let prefs = self.prefs();
-        let ctx = QueryContext {
+        let mut ctx = QueryContext {
             raw_query: raw_query.to_string(),
-            query: decision.effective_query.clone(),
-            mode: routed_mode.clone(),
+            query,
+            mode,
             generation,
             cancel_gen: Arc::clone(&self.cancel_gen),
-            prefs: prefs.clone(),
+            prefs: self.prefs(),
         };
         if ctx.is_cancelled() {
             return None;
         }
 
-        let mut matched_prefix: Option<(&'static str, String)> = None;
-        if routed_mode.is_root() {
+        let mut target_provider = None;
+        if ctx.mode.is_root() {
             let trimmed_raw = raw_query.trim_start();
             for p in &self.providers {
-                if is_provider_disabled(p.id(), &prefs.disabled_providers) {
+                if is_provider_disabled(p.id(), &ctx.prefs.disabled_providers) {
                     continue;
                 }
                 if let Some(rest) = p
                     .prefix()
                     .and_then(|pfx| strip_ascii_prefix_ci(trimmed_raw, pfx))
                 {
-                    matched_prefix = Some((p.id(), rest.trim().to_string()));
+                    target_provider = Some(p.id());
+                    ctx.query = rest.trim().to_owned();
                     break;
                 }
             }
@@ -219,19 +212,16 @@ impl SearchEngine {
             if ctx.is_cancelled() {
                 return None;
             }
-            if routed_mode.is_root()
-                && is_provider_disabled(provider.id(), &prefs.disabled_providers)
+            if ctx.mode.is_root()
+                && is_provider_disabled(provider.id(), &ctx.prefs.disabled_providers)
             {
                 continue;
             }
-            if let Some((target_id, ref stripped)) = matched_prefix {
-                if provider.id() != target_id {
-                    continue;
-                }
-                let mut pctx = ctx.clone();
-                pctx.query = stripped.clone();
-                items.extend(provider.query(&pctx));
-            } else if provider.supports_mode(&routed_mode) {
+            let selected = match target_provider {
+                Some(id) => provider.id() == id,
+                None => provider.supports_mode(&ctx.mode),
+            };
+            if selected {
                 items.extend(provider.query(&ctx));
             }
         }
@@ -239,22 +229,13 @@ impl SearchEngine {
             return None;
         }
 
-        let frecency = if items.is_empty() || matches!(routed_mode, ViewMode::SmartPaste) {
+        let frecency = if items.is_empty() || matches!(ctx.mode, ViewMode::SmartPaste) {
             None
         } else {
             Some(self.frecency_scores(now_epoch))
         };
         let empty_frecency = HashMap::new();
-        let rank_query = matched_prefix
-            .as_ref()
-            .map(|(_, stripped)| stripped.as_str())
-            .unwrap_or(ctx.query.as_str());
-        rank_results(
-            items,
-            rank_query,
-            frecency.as_deref().unwrap_or(&empty_frecency),
-            &ctx,
-        )
+        rank_results(items, frecency.as_deref().unwrap_or(&empty_frecency), &ctx)
     }
 
     pub fn execute(

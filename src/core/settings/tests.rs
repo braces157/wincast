@@ -193,17 +193,14 @@ fn simple_mode_target_geometry_anchors_to_full_height() {
     );
 
     settings.simple_mode = true;
-    // Root empty -> collapsed bar anchored to full preset height
     assert_eq!(
         settings.target_geometry(true, true, false, false),
         (720, 56, 580)
     );
-    // Root typing -> single-column list anchored to same full preset height
     assert_eq!(
         settings.target_geometry(true, false, false, false),
         (720, 480, 580)
     );
-    // Settings, sub-modes, and AI panel expand to full preset size
     assert_eq!(
         settings.target_geometry(true, true, true, false),
         (920, 580, 580)
@@ -278,7 +275,6 @@ fn clipboard_retention_and_image_budget_defaults_and_clamping() {
     assert_eq!(defaults.clipboard_retention_days, 30);
     assert_eq!(defaults.clipboard_max_image_mb, 250);
 
-    // Partial JSON without the new fields falls back to defaults.
     storage
         .set_setting(SETTINGS_KEY, r#"{"clipboard_max_items":100}"#)
         .unwrap();
@@ -286,7 +282,6 @@ fn clipboard_retention_and_image_budget_defaults_and_clamping() {
     assert_eq!(from_partial.clipboard_retention_days, 30);
     assert_eq!(from_partial.clipboard_max_image_mb, 250);
 
-    // Upper-bound clamping on save/load.
     let high = AppSettings {
         clipboard_retention_days: 9_999,
         clipboard_max_image_mb: 10_000,
@@ -297,7 +292,6 @@ fn clipboard_retention_and_image_budget_defaults_and_clamping() {
     assert_eq!(loaded_high.clipboard_retention_days, 3_650);
     assert_eq!(loaded_high.clipboard_max_image_mb, 4_096);
 
-    // Zero is preserved (never expire / unlimited).
     let zero = AppSettings {
         clipboard_retention_days: 0,
         clipboard_max_image_mb: 0,
@@ -380,11 +374,9 @@ fn reorder_dock_favorites_reorders_without_unnecessary_starter_promotion() {
         "mode:clipboard".into(),
     ];
 
-    // Swap two favorites -> starters stay unpromoted.
     assert!(settings.reorder_dock_favorites(&visible, 1, 0));
     assert_eq!(settings.favorites, vec!["app:b", "app:a"]);
 
-    // Drag a starter to slot 0 -> only that starter is promoted.
     let visible2: Vec<String> = vec![
         "app:b".into(),
         "app:a".into(),
@@ -395,7 +387,6 @@ fn reorder_dock_favorites_reorders_without_unnecessary_starter_promotion() {
     assert!(settings.reorder_dock_favorites(&visible2, 4, 0));
     assert_eq!(settings.favorites, vec!["mode:clipboard", "app:b", "app:a"]);
 
-    // Drag a favorite past a starter -> materializes prefix needed to hold its slot.
     let visible3: Vec<String> = vec![
         "mode:clipboard".into(),
         "app:b".into(),
@@ -409,7 +400,6 @@ fn reorder_dock_favorites_reorders_without_unnecessary_starter_promotion() {
         vec!["app:b", "app:a", "mode:ai_chat", "mode:clipboard"]
     );
 
-    // Preserves overflow favorites beyond the 5 visible dock slots.
     let mut overflow = AppSettings {
         favorites: vec![
             "f1".into(),
@@ -431,7 +421,6 @@ fn reorder_dock_favorites_reorders_without_unnecessary_starter_promotion() {
     assert!(overflow.reorder_dock_favorites(&vis_overflow, 0, 2));
     assert_eq!(overflow.favorites, vec!["f2", "f3", "f1", "f4", "f5", "f6"]);
 
-    // No-op on same index or out-of-bounds.
     assert!(!overflow.reorder_dock_favorites(&vis_overflow, 2, 2));
     assert!(!overflow.reorder_dock_favorites(&vis_overflow, 9, 0));
 }

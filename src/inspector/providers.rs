@@ -26,7 +26,6 @@ pub(super) fn build_calculator_inspector(
         ..Default::default()
     };
 
-    // Check currency result like "2541000 VND" or "125.00 USD"
     let parts: Vec<&str> = item.title.split_whitespace().collect();
     if parts.len() == 2
         && let Ok(val) = parts[0].replace(',', "").parse::<f64>()

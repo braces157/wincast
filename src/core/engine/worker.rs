@@ -62,23 +62,21 @@ impl QueryWorker {
                         }
                     };
                     let Some(req) = req else { break };
-                    let decision = worker_engine.route_decision(&req.raw_query, &req.mode);
-                    let is_empty_query = decision.effective_query.trim().is_empty();
-                    let routed_query =
-                        (decision.mode != req.mode).then(|| decision.effective_query.clone());
-                    let routed_mode = decision.mode.clone();
+                    let (mode, query) = worker_engine.route_query(&req.raw_query, &req.mode);
+                    let is_empty_query = query.trim().is_empty();
+                    let routed_query = (mode != req.mode).then(|| query.clone());
                     if let Some((results, favorite_count, suggestion_count)) = worker_engine
-                        .query_with_decision(
+                        .query_routed(
                             &req.raw_query,
-                            req.mode,
+                            mode.clone(),
+                            query,
                             req.generation,
                             now_epoch_secs(),
-                            &decision,
                         )
                     {
                         on_results(QueryResponse {
                             generation: req.generation,
-                            mode: routed_mode,
+                            mode,
                             routed_query,
                             is_empty_query,
                             favorite_count,

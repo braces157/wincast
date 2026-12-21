@@ -156,12 +156,14 @@ pub fn execute_selected_action(
         return;
     }
 
+    let results_gen = ui.borrow().results_generation;
     let env = ExecEnv::new(
         rt.host.previous_hwnd(),
         Arc::clone(&rt.storage),
         Storage::data_dir(),
     )
-    .with_target_monitor(rt.host.active_monitor());
+    .with_target_monitor(rt.host.active_monitor())
+    .with_query_generation(results_gen);
 
     if is_slow_command(item.provider_id, &item.id) {
         let target = PasteTarget::new(ui, env.previous_hwnd);
@@ -351,21 +353,6 @@ enum PastePayload {
     Text(String),
     Image(PathBuf),
     Files(Vec<PathBuf>),
-}
-
-// ui_bridge still uses the original text/image calling convention.
-pub(crate) fn paste_or_warn(
-    rt: &Arc<SharedRuntime>,
-    ui: &Rc<RefCell<UiState>>,
-    win_weak: &Weak<AppWindow>,
-    win: &AppWindow,
-    payload: Result<String, PathBuf>,
-) {
-    let payload = match payload {
-        Ok(text) => PastePayload::Text(text),
-        Err(path) => PastePayload::Image(path),
-    };
-    paste_at(rt, ui, win_weak, win, rt.host.previous_hwnd(), payload);
 }
 
 fn paste_at(

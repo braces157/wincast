@@ -383,13 +383,9 @@ fn grouping_aggregates_ram_and_prefers_root_windowed_pid() {
 #[test]
 fn process_tree_rejects_stale_reused_parent_pid_via_creation_time() {
     let snap = vec![
-        // Newer process that reused PID 10 (created at t=500)
         mk_proc(10, 1, "app.exe", None, Some(500), 0, None),
-        // Unrelated older process whose dead original parent had PID 10 (created at t=100 < 500)
         mk_proc(20, 10, "unrelated.exe", None, Some(100), 0, None),
-        // Genuine child of PID 10 (created at t=510 >= 500)
         mk_proc(30, 10, "helper.exe", None, Some(510), 0, None),
-        // Wincast self PID
         mk_proc(40, 10, "wincast.exe", None, Some(520), 0, None),
     ];
     let tree = collect_process_tree_pids(&snap, 10, 40);
@@ -413,15 +409,12 @@ fn process_tree_does_not_traverse_explorer_children() {
 #[test]
 fn followup_seeds_catches_late_descendant_after_parent_exited_without_pid_reuse_false_positive() {
     let mut prior = HashMap::new();
-    prior.insert(10, Some(100)); // exited parent A.exe (created at t=100)
-    prior.insert(20, Some(100)); // exited parent B.exe whose PID 20 was reused at t=500
+    prior.insert(10, Some(100));
+    prior.insert(20, Some(100));
 
     let follow_up = vec![
-        // Late helper spawned by exited parent 10 at t=120 >= 100
         mk_proc(30, 10, "helper.exe", None, Some(120), 0, None),
-        // New unrelated process reusing PID 20 at t=500
         mk_proc(20, 1, "other.exe", None, Some(500), 0, None),
-        // Child of the new PID 20 (must NOT be selected because PID 20 was reused)
         mk_proc(40, 20, "other_child.exe", None, Some(510), 0, None),
     ];
     let seeds = collect_followup_seeds(&follow_up, "A.exe", None, &prior, &HashSet::new(), 9999);
@@ -470,8 +463,8 @@ fn single_instance_with_child_uses_tree_aware_label_and_offers_single_pid_action
 #[test]
 fn surviving_target_count_includes_differently_named_descendants() {
     let mut targeted = HashMap::new();
-    targeted.insert(100, Some(100)); // A.exe (exited)
-    targeted.insert(200, Some(110)); // helper.exe (still running)
+    targeted.insert(100, Some(100));
+    targeted.insert(200, Some(110));
 
     let final_snap = vec![mk_proc(200, 100, "helper.exe", None, Some(110), 0, None)];
     assert_eq!(

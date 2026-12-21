@@ -31,7 +31,6 @@ fn default_clipboard_max_image_mb() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    // General
     pub hotkey_label: String,
     pub hotkey_modifiers: u32,
     pub hotkey_vk: u32,
@@ -49,7 +48,6 @@ pub struct AppSettings {
     #[serde(default = "default_clipboard_max_image_mb")]
     pub clipboard_max_image_mb: u32,
 
-    // Appearance
     pub theme_mode: ThemeMode,
     pub window_size: WindowSizePreset,
     pub surface_opacity: SurfaceOpacity,
@@ -60,7 +58,6 @@ pub struct AppSettings {
     pub show_favorites_dock: bool,
     pub show_quick_ai_hint: bool,
 
-    // Search & Files
     pub root_include_files: bool,
     pub root_max_files: usize,
     pub enable_live_currency_rates: bool,
@@ -68,16 +65,13 @@ pub struct AppSettings {
     pub indexed_roots: Vec<String>,
     pub excluded_dirs: Vec<String>,
 
-    // AI
     pub ai_backend: String,
     pub ai_model: String,
     pub ai_base_url: String,
     pub ai_system_prompt: String,
 
-    // Customizable keyboard shortcuts
     pub keybinds: Keybinds,
 
-    // Raycast-style pinned Favorites (ordered item IDs) & custom command/app Aliases (item_id -> alias)
     pub favorites: Vec<String>,
     pub aliases: HashMap<String, String>,
 }
@@ -141,7 +135,6 @@ impl AppSettings {
         }
     }
 
-    /// Reorder the visible Favorites Dock by moving `from_idx` to `to_idx`.
     /// Preserves any favorites beyond the visible dock slots and only promotes
     /// starter items when needed to keep the moved item at `to_idx`.
     pub fn reorder_dock_favorites(

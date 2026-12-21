@@ -438,7 +438,6 @@ mod tests {
             .unwrap();
         let provider = QuicklinksSnippetsProvider::new(storage);
 
-        // Disable quicklinks only -> snippets still appear
         let mut ctx_no_ql = make_ctx("github", ViewMode::Root);
         ctx_no_ql
             .prefs
@@ -448,7 +447,6 @@ mod tests {
         assert!(res_no_ql.iter().all(|r| r.badge == "Snippet"));
         assert!(res_no_ql.iter().any(|r| r.id == "snippet:snip:gh"));
 
-        // Disable snippets only -> quicklinks still appear
         let mut ctx_no_sn = make_ctx("github", ViewMode::Root);
         ctx_no_sn.prefs.disabled_providers.insert("snippets".into());
         let res_no_sn = provider.query(&ctx_no_sn);

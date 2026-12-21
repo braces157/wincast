@@ -28,7 +28,6 @@ impl ClipboardCapture {
     }
 }
 
-// main constructs SharedRuntime with the handle returned by spawn_clipboard_persist_worker.
 pub struct ClipboardRuntime {
     pub(super) tx: mpsc::SyncSender<(u64, ClipboardPersistJob)>,
     pub(super) clipboard_clear_epoch: Arc<AtomicU64>,
@@ -72,11 +71,22 @@ impl SharedRuntime {
 }
 
 impl ClipboardRuntime {
-    pub(super) fn enqueue(&self, job: ClipboardPersistJob) {
-        if *self.capture.lock().unwrap_or_else(|e| e.into_inner()) == ClipboardCapture::Capturing {
-            let epoch = self.clipboard_clear_epoch.load(Ordering::Acquire);
-            let _ = self.tx.try_send((epoch, job));
+    pub fn clear_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.clipboard_clear_epoch)
+    }
+
+    pub(super) fn enqueue_at_epoch(&self, capture_epoch: u64, job: ClipboardPersistJob) {
+        if *self.capture.lock().unwrap_or_else(|e| e.into_inner()) == ClipboardCapture::Capturing
+            && capture_epoch == self.clipboard_clear_epoch.load(Ordering::Acquire)
+        {
+            let _ = self.tx.try_send((capture_epoch, job));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enqueue(&self, job: ClipboardPersistJob) {
+        let epoch = self.clipboard_clear_epoch.load(Ordering::Acquire);
+        self.enqueue_at_epoch(epoch, job);
     }
 
     pub(crate) fn clear(&self, storage: &Mutex<Storage>, keep_pins: bool) -> anyhow::Result<()> {

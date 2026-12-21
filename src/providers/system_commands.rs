@@ -746,10 +746,7 @@ fn toggle_dark_light_mode() -> Result<bool> {
     if r1 != ERROR_SUCCESS || r2 != ERROR_SUCCESS {
         return Err(anyhow!("Failed to write theme registry values"));
     }
-    let param: Vec<u16> = "ImmersiveColorSet"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let param = crate::core::to_wide_null("ImmersiveColorSet");
     unsafe {
         let _ = SendMessageTimeoutW(
             HWND_BROADCAST,

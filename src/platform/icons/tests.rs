@@ -136,7 +136,6 @@ fn dibv5_honors_bitfields_masks_and_forces_opaque_without_alpha_mask() {
         buf[..info.buffer_size()].to_vec()
     };
 
-    // RGBA byte order with an explicit alpha mask keeps the alpha channel.
     let rgba_dib = build(
         [10, 20, 30, 40],
         0x0000_00FF,
@@ -153,7 +152,6 @@ fn dibv5_honors_bitfields_masks_and_forces_opaque_without_alpha_mask() {
 
 #[test]
 fn cf_dib_24bit_and_32bit_decode_to_valid_png() {
-    // 24-bit bottom-up 2x1 BITMAPINFOHEADER (stride padded to 8 bytes: 6 pixel bytes + 2 pad).
     let header24 = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: 2,
@@ -170,7 +168,6 @@ fn cf_dib_24bit_and_32bit_decode_to_valid_png() {
         )
     }
     .to_vec();
-    // BGR pixels: (10, 20, 30) and (40, 50, 60) + 2 padding bytes.
     dib24.extend_from_slice(&[10, 20, 30, 40, 50, 60, 0, 0]);
     let (png24, w24, h24) = dib_to_png(&dib24).unwrap();
     assert_eq!((w24, h24), (2, 1));
@@ -183,7 +180,6 @@ fn cf_dib_24bit_and_32bit_decode_to_valid_png() {
         &[30, 20, 10, 255, 60, 50, 40, 255]
     );
 
-    // 32-bit top-down 1x1 BITMAPINFOHEADER (alpha byte ignored -> forced opaque 255).
     let header32 = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: 1,
@@ -220,7 +216,6 @@ fn lanczos3_resampler_preserves_uniform_color_and_avoids_dark_halo() {
     assert_eq!((dst.width, dst.height), (7, 7));
     assert_eq!(&dst.rgba[0..4], &[200, 100, 50, 255]);
 
-    // White rounded badge on fully transparent background downscaled to 175% DPI size (256 -> 84).
     let mut badge = vec![0u8; 256 * 256 * 4];
     for y in 0..256 {
         for x in 0..256 {
@@ -243,7 +238,6 @@ fn lanczos3_resampler_preserves_uniform_color_and_avoids_dark_halo() {
     for px in scaled.rgba.as_chunks::<4>().0 {
         if px[3] > 20 && px[3] < 235 {
             semi_count += 1;
-            // Premultiplied Lanczos must keep white straight RGB on semi-transparent edges (no dark halo).
             assert!(
                 px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
                 "dark halo on edge: {px:?}"
@@ -345,7 +339,6 @@ fn prune_disk_cache_removes_legacy_files_and_enforces_file_budget() {
 
 #[test]
 fn large_screenshot_predecimation_and_async_png_loader_work_cleanly() {
-    // 2868x1844 (5.3M px) high-DPI screenshot downscales cleanly via fast pre-decimation + Lanczos-3.
     let large = RgbaIcon {
         width: 2868,
         height: 1844,

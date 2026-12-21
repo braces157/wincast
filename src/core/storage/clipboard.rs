@@ -36,7 +36,7 @@ impl Storage {
         text: &str,
         max_unpinned: usize,
     ) -> Result<(i64, Vec<String>)> {
-        self.upsert_clipboard_text_at_with_limit(text, now_epoch_secs(), max_unpinned.max(1))
+        self.upsert_clipboard_text_at_with_limit(text, now_epoch_secs(), max_unpinned)
     }
 
     pub fn upsert_clipboard_text_at(&self, text: &str, now: i64) -> Result<(i64, Vec<String>)> {
@@ -180,9 +180,10 @@ impl Storage {
                  MAX(?6, COALESCE((SELECT MAX(last_copied_at) FROM clipboard_history), ?6)), ?7)
              ON CONFLICT(hash) DO UPDATE SET
                  last_copied_at = MAX(?6, (SELECT MAX(last_copied_at) FROM clipboard_history) + 1),
+                 kind = excluded.kind,
                  image_path = excluded.image_path,
                  text_content = excluded.text_content,
-                 preview_text = CASE WHEN excluded.kind = 'files' THEN excluded.preview_text ELSE clipboard_history.preview_text END,
+                 preview_text = CASE WHEN excluded.kind = 'files' OR clipboard_history.kind != excluded.kind THEN excluded.preview_text ELSE clipboard_history.preview_text END,
                  source_app = COALESCE(excluded.source_app, clipboard_history.source_app)
              RETURNING id",
             params![entry.hash, entry.kind, entry.text, entry.image_path, entry.preview, entry.now, entry.source_app],

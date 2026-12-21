@@ -1,3 +1,5 @@
+use crate::core::to_wide_null;
+
 mod events;
 mod policy;
 mod scan;
@@ -19,8 +21,4 @@ fn join_child_path(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}\\{name}")
     }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

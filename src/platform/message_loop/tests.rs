@@ -94,7 +94,6 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
     let rwin = u32::from(VK_RWIN.0);
     let key_h = u32::from(b'H');
 
-    // Bare LWin tap: down passes through, up returns BareWinTap.
     assert_eq!(
         state.process_key_event(lwin, 0, 0, true, t0, |_| false),
         HookAction::Pass
@@ -110,7 +109,6 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
     );
     assert!(!state.held_vks.contains(&lwin));
 
-    // Rapid second tap inside dedup window still masks Start menu, suppresses duplicate delivery.
     state
         .last_delivery
         .insert(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
@@ -129,7 +127,6 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
         }
     );
 
-    // Win+H chord: Win down passes, H down/up interrupts, Win up passes.
     let t1 = t0 + Duration::from_secs(1);
     assert_eq!(
         state.process_key_event(lwin, 0, 0, true, t1, |_| false),
@@ -163,7 +160,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     let lwin = u32::from(VK_LWIN.0);
     let lctrl = u32::from(VK_LCONTROL.0);
 
-    // Own tagged injected events do not disturb an active tap.
     assert_eq!(
         state.process_key_event(lwin, 0, 0, true, t0, |_| false),
         HookAction::Pass
@@ -188,7 +184,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         }
     );
 
-    // Foreign injected event (e.g. MotionWM StartMask::Chord above Wincast) interrupts tap.
     let t1 = t0 + Duration::from_secs(1);
     assert_eq!(
         state.process_key_event(lwin, 0, 0, true, t1, |_| false),
@@ -203,7 +198,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         HookAction::Pass
     );
 
-    // Foreign injected Win-up (e.g. MotionWM StartMask::Release above Wincast) clears held LWin.
     let t2 = t0 + Duration::from_secs(2);
     assert_eq!(
         state.process_key_event(lwin, 0, 0, true, t2, |_| false),
@@ -216,7 +210,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     assert!(!state.held_vks.contains(&lwin));
     assert!(matches!(state.win_tap, WinTapState::Idle));
 
-    // Non-matching foreign injected Win-up (RWin up while LWin is down) interrupts LWin tap.
     let rwin = u32::from(VK_RWIN.0);
     let t2b = t0 + Duration::from_millis(2500);
     assert_eq!(
@@ -232,7 +225,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         HookAction::Pass
     );
 
-    // Foreign injected key-downs still match fallback hotkeys without creating a Win-tap candidate.
     let alt = u32::from(VK_LMENU.0);
     let space = u32::from(VK_SPACE.0);
     state.bindings.insert(
@@ -268,7 +260,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     );
     assert!(state.held_vks.is_empty());
     assert!(matches!(state.win_tap, WinTapState::Idle));
-    // Injected Win-down does not start a bare-Win tap candidate.
     assert_eq!(
         state.process_key_event(lwin, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
         HookAction::Pass
@@ -280,7 +271,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     );
     state.bindings.clear();
 
-    // Holding another physical modifier blocks bare Win tap; stale keys (not physically down) are pruned.
     let t3 = t0 + Duration::from_secs(3);
     state.held_vks.insert(lctrl);
     assert_eq!(
@@ -293,7 +283,6 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     );
     assert!(state.held_vks.contains(&lctrl));
 
-    // Missed key-up (e.g. after Win+L): stale key is pruned on next Win-down so bare tap works.
     let t4 = t0 + Duration::from_secs(4);
     assert_eq!(
         state.process_key_event(lwin, 0, 0, true, t4, |_| false),
@@ -364,19 +353,16 @@ fn external_trigger_dedup_suppresses_duplicate_burst_only() {
     let base = Instant::now();
     let mut last = None;
     assert!(should_accept_external_message(&mut last, 0xC100, base));
-    // Duplicate same message within 50ms (e.g. caller sent both targeted + broadcast) is suppressed.
     assert!(!should_accept_external_message(
         &mut last,
         0xC100,
         base + Duration::from_millis(20),
     ));
-    // A different message ID is accepted immediately.
     assert!(should_accept_external_message(
         &mut last,
         0xC101,
         base + Duration::from_millis(25),
     ));
-    // Same message after the dedup window elapses is accepted again.
     assert!(should_accept_external_message(
         &mut last,
         0xC101,
@@ -386,12 +372,10 @@ fn external_trigger_dedup_suppresses_duplicate_burst_only() {
 
 #[test]
 fn choose_clipboard_format_priorities() {
-    // Priority 1: Files always win.
     assert_eq!(
         choose_clipboard_format(true, true, true, true, true, Some("hello world")),
         Some(ClipboardFormatChoice::Files)
     );
-    // Priority 2: PNG + URL / file path / whitespace prefers PNG.
     assert_eq!(
         choose_clipboard_format(
             false,
@@ -418,7 +402,6 @@ fn choose_clipboard_format_priorities() {
         choose_clipboard_format(false, true, true, false, false, Some("   \t\n ")),
         Some(ClipboardFormatChoice::Png)
     );
-    // Priority 2: PNG + normal text or multiline text prefers Text.
     assert_eq!(
         choose_clipboard_format(false, true, true, true, false, Some("Hello world")),
         Some(ClipboardFormatChoice::Text)
@@ -434,7 +417,6 @@ fn choose_clipboard_format_priorities() {
         ),
         Some(ClipboardFormatChoice::Text)
     );
-    // Priority 3: Text -> PNG -> DibV5 -> Dib.
     assert_eq!(
         choose_clipboard_format(false, true, false, true, true, None),
         Some(ClipboardFormatChoice::Text)
@@ -461,7 +443,7 @@ fn choose_clipboard_format_priorities() {
 fn decodes_null_terminated_utf16_and_rejects_whitespace_only() {
     let wide: Vec<u16> = "hello\0ignored".encode_utf16().collect();
     let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
-    match decode_utf16_clipboard_text(&bytes, Some("Code".into())) {
+    match decode_utf16_clipboard_text(&bytes, Some("Code".into()), 0) {
         Some(PlatformEvent::ClipboardText {
             text, source_app, ..
         }) => {
@@ -470,13 +452,13 @@ fn decodes_null_terminated_utf16_and_rejects_whitespace_only() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
-    assert!(decode_utf16_clipboard_text(&[0, 0], None).is_none());
+    assert!(decode_utf16_clipboard_text(&[0, 0], None, 0).is_none());
 
     let ws: Vec<u8> = "  \t\r\n  \0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    assert!(decode_utf16_clipboard_text(&ws, None).is_none());
+    assert!(decode_utf16_clipboard_text(&ws, None, 0).is_none());
 }
 
 #[test]
@@ -493,11 +475,12 @@ fn decodes_utf16_and_ansi_dropfiles_and_skips_empty() {
     {
         wide_raw.extend_from_slice(&unit.to_le_bytes());
     }
-    match decode_dropfiles_clipboard(&wide_raw, Some("explorer".into())) {
+    match decode_dropfiles_clipboard(&wide_raw, Some("explorer".into()), 0) {
         Some(PlatformEvent::ClipboardFiles {
             hash,
             paths,
             source_app,
+            ..
         }) => {
             assert!(!hash.is_empty());
             assert_eq!(
@@ -521,7 +504,7 @@ fn decodes_utf16_and_ansi_dropfiles_and_skips_empty() {
     empty_raw[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
     empty_raw[16..20].copy_from_slice(&1i32.to_le_bytes());
     empty_raw.extend_from_slice(&[0, 0]);
-    assert!(decode_dropfiles_clipboard(&empty_raw, None).is_none());
+    assert!(decode_dropfiles_clipboard(&empty_raw, None, 0).is_none());
 }
 
 #[test]
@@ -647,6 +630,7 @@ fn png_job() -> ClipboardImageJob {
     ClipboardImageJob::Png {
         bytes: vec![],
         source_app: None,
+        capture_epoch: 0,
     }
 }
 
@@ -779,4 +763,28 @@ fn dropfiles_preserves_unpaired_surrogates() {
         parse_dropfiles_payload(&raw),
         [PathBuf::from(OsString::from_wide(&units))]
     );
+}
+
+#[test]
+fn dropfiles_hash_cannot_collide_with_plain_text() {
+    let path = r"C:\folder\file.txt";
+    let raw_files = wide_dropfiles(path.encode_utf16().chain([0, 0]));
+    let raw_text: Vec<u8> = format!("files:\n{}", path.to_lowercase())
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let Some(PlatformEvent::ClipboardFiles {
+        hash: files_hash, ..
+    }) = decode_dropfiles_clipboard(&raw_files, None, 7)
+    else {
+        panic!("expected files event");
+    };
+    let Some(PlatformEvent::ClipboardText {
+        hash: text_hash, ..
+    }) = decode_utf16_clipboard_text(&raw_text, None, 7)
+    else {
+        panic!("expected text event");
+    };
+    assert_ne!(files_hash, text_hash);
 }

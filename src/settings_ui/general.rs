@@ -29,14 +29,11 @@ pub(super) fn wire(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiS
             let (mut next, provider_changed) = general_settings(&prev, &incoming);
 
             let current_startup = is_launch_at_startup_enabled();
-            if incoming.launch_at_startup != current_startup {
-                if let Err(err) = set_launch_at_startup(incoming.launch_at_startup) {
-                    show_toast(&ui, &w, &win, &format!("Startup error: {err}"), true);
-                    next.launch_at_startup = current_startup;
-                } else {
-                    next.launch_at_startup = incoming.launch_at_startup;
-                }
-            } else {
+            next.launch_at_startup = incoming.launch_at_startup;
+            if incoming.launch_at_startup != current_startup
+                && let Err(err) = set_launch_at_startup(incoming.launch_at_startup)
+            {
+                show_toast(&ui, &w, &win, &format!("Startup error: {err}"), true);
                 next.launch_at_startup = current_startup;
             }
 
@@ -47,14 +44,14 @@ pub(super) fn wire(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiS
 
             let saved_settings = rt.settings_snapshot();
             apply_settings_to_runtime(&rt, &win, &saved_settings, system_uses_dark_mode());
-            if saved_settings.simple_mode != prev.simple_mode {
+            let mode_changed = saved_settings.simple_mode != prev.simple_mode;
+            if mode_changed {
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
-                crate::app_state::sync_selection_ui(&rt, &ui, &win);
-            } else if saved_settings.show_root_preview != prev.show_root_preview {
+            }
+            if mode_changed || saved_settings.show_root_preview != prev.show_root_preview {
                 crate::app_state::sync_selection_ui(&rt, &ui, &win);
             }
-            let refreshed = build_ui_settings_state(&rt, "");
-            win.set_settings_state(refreshed);
+            win.set_settings_state(build_ui_settings_state(&rt, ""));
             if provider_changed {
                 win.invoke_sync_settings_drafts();
             }

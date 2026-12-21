@@ -56,7 +56,7 @@ pub fn walk_roots_parallel_with_excludes(
 
     for (vol_idx, root) in roots.iter().enumerate() {
         let vol_id = vol_idx.min(254) as u8;
-        let root_str = root.to_string_lossy().to_string();
+        let root_str = root.to_string_lossy().into_owned();
         arena.add_root(&root_str, vol_id, None);
         initial_dirs.push_back((root_str, vol_id));
     }

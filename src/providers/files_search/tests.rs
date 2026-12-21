@@ -43,7 +43,7 @@ fn provider_queries_native_index_filters_scopes_and_resolves_lazy_preview() {
 
     let mgr = Arc::new(FileIndexManager::start_for_roots(
         base.join("idx.bin"),
-        vec![root.clone()],
+        vec![root],
     ));
     let provider = FilesSearchProvider::new(Arc::clone(&mgr));
 
@@ -55,7 +55,7 @@ fn provider_queries_native_index_filters_scopes_and_resolves_lazy_preview() {
         cancel_gen: Arc::new(AtomicU64::new(1)),
         prefs: SearchPrefs {
             file_filter: FileFilter::Code,
-            folder_scope: Some(src_dir.clone()),
+            folder_scope: Some(src_dir),
             ..SearchPrefs::default()
         },
     };
@@ -78,7 +78,6 @@ fn provider_queries_native_index_filters_scopes_and_resolves_lazy_preview() {
     assert!(!results.iter().any(|r| r.title == "engine.md"));
     assert_eq!(results[0].preview, PreviewContent::None);
 
-    // Lazy preview produces Rich code preview + structured metadata
     let preview = resolve_file_preview(&results[0].id);
     match preview {
         PreviewContent::Rich {
@@ -100,7 +99,6 @@ fn provider_queries_native_index_filters_scopes_and_resolves_lazy_preview() {
         other => panic!("expected Rich preview, got {other:?}"),
     }
 
-    // Root inline files respect root_include_files and never attach previews
     let root_ctx = QueryContext {
         raw_query: "engine".into(),
         query: "engine".into(),
@@ -122,7 +120,6 @@ fn provider_queries_native_index_filters_scopes_and_resolves_lazy_preview() {
     };
     assert!(provider.query(&root_disabled).is_empty());
 
-    // Files empty state has no index maintenance rows
     let home_ctx = QueryContext {
         raw_query: String::new(),
         query: String::new(),

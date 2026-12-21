@@ -434,6 +434,7 @@ pub struct ExecEnv {
     pub storage: Arc<Mutex<Storage>>,
     pub clipboard_text: Option<String>,
     pub data_dir: PathBuf,
+    pub query_generation: Option<u64>,
 }
 
 impl ExecEnv {
@@ -444,11 +445,17 @@ impl ExecEnv {
             storage,
             clipboard_text: None,
             data_dir,
+            query_generation: None,
         }
     }
 
     pub fn with_target_monitor(mut self, target_monitor: isize) -> Self {
         self.target_monitor = target_monitor;
+        self
+    }
+
+    pub fn with_query_generation(mut self, generation: u64) -> Self {
+        self.query_generation = Some(generation);
         self
     }
 }

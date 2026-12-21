@@ -13,32 +13,12 @@ impl FileArena {
         if let Some(f) = frn
             && let Some(idx) = self.frn_store.get(volume_id, f)
         {
-            let was_alive = self.nodes.get(idx as usize).is_some_and(|n| n.is_alive());
-            if let Some(node) = self.nodes.get_mut(idx as usize) {
-                node.set_alive(true);
-                node.set_dir(true);
-                node.parent = NO_PARENT;
-                node.set_depth(0);
-                node.set_ext_hash(0);
-            }
-            if !was_alive {
-                self.alive_count += 1;
-            }
+            self.restore_root(idx);
             return idx;
         }
         let h = hash_path_lower(&stored);
         if let Some(&idx) = self.path_index.get(&h) {
-            let was_alive = self.nodes.get(idx as usize).is_some_and(|n| n.is_alive());
-            if let Some(node) = self.nodes.get_mut(idx as usize) {
-                node.set_alive(true);
-                node.set_dir(true);
-                node.parent = NO_PARENT;
-                node.set_depth(0);
-                node.set_ext_hash(0);
-            }
-            if !was_alive {
-                self.alive_count += 1;
-            }
+            self.restore_root(idx);
             if let Some(f) = frn {
                 self.frn_store.insert(volume_id, f, idx);
             }
@@ -48,10 +28,23 @@ impl FileArena {
         if let Some(f) = frn {
             self.frn_store.insert(volume_id, f, idx);
         } else {
-            // Only track path_index for path-based (local walker) roots.
             self.path_index.insert(h, idx);
         }
         idx
+    }
+
+    fn restore_root(&mut self, idx: u32) {
+        let node = self.nodes.get_mut(idx as usize);
+        if !node.as_ref().is_some_and(|n| n.is_alive()) {
+            self.alive_count += 1;
+        }
+        if let Some(node) = node {
+            node.set_alive(true);
+            node.set_dir(true);
+            node.parent = NO_PARENT;
+            node.set_depth(0);
+            node.set_ext_hash(0);
+        }
     }
 
     pub fn add_child(
@@ -79,7 +72,6 @@ impl FileArena {
         idx
     }
 
-    /// Bulk-insert an NTFS node with known parent and depth, avoiding HashMap & path_index overhead.
     pub fn add_ntfs_node(
         &mut self,
         parent: u32,
@@ -96,12 +88,10 @@ impl FileArena {
         idx
     }
 
-    /// Enable direct-mapped filename interning for the upcoming bulk NTFS load.
     pub fn begin_ntfs_bulk_load(&mut self) {
         self.names_intern = Some(Box::new([(0u32, 0u16); NAMES_INTERN_SLOTS]));
     }
 
-    /// Sort and shrink bulk-loaded NTFS storage for minimal steady-state RAM.
     pub fn finalize_ntfs(&mut self) {
         self.names_intern = None;
         if self.nodes.len() > self.alive_count {
@@ -144,17 +134,7 @@ impl FileArena {
             return existing;
         }
         let parent_idx = parent_lookup.unwrap_or(NO_PARENT);
-        let depth = if parent_idx == NO_PARENT {
-            1
-        } else {
-            self.nodes
-                .get(parent_idx as usize)
-                .map(|n| n.depth().saturating_add(1))
-                .unwrap_or(1)
-        };
-        let idx = self.push_node(parent_idx, name, is_dir, depth, volume_id);
-        self.frn_store.insert(volume_id, frn, idx);
-        idx
+        self.add_child(parent_idx, name, is_dir, volume_id, Some(frn), false)
     }
 
     pub fn remove_by_frn(&mut self, volume_id: u8, frn: u64) -> bool {
@@ -184,7 +164,6 @@ impl FileArena {
         None
     }
 
-    /// Remove a bulk-loaded (untracked) file by its parent FRN and filename.
     pub fn remove_by_parent_frn_and_name(
         &mut self,
         volume_id: u8,
@@ -202,7 +181,6 @@ impl FileArena {
         true
     }
 
-    /// Rename or move a bulk-loaded (untracked) file by parent FRNs and names.
     pub fn rename_file_by_parent_frn(
         &mut self,
         volume_id: u8,
@@ -340,20 +318,10 @@ impl FileArena {
     }
 
     pub fn rename_by_path(&mut self, old_path: &str, new_path: &str, is_dir: bool, volume_id: u8) {
-        let _ = self.rename_by_path_inner(old_path, new_path, is_dir, volume_id);
+        let _ = self.rename_by_path_changed(old_path, new_path, is_dir, volume_id);
     }
 
     pub(crate) fn rename_by_path_changed(
-        &mut self,
-        old_path: &str,
-        new_path: &str,
-        is_dir: bool,
-        volume_id: u8,
-    ) -> bool {
-        self.rename_by_path_inner(old_path, new_path, is_dir, volume_id)
-    }
-
-    fn rename_by_path_inner(
         &mut self,
         old_path: &str,
         new_path: &str,
@@ -399,10 +367,8 @@ impl FileArena {
                     .get(&hash_path_lower(&parent_key))
                     .copied()
                     .filter(|&p| self.nodes.get(p as usize).is_some_and(|n| n.is_alive()));
-                let parent_idx = match existing_parent {
-                    Some(parent_idx) => Some(parent_idx),
-                    None => self.upsert_by_path(&parent_key, true, volume_id),
-                };
+                let parent_idx =
+                    existing_parent.or_else(|| self.upsert_by_path(&parent_key, true, volume_id));
                 if let Some(parent_idx) = parent_idx
                     && self.update_node_name_and_parent(idx, parent_idx, new_name, is_dir)
                 {
@@ -416,7 +382,6 @@ impl FileArena {
                 }
             }
             self.remove_subtree(idx);
-            return self.upsert_by_path(&new_norm, is_dir, volume_id).is_some();
         }
         self.upsert_by_path(&new_norm, is_dir, volume_id).is_some()
     }
@@ -637,6 +602,7 @@ impl FileArena {
         (name_off, name_len, ext_hash, non_ascii)
     }
 }
+
 fn canonicalize_path(path: &str) -> String {
     let replaced = path.replace('/', "\\");
     let trimmed = replaced.trim_end_matches('\\');

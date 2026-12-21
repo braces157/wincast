@@ -1,3 +1,4 @@
+use crate::core::to_wide_null;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -97,11 +98,8 @@ pub fn shell_execute_on_monitor(opts: LaunchOptions<'_>) -> Result<()> {
         .then(|| resolve_expected_exe_lower(opts.file))
         .flatten();
 
-    // Delegate through Explorer's shell desktop COM object so launched apps are parented to
-    // `explorer.exe` instead of `wincast.exe` (preventing Task Manager from rolling windowless
-    // descendants like game clients/crash handlers into Wincast's process group and memory total).
-    // Only fall back to `ShellExecuteExW` when Explorer's desktop shell COM broker is unavailable;
-    // never replay an explicit `IShellDispatch2::ShellExecute` dispatch failure (e.g. cancelled UAC).
+    // Launch through Explorer so Task Manager groups descendants with the launched app.
+    // Retrying a failed dispatch can repeat a cancelled UAC prompt.
     let spawned_pid = match try_shell_execute_via_explorer(opts, SW_SHOWNORMAL) {
         ExplorerLaunchOutcome::Dispatched => None,
         ExplorerLaunchOutcome::Unavailable => shell_execute_direct(opts)?,
@@ -123,7 +121,6 @@ pub fn shell_execute_on_monitor(opts: LaunchOptions<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Returns the first path matching `exe` (e.g. `"wt.exe"`) found in `PATH`.
 pub fn find_executable_on_path(exe: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     std::env::split_paths(&path_var)
@@ -378,8 +375,7 @@ fn process_exe_name_lower(pid: u32) -> Option<String> {
     }
 }
 
-/// Captures visible top-level app windows before an external shell call (such as
-/// `SHOpenFolderAndSelectItems`) so newly opened windows can be routed onto `target_monitor`.
+/// Pair this snapshot with `follow_external_launch_onto_monitor` after the shell call.
 pub fn snapshot_before_external_launch(target_monitor: isize) -> Option<HashSet<isize>> {
     if target_monitor == 0 || monitor_count() <= 1 {
         return None;
@@ -657,10 +653,6 @@ fn inspect_app_window(hwnd: HWND, self_pid: u32) -> Option<WindowCandidate> {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,7 +741,6 @@ mod tests {
             },
         ];
 
-        // Prefers exact spawned PID match even if another new window is foreground
         assert_eq!(
             pick_hwnd(
                 &current,
@@ -762,7 +753,6 @@ mod tests {
             ),
             Some(40)
         );
-        // Explorer-mediated launch: expected executable beats an unrelated foreground window
         assert_eq!(
             pick_hwnd(
                 &current,
@@ -775,7 +765,6 @@ mod tests {
             ),
             Some(40)
         );
-        // Among multiple windows matching expected executable, prefers the foreground one
         assert_eq!(
             pick_hwnd(
                 &current,
@@ -788,7 +777,6 @@ mod tests {
             ),
             Some(50)
         );
-        // Falls back to foreground new window when launch identity doesn't match (broker/UWP)
         assert_eq!(
             pick_hwnd(&current, &before, &LaunchIdentity::default(), 40),
             Some(40)
@@ -805,12 +793,10 @@ mod tests {
             ),
             Some(40)
         );
-        // Falls back to first newly created window if foreground is an existing window
         assert_eq!(
             pick_hwnd(&current, &before, &LaunchIdentity::default(), 10),
             Some(30)
         );
-        // Returns None if no new windows appeared
         assert_eq!(
             pick_hwnd(
                 &current[..2],
@@ -1020,7 +1006,6 @@ mod tests {
     fn explorer_launch_parents_child_to_explorer_sta_and_mta() {
         run_silent_explorer_launch_check("sta");
 
-        // Verify `RPC_E_CHANGED_MODE` path when the calling thread is already initialized as MTA.
         let handle = std::thread::spawn(|| {
             use windows::Win32::System::Com::COINIT_MULTITHREADED;
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };

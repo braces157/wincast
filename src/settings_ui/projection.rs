@@ -22,7 +22,7 @@ const UI_HOTKEY_PRESETS: &[&str] = &[
 pub fn default_model_and_endpoint_for_provider(provider: &str) -> (&'static str, &'static str) {
     match provider.trim().to_ascii_lowercase().as_str() {
         "deepseek" | "dsh" => ("deepseek-chat", "https://api.deepseek.com/v1"),
-        "openai" => ("gpt-4o-mini", "https://api.openai.com/v1/chat/completions"),
+        "openai" | "custom" => ("gpt-4o-mini", "https://api.openai.com/v1/chat/completions"),
         "anthropic" => (
             "claude-3-5-sonnet-latest",
             "https://api.anthropic.com/v1/messages",
@@ -31,7 +31,6 @@ pub fn default_model_and_endpoint_for_provider(provider: &str) -> (&'static str,
             "gemini-2.0-flash",
             "https://generativelanguage.googleapis.com",
         ),
-        "custom" => ("gpt-4o-mini", "https://api.openai.com/v1/chat/completions"),
         _ => ("llama3.2", "http://localhost:11434"),
     }
 }
@@ -189,7 +188,7 @@ pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> U
         ai_has_api_key: has_api_key_for_provider(&settings.ai_backend),
 
         app_version: SharedString::from(env!("CARGO_PKG_VERSION")),
-        data_dir_path: SharedString::from(Storage::data_dir().to_string_lossy().to_string()),
+        data_dir_path: SharedString::from(Storage::data_dir().to_string_lossy().as_ref()),
 
         kb_toggle_actions: SharedString::from(settings.keybinds.toggle_actions),
         kb_open_settings: SharedString::from(settings.keybinds.open_settings),
@@ -241,7 +240,7 @@ pub(super) fn general_settings(
     };
     next.reset_on_hide = incoming.reset_query_on_hide;
     next.clipboard_enabled = incoming.clipboard_enabled;
-    next.clipboard_max_items = (incoming.clipboard_max_items.max(10)) as usize;
+    next.clipboard_max_items = incoming.clipboard_max_items.max(10) as usize;
 
     next.theme_mode = match incoming.theme_mode {
         1 => ThemeMode::Dark,
@@ -258,7 +257,7 @@ pub(super) fn general_settings(
         2 => SurfaceOpacity::Solid,
         _ => SurfaceOpacity::Balanced,
     };
-    next.accent_preset = (incoming.accent_preset.clamp(0, 5)) as u8;
+    next.accent_preset = incoming.accent_preset.clamp(0, 5) as u8;
     next.compact_density = incoming.compact_density;
     next.simple_mode = incoming.simple_mode;
     next.show_root_preview = incoming.show_root_preview;
@@ -266,7 +265,7 @@ pub(super) fn general_settings(
     next.show_quick_ai_hint = incoming.show_quick_ai_hint;
 
     next.root_include_files = incoming.root_include_files;
-    next.root_max_files = (incoming.root_max_files.clamp(1, 25)) as usize;
+    next.root_max_files = incoming.root_max_files.clamp(1, 25) as usize;
     next.enable_live_currency_rates = incoming.live_currency_enabled;
 
     let toggles = [
