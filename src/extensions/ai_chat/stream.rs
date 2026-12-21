@@ -88,18 +88,17 @@ pub fn parse_stream_line(backend: AiBackend, line: &str) -> Option<AiStreamEvent
 
 fn decode_chunk(backend: AiBackend, line: &str) -> Result<Chunk> {
     let line = line.trim();
-    if line.is_empty()
-        || line.starts_with(':')
-        || line.starts_with("event:")
-        || line.starts_with("id:")
-        || line.starts_with("retry:")
-    {
+    if line.is_empty() || line.starts_with(':') {
         return Ok(Chunk::default());
     }
     let payload = if backend == AiBackend::Ollama {
         line
     } else {
-        line.strip_prefix("data:").unwrap_or(line).trim()
+        // Per the SSE spec, ignore non-data fields (event:, id:, retry:, custom extensions).
+        let Some(rest) = line.strip_prefix("data:") else {
+            return Ok(Chunk::default());
+        };
+        rest.trim()
     };
     if backend == AiBackend::OpenAiCompatible && payload == "[DONE]" {
         return Chunk::new(None, true);
@@ -208,7 +207,7 @@ mod tests {
         assert_eq!(
             events(
                 OpenAiCompatible,
-                &format!(": ping\r\n{openai}\r\ndata: [DONE]\r\n"),
+                &format!(": ping\r\nx-provider: keepalive\r\n{openai}\r\ndata: [DONE]\r\n"),
                 false
             ),
             [Delta("ok".into()), Done]
