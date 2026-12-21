@@ -250,6 +250,10 @@ fn any_modifier_down() -> bool {
 }
 
 fn send_ctrl_v() -> bool {
+    inject_ctrl_v(|inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize })
+}
+
+fn inject_ctrl_v(mut send: impl FnMut(&[INPUT]) -> usize) -> bool {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -270,8 +274,20 @@ fn send_ctrl_v() -> bool {
         key(VK_V, true),
         key(VK_CONTROL, true),
     ];
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    sent == inputs.len() as u32
+    // The inserted prefix determines which keys are still down.
+    match send(&inputs) {
+        4 => return true,
+        1 | 3 => {
+            send(&inputs[3..]);
+        }
+        2 => {
+            if send(&inputs[2..]) < 2 {
+                send(&inputs[3..]);
+            }
+        }
+        _ => {}
+    }
+    false
 }
 
 fn token_is_elevated(token: HANDLE) -> bool {
@@ -603,5 +619,34 @@ mod tests {
         );
         text.push('🚀');
         assert!(clipboard_text_bytes(&text).is_err());
+    }
+
+    #[test]
+    fn input_partial_cleanup_matrix() {
+        for (sent, expected) in [
+            (0, vec![]),
+            (1, vec![VK_CONTROL]),
+            (2, vec![VK_V, VK_CONTROL]),
+            (3, vec![VK_CONTROL]),
+            (4, vec![]),
+        ] {
+            let mut calls = 0;
+            let mut cleanup = Vec::new();
+            let ok = inject_ctrl_v(|inputs| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(inputs.len(), 4);
+                    return sent;
+                }
+                for input in inputs {
+                    let key = unsafe { input.Anonymous.ki };
+                    assert_eq!(key.dwFlags, KEYEVENTF_KEYUP);
+                    cleanup.push(key.wVk);
+                }
+                inputs.len()
+            });
+            assert_eq!(ok, sent == 4);
+            assert_eq!(cleanup, expected);
+        }
     }
 }
