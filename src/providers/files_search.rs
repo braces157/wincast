@@ -290,38 +290,33 @@ impl FilesSearchProvider {
         }
 
         let scope_lower = scope.map(|s| normalize_dir_prefix(&s.to_string_lossy()));
-        let filtered_query = filter != FileFilter::All || scope.is_some();
-        let mut fetch_limit = if filtered_query {
-            MAX_RESULTS * 6
-        } else {
+        let scoped = index_query(term, scope_lower.as_deref(), filter);
+        let limit = if filter == FileFilter::All && scope.is_none() {
             MAX_RESULTS
+        } else {
+            MAX_FILTERED_FETCH
         };
-        let mut previous_returned = 0usize;
-        loop {
-            let (hits, _) = self.index.search(term, fetch_limit, || ctx.is_cancelled());
-            if ctx.is_cancelled() {
-                return Vec::new();
-            }
-            let returned = hits.len();
-            let results: Vec<ResultItem> = hits
-                .into_iter()
-                .filter(|h| matches_scope_and_filter(h, scope_lower.as_deref(), filter))
-                .take(MAX_RESULTS)
-                .enumerate()
-                .map(|(i, h)| file_hit_to_result(h, i, false))
-                .collect();
-            let exhausted = returned < fetch_limit && returned == previous_returned;
-            if !filtered_query
-                || results.len() >= MAX_RESULTS
-                || returned == 0
-                || exhausted
-                || fetch_limit >= MAX_FILTERED_FETCH
-            {
-                return results;
-            }
-            previous_returned = returned;
-            fetch_limit = (fetch_limit * 2).min(MAX_FILTERED_FETCH);
+        let (mut hits, _) = self.index.search(&scoped, limit, || ctx.is_cancelled());
+        if ctx.is_cancelled() {
+            return Vec::new();
         }
+        // Path terms disable fuzzy matching in the native index. Keep the old
+        // bounded fallback for misspellings, and verify scope on every result.
+        if hits.is_empty() && scope.is_some() {
+            let unscoped = index_query(term, None, filter);
+            (hits, _) = self
+                .index
+                .search(&unscoped, MAX_FILTERED_FETCH, || ctx.is_cancelled());
+        }
+        if ctx.is_cancelled() {
+            return Vec::new();
+        }
+        hits.into_iter()
+            .filter(|h| matches_scope_and_filter(h, scope_lower.as_deref(), filter))
+            .take(MAX_RESULTS)
+            .enumerate()
+            .map(|(i, h)| file_hit_to_result(h, i, false))
+            .collect()
     }
 
     fn recent_entries<F>(&self, is_cancelled: &F) -> Vec<RecentEntry>
@@ -462,6 +457,47 @@ impl FilesSearchProvider {
     }
 }
 
+// Push constraints into the index before ranking. The NTFS service caps
+// responses at 200 hits regardless of the requested limit.
+fn index_query<'a>(
+    term: &'a str,
+    scope: Option<&str>,
+    filter: FileFilter,
+) -> std::borrow::Cow<'a, str> {
+    if scope.is_none() && filter == FileFilter::All {
+        return term.into();
+    }
+    let mut query = String::new();
+    if let Some(prefix) = scope {
+        query.push_str(&format!(r#"path:"{prefix}" "#));
+    }
+    let extensions = match filter {
+        FileFilter::All => "",
+        FileFilter::Folders => {
+            query.push_str("folder: ");
+            ""
+        }
+        FileFilter::Documents => "pdf;doc;docx;xls;xlsx;ppt;pptx;txt;md;rtf;odt;csv;epub",
+        FileFilter::Images => "png;jpg;jpeg;webp;gif;bmp;svg;ico;tif;tiff;heic;avif",
+        FileFilter::Code => {
+            "rs;ts;tsx;js;jsx;py;go;java;c;cpp;h;hpp;cs;rb;php;swift;kt;sh;ps1;bat;cmd;toml;json;yaml;yml;xml;html;css;scss;sql;slint;lua;zig"
+        }
+        FileFilter::Archives => "zip;7z;rar;tar;gz;bz2;xz;zst;tgz;iso",
+    };
+    if !extensions.is_empty() {
+        // Multiple ext: terms are a union. Preserve explicit extensions and
+        // apply the category predicate to those results after searching.
+        let parsed = crate::indexer::query::ParsedQuery::parse(term);
+        if parsed.extensions.is_empty() {
+            query.push_str("ext:");
+            query.push_str(extensions);
+            query.push(' ');
+        }
+    }
+    query.push_str(term);
+    query.into()
+}
+
 fn matches_scope_and_filter(hit: &FileHit, scope_lower: Option<&str>, filter: FileFilter) -> bool {
     if let Some(prefix) = scope_lower {
         let p_low = hit.path.to_lowercase();
@@ -477,7 +513,7 @@ fn matches_scope_and_filter(hit: &FileHit, scope_lower: Option<&str>, filter: Fi
 }
 
 fn normalize_dir_prefix(dir: &str) -> String {
-    let mut s = dir.trim().to_lowercase();
+    let mut s = dir.trim().replace('/', "\\").to_lowercase();
     if !s.ends_with('\\') {
         s.push('\\');
     }
@@ -981,5 +1017,21 @@ mod tests {
                 .contains("cancelled")
         );
         assert!(check_trash_result(path, 5, false).is_err());
+    }
+
+    #[test]
+    fn index_constraints_apply_before_the_candidate_limit() {
+        use crate::indexer::query::{KindFilter, ParsedQuery};
+        let scope = normalize_dir_prefix("C:/My Docs");
+        let query = index_query("main", Some(&scope), FileFilter::Code);
+        let parsed = ParsedQuery::parse(&query);
+        assert!(parsed.matches_path(r"c:\my docs\src\main.rs"));
+        assert!(!parsed.matches_path(r"c:\my docs old\main.rs"));
+        assert!(parsed.extensions.iter().any(|(_, ext)| ext == "rs"));
+        assert!(!parsed.extensions.iter().any(|(_, ext)| ext == "jpg"));
+        let explicit = index_query("ext:ts main", None, FileFilter::Code);
+        assert_eq!(explicit, "ext:ts main");
+        let folders = index_query("main", None, FileFilter::Folders);
+        assert_eq!(ParsedQuery::parse(&folders).kind, KindFilter::FoldersOnly);
     }
 }
