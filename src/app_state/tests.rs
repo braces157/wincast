@@ -364,3 +364,42 @@ fn ai_canvas_rejects_hidden_action_panel_shortcut() {
         assert!(toggle() && !win.get_action_panel_open());
     });
 }
+
+#[test]
+fn failed_favorite_save_never_reports_success() {
+    with_window(|rt, ui, win| {
+        let path = std::env::temp_dir().join(format!("wincast-save-{}.db", std::process::id()));
+        let db = Storage::open(&path).unwrap();
+        db.upsert_hotkey(&crate::core::types::HotkeyBinding {
+            id: "100".into(),
+            target_type: "app".into(),
+            target_id: "row0".into(),
+            modifiers: 1,
+            vk: 65,
+            display: "Alt+A".into(),
+        })
+        .unwrap();
+        rusqlite::Connection::open(&path).unwrap().execute_batch("
+            CREATE TRIGGER fail_save BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT,'save failure'); END;
+            CREATE TRIGGER fail_remove BEFORE DELETE ON hotkeys BEGIN SELECT RAISE(ABORT,'delete failure'); END;
+        ").unwrap();
+        let original = std::mem::replace(&mut *rt.storage.lock().unwrap(), db);
+        ui.borrow_mut().results = response(ViewMode::Root).results;
+        win.set_action_panel_open(true);
+        execute_selected_action(rt, ui, &win.as_weak(), Some("toggle_favorite".into()));
+        assert!(win.get_toast_is_warning());
+        assert!(win.get_toast_message().starts_with("Save failed"));
+        assert!(win.get_action_panel_open());
+        assert!(!rt.settings.read().unwrap().is_favorite("row0"));
+        assert!(rt.engine.prefs().favorites.is_empty());
+        crate::settings_ui::wire_settings_callbacks(win, rt, ui);
+        crate::settings_ui::refresh_settings_lists(rt, win);
+        win.invoke_settings_remove_global_hotkey("100".into());
+        assert!(win.get_toast_message().starts_with("Hotkey removal failed"));
+        assert_eq!(win.get_settings_global_hotkeys().row_count(), 1);
+        assert!(win.get_settings_status().is_empty());
+        assert_eq!(rt.storage.lock().unwrap().list_hotkeys().unwrap().len(), 1);
+        *rt.storage.lock().unwrap() = original;
+        std::fs::remove_file(path).unwrap();
+    });
+}

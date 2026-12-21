@@ -1171,28 +1171,20 @@ pub fn execute_selected_action(
             .unwrap_or_else(|| "default".to_string());
         (item, act)
     };
-    win.set_action_panel_open(false);
-    win.set_action_filter(SharedString::new());
-
     if action_id == "toggle_favorite" {
-        let added = {
-            let mut next = rt
-                .settings
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let added = next.toggle_favorite(&item.id);
-            let saved = {
-                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                next.save(&storage)
-            };
-            if saved.is_ok() {
-                *rt.settings.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
-                rt.engine
-                    .update_prefs(|p| p.favorites = next.favorites.clone());
-            }
-            added
-        };
+        let mut next = rt
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let added = next.toggle_favorite(&item.id);
+        if let Err(err) = crate::settings_ui::persist_settings(rt, &next) {
+            show_toast(ui, win_weak, &win, &format!("Save failed: {err}"), true);
+            return;
+        }
+        rt.engine.update_prefs(|p| p.favorites = next.favorites);
+        win.set_action_panel_open(false);
+        win.set_action_filter(SharedString::new());
         let msg = if added {
             format!("Pinned {} to Favorites", item.title)
         } else {
@@ -1203,6 +1195,8 @@ pub fn execute_selected_action(
         return;
     }
 
+    win.set_action_panel_open(false);
+    win.set_action_filter(SharedString::new());
     if action_id == "assign_hotkey" {
         let (target_type, target_id) = match item.provider_id {
             "apps" => ("app", item.id.as_str()),

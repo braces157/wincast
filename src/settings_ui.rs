@@ -556,7 +556,10 @@ pub fn flash_settings_status(
     );
 }
 
-fn persist_settings(rt: &Arc<SharedRuntime>, settings: &AppSettings) -> anyhow::Result<()> {
+pub(crate) fn persist_settings(
+    rt: &Arc<SharedRuntime>,
+    settings: &AppSettings,
+) -> anyhow::Result<()> {
     let normalized = {
         let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
         settings.save_normalized(&storage)?
@@ -1220,6 +1223,8 @@ pub fn wire_settings_callbacks(
                 refresh_settings_lists(&rt, &win);
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
                 flash_settings_status(&ui, &w, &win, "Removed from Favorites");
+            } else {
+                show_toast(&ui, &w, &win, "Could not remove favorite", true);
             }
         });
     }
@@ -1227,6 +1232,21 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_remove_global_hotkey(move |id| {
             let Some(win) = w.upgrade() else { return };
+            let removed = rt
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete_hotkey(id.as_str());
+            if let Err(err) = removed {
+                show_toast(
+                    &ui,
+                    &w,
+                    &win,
+                    &format!("Hotkey removal failed: {err}"),
+                    true,
+                );
+                return;
+            }
             if let Ok(num_id) = id.as_str().parse::<i32>()
                 && let Some(h) = rt
                     .msg_loop
@@ -1236,11 +1256,6 @@ pub fn wire_settings_callbacks(
             {
                 h.send(LoopCommand::UnregisterHotkey { id: num_id });
             }
-            let _ = rt
-                .storage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .delete_hotkey(id.as_str());
             refresh_settings_lists(&rt, &win);
             flash_settings_status(&ui, &w, &win, "Global hotkey removed");
         });
