@@ -94,11 +94,6 @@ pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-#[inline]
-pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    find_ascii_ci(haystack, needle_lower).is_some()
-}
-
 pub(crate) fn is_word_boundary_match_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;

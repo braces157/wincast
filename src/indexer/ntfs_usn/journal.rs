@@ -25,6 +25,22 @@ pub fn spawn_usn_journal_watchers(
     cursors: Vec<VolumeCursor>,
     arena: Arc<RwLock<FileArena>>,
     stop: Arc<AtomicBool>,
+    rebuild_requested: Arc<AtomicBool>,
+) -> Vec<JoinHandle<()>> {
+    watch_with_rebuild_callback(
+        cursors,
+        arena,
+        stop,
+        Arc::new(move || {
+            rebuild_requested.store(true, Ordering::Release);
+        }),
+    )
+}
+
+pub(in crate::indexer) fn watch_with_rebuild_callback(
+    cursors: Vec<VolumeCursor>,
+    arena: Arc<RwLock<FileArena>>,
+    stop: Arc<AtomicBool>,
     request_rebuild: Arc<dyn Fn() + Send + Sync>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();

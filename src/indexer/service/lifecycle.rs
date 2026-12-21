@@ -1,6 +1,6 @@
 use super::codec::encode_status_response;
 use crate::indexer::arena::{FileArena, VolumeCursor};
-use crate::indexer::ntfs_usn::{scan_all_ntfs_volumes, spawn_usn_journal_watchers};
+use crate::indexer::ntfs_usn::{scan_all_ntfs_volumes, watch_with_rebuild_callback};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -96,7 +96,7 @@ pub(super) fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<Atomi
         }
 
         let watch_stop = Arc::new(AtomicBool::new(false));
-        let watchers = spawn_usn_journal_watchers(
+        let watchers = watch_with_rebuild_callback(
             cursors,
             Arc::clone(&shared.arena),
             Arc::clone(&watch_stop),

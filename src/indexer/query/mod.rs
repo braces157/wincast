@@ -6,10 +6,8 @@ mod score;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use ascii::find_ascii_ci;
 pub(crate) use ascii::{
-    contains_ascii_ci, eq_ascii_ci, is_word_boundary_match_ascii_ci, starts_with_ascii_ci,
+    eq_ascii_ci, find_ascii_ci, is_word_boundary_match_ascii_ci, starts_with_ascii_ci,
 };
 pub use matching::{extract_ext_lower, hash_ext, hash_ext_raw};
 pub use pattern::MatchPattern;
@@ -35,4 +33,9 @@ pub struct ParsedQuery {
     pub extensions: Vec<(u16, String)>,
     pub terms: Vec<QueryTerm>,
     pub needs_path: bool,
+}
+
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    find_ascii_ci(haystack, needle_lower).is_some()
 }
