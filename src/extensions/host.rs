@@ -41,7 +41,6 @@ struct WorkerProcess {
     child: Child,
     stdin: ChildStdin,
     lines_rx: Receiver<WorkerOutput>,
-    view_closed_at: Option<Instant>,
 }
 
 impl WorkerProcess {
@@ -90,7 +89,6 @@ impl WorkerProcess {
             child,
             stdin,
             lines_rx: rx,
-            view_closed_at: None,
         })
     }
 
@@ -146,9 +144,18 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
     ))
 }
 
+type Worker = Arc<Mutex<WorkerProcess>>;
+
+// Open/close and removal share the registry lock. No pipe I/O or process
+// termination runs while this lock is held.
+struct WorkerSlot {
+    process: Worker,
+    view_closed_at: Option<Instant>,
+}
+
 pub struct ExtensionHost {
     specs: Mutex<HashMap<String, ExtensionSpec>>,
-    workers: Mutex<HashMap<String, Arc<Mutex<WorkerProcess>>>>,
+    workers: Mutex<HashMap<String, WorkerSlot>>,
     next_id: AtomicU64,
     read_timeout: Duration,
     idle_timeout: Duration,
@@ -195,21 +202,30 @@ impl ExtensionHost {
             Ok(p) => p,
             Err(e) => return error_view(&spec.title, &format!("Failed to encode request: {e}")),
         };
-        match self.exchange(&spec, req_id, &payload) {
+        let worker = match self.worker_for(&spec) {
+            Ok(worker) => worker,
+            Err(err) => return error_view(&spec.title, &err.to_string()),
+        };
+        let result = worker
+            .lock()
+            .map_err(|_| anyhow!("extension worker lock poisoned"))
+            .and_then(|mut process| self.exchange(&mut process, &spec, req_id, &payload));
+        match result {
             Ok(view) => view,
             Err(err) => {
-                self.kill_worker(ext_id);
+                self.discard_failed_worker(ext_id, &worker);
                 error_view(&spec.title, &err.to_string())
             }
         }
     }
 
-    fn exchange(&self, spec: &ExtensionSpec, req_id: u64, payload: &str) -> Result<ExtensionView> {
-        let worker = self.worker_for(spec)?;
-        let mut worker = worker
-            .lock()
-            .map_err(|_| anyhow!("extension worker lock poisoned"))?;
-        worker.view_closed_at = None;
+    fn exchange(
+        &self,
+        worker: &mut WorkerProcess,
+        spec: &ExtensionSpec,
+        req_id: u64,
+        payload: &str,
+    ) -> Result<ExtensionView> {
         if let Ok(Some(status)) = worker.child.try_wait() {
             return Err(anyhow!("Extension exited early ({status})"));
         }
@@ -254,29 +270,47 @@ impl ExtensionHost {
             .map_err(|err| anyhow!("Extension error ({}): {}", err.code, err.message))
     }
 
-    fn worker_for(&self, spec: &ExtensionSpec) -> Result<Arc<Mutex<WorkerProcess>>> {
+    fn worker_for(&self, spec: &ExtensionSpec) -> Result<Worker> {
         let mut workers = self
             .workers
             .lock()
             .map_err(|_| anyhow!("extension host lock poisoned"))?;
-        if let Some(existing) = workers.get(&spec.id) {
-            return Ok(Arc::clone(existing));
+        if let Some(slot) = workers.get_mut(&spec.id) {
+            slot.view_closed_at = None;
+            return Ok(Arc::clone(&slot.process));
         }
-        let worker = Arc::new(Mutex::new(WorkerProcess::spawn(spec)?));
-        workers.insert(spec.id.clone(), Arc::clone(&worker));
-        Ok(worker)
+        let process = Arc::new(Mutex::new(WorkerProcess::spawn(spec)?));
+        workers.insert(
+            spec.id.clone(),
+            WorkerSlot {
+                process: Arc::clone(&process),
+                view_closed_at: None,
+            },
+        );
+        Ok(process)
+    }
+
+    fn discard_failed_worker(&self, id: &str, failed: &Worker) {
+        let removed = self.workers.lock().ok().and_then(|mut workers| {
+            if workers
+                .get(id)
+                .is_some_and(|slot| Arc::ptr_eq(&slot.process, failed))
+            {
+                workers.remove(id)
+            } else {
+                None
+            }
+        });
+        if let Some(slot) = removed {
+            slot.terminate();
+        }
     }
 
     pub fn mark_view_opened(&self, ext_id: &str) {
-        let worker = self
-            .workers
-            .lock()
-            .ok()
-            .and_then(|workers| workers.get(ext_id).cloned());
-        if let Some(worker) = worker
-            && let Ok(mut w) = worker.lock()
+        if let Ok(mut workers) = self.workers.lock()
+            && let Some(slot) = workers.get_mut(ext_id)
         {
-            w.view_closed_at = None;
+            slot.view_closed_at = None;
         }
     }
 
@@ -285,15 +319,10 @@ impl ExtensionHost {
     }
 
     pub fn mark_view_closed_at(&self, ext_id: &str, closed_at: Instant) {
-        let worker = self
-            .workers
-            .lock()
-            .ok()
-            .and_then(|workers| workers.get(ext_id).cloned());
-        if let Some(worker) = worker
-            && let Ok(mut w) = worker.lock()
+        if let Ok(mut workers) = self.workers.lock()
+            && let Some(slot) = workers.get_mut(ext_id)
         {
-            w.view_closed_at = Some(closed_at);
+            slot.view_closed_at = Some(closed_at);
         }
     }
 
@@ -302,43 +331,25 @@ impl ExtensionHost {
     }
 
     pub fn reap_idle_at(&self, now: Instant) -> Vec<String> {
-        let snapshot: Vec<(String, Arc<Mutex<WorkerProcess>>)> = match self.workers.lock() {
-            Ok(workers) => workers
-                .iter()
-                .map(|(id, worker)| (id.clone(), Arc::clone(worker)))
+        let expired: Vec<_> = match self.workers.lock() {
+            Ok(mut workers) => workers
+                .extract_if(|_, slot| {
+                    // Calls hold an Arc from lookup until their exchange completes.
+                    Arc::strong_count(&slot.process) == 1
+                        && slot.view_closed_at.is_some_and(|closed_at| {
+                            now.saturating_duration_since(closed_at) >= self.idle_timeout
+                        })
+                })
                 .collect(),
             Err(_) => return Vec::new(),
         };
-        let mut expired = Vec::new();
-        for (id, worker) in snapshot {
-            let is_expired = worker
-                .try_lock()
-                .map(|w| {
-                    w.view_closed_at.is_some_and(|closed_at| {
-                        now.saturating_duration_since(closed_at) >= self.idle_timeout
-                    })
-                })
-                .unwrap_or(false);
-            if !is_expired {
-                continue;
-            }
-            let removed = {
-                let Ok(mut workers) = self.workers.lock() else {
-                    break;
-                };
-                match workers.get(&id) {
-                    Some(current) if Arc::ptr_eq(current, &worker) => workers.remove(&id).is_some(),
-                    _ => false,
-                }
-            };
-            if removed {
-                if let Ok(mut w) = worker.lock() {
-                    w.terminate();
-                }
-                expired.push(id);
-            }
-        }
         expired
+            .into_iter()
+            .map(|(id, slot)| {
+                slot.terminate();
+                id
+            })
+            .collect()
     }
 
     pub fn active_worker_count(&self) -> usize {
@@ -351,24 +362,29 @@ impl ExtensionHost {
             .lock()
             .ok()
             .and_then(|mut workers| workers.remove(ext_id));
-        if let Some(worker) = worker
-            && let Ok(mut w) = worker.lock()
-        {
-            w.terminate();
+        if let Some(slot) = worker {
+            slot.terminate();
         }
     }
 
     pub fn shutdown_all(&self) {
-        let workers: Vec<Arc<Mutex<WorkerProcess>>> = self
+        let workers = self
             .workers
             .lock()
-            .map(|mut workers| workers.drain().map(|(_, worker)| worker).collect())
+            .map(|mut workers| std::mem::take(&mut *workers))
             .unwrap_or_default();
-        for worker in workers {
-            if let Ok(mut w) = worker.lock() {
-                w.terminate();
-            }
+        for slot in workers.into_values() {
+            slot.terminate();
         }
+    }
+}
+
+impl WorkerSlot {
+    fn terminate(self) {
+        self.process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate();
     }
 }
 
@@ -416,6 +432,36 @@ mod tests {
             read_bounded_line(&mut input, 4).unwrap(),
             BoundedLine::Eof
         ));
+    }
+
+    #[test]
+    fn stale_failure_cannot_kill_replacement() {
+        let host = ExtensionHost::default();
+        let spec = cmd_spec("worker", "set /p input=");
+        let failed = host.worker_for(&spec).unwrap();
+        host.kill_worker(&spec.id);
+        let replacement = host.worker_for(&spec).unwrap();
+        host.discard_failed_worker(&spec.id, &failed);
+        assert!(Arc::ptr_eq(&replacement, &host.worker_for(&spec).unwrap()));
+        host.discard_failed_worker(&spec.id, &replacement);
+        assert_eq!(host.active_worker_count(), 0);
+    }
+
+    #[test]
+    fn reopened_worker_survives_reap() {
+        let host = ExtensionHost::default();
+        let spec = cmd_spec("worker", "set /p input=");
+        let active = host.worker_for(&spec).unwrap();
+        let closed = Instant::now();
+        let expired = closed + DEFAULT_IDLE_TIMEOUT;
+        host.mark_view_closed_at(&spec.id, closed);
+        assert!(host.reap_idle_at(expired).is_empty());
+        drop(active);
+        host.mark_view_opened(&spec.id);
+        assert!(host.reap_idle_at(expired).is_empty());
+        assert_eq!(host.active_worker_count(), 1);
+        host.mark_view_closed_at(&spec.id, expired);
+        assert_eq!(host.reap_idle_at(expired + DEFAULT_IDLE_TIMEOUT), [spec.id]);
     }
 
     #[test]
