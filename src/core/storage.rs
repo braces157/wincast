@@ -846,7 +846,11 @@ impl Storage {
     }
 
     pub fn upsert_snippet(&self, s: &Snippet) -> Result<()> {
-        self.conn.execute(
+        Self::write_snippet(&self.conn, s)
+    }
+
+    fn write_snippet(conn: &Connection, s: &Snippet) -> Result<()> {
+        conn.execute(
             "INSERT INTO snippets (id, keyword, name, body) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET keyword=excluded.keyword, name=excluded.name, body=excluded.body",
             params![s.id, s.keyword, s.name, s.body],
@@ -866,9 +870,11 @@ impl Storage {
 
     pub fn import_snippets_json(&self, json: &str) -> Result<usize> {
         let items: Vec<Snippet> = serde_json::from_str(json)?;
+        let tx = self.immediate_transaction()?;
         for s in &items {
-            self.upsert_snippet(s)?;
+            Self::write_snippet(&tx, s)?;
         }
+        tx.commit()?;
         Ok(items.len())
     }
 
@@ -1195,6 +1201,30 @@ mod tests {
             (all[0].id, all[0].pinned, all[1].text_content.as_deref()),
             (pinned_id, true, Some("item 519"))
         );
+    }
+
+    #[test]
+    fn snippet_import_rolls_back_on_second_insert_failure() {
+        let s = Storage::open_in_memory().unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_second BEFORE INSERT ON snippets WHEN NEW.id = 'second'
+             BEGIN SELECT RAISE(ABORT, 'second insert failed'); END;",
+            )
+            .unwrap();
+        let result = s.import_snippets_json(
+            r#"[
+            {"id":"first","keyword":"a","name":"First","body":"one"},
+            {"id":"second","keyword":"b","name":"Second","body":"two"}
+        ]"#,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("second insert failed")
+        );
+        assert!(s.list_snippets().unwrap().is_empty());
     }
 
     #[test]
