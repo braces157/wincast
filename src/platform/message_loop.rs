@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -857,14 +858,19 @@ struct LoopState {
     closed: Arc<AtomicBool>,
     image_encoder: ImageEncoder,
     launcher_messages: LauncherMessages,
-    broadcast_hwnd: Option<HWND>,
-    last_external_trigger: Option<(u32, Instant)>,
+    broadcast_hwnd: Cell<Option<HWND>>,
+    last_external_trigger: Cell<Option<(u32, Instant)>>,
     formats: ClipFormats,
-    registered_hotkeys: HashMap<i32, (u32, u32)>,
-    current_toggle_hotkey: (u32, u32, String),
-    monitor: ClipboardMonitor,
+    monitor: Cell<ClipboardMonitor>,
 }
 
+// Owned only by the outer pump. Nested window messages cannot mutate registrations.
+struct Bindings {
+    registered_hotkeys: HashMap<i32, (u32, u32)>,
+    current_toggle_hotkey: (u32, u32, String),
+}
+
+#[derive(Clone, Copy)]
 struct ClipboardMonitor {
     paused: bool,
     last_seq: u32,
@@ -1002,17 +1008,20 @@ fn run_loop(
         closed: Arc::clone(&closed),
         image_encoder,
         launcher_messages,
-        broadcast_hwnd,
-        last_external_trigger: None,
+        broadcast_hwnd: Cell::new(broadcast_hwnd),
+        last_external_trigger: Cell::new(None),
         formats: ClipFormats::register(),
-        registered_hotkeys: HashMap::new(),
-        current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
-        monitor: ClipboardMonitor {
+        monitor: Cell::new(ClipboardMonitor {
             paused: false,
             last_seq: unsafe { GetClipboardSequenceNumber() },
             retries: 0,
-        },
+        }),
     });
+    let mut bindings = Bindings {
+        registered_hotkeys: HashMap::new(),
+        current_toggle_hotkey: (default_mods, default_vk, "Alt+Space".into()),
+    };
+
     if unsafe {
         RegisterHotKey(
             Some(hwnd),
@@ -1023,7 +1032,7 @@ fn run_loop(
     }
     .is_ok()
     {
-        state
+        bindings
             .registered_hotkeys
             .insert(DEFAULT_TOGGLE_HOTKEY_ID, (default_mods, default_vk));
     }
@@ -1031,7 +1040,7 @@ fn run_loop(
         LOW_LEVEL_HOTKEY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(LowLevelHotkeyState {
                 hwnd,
-                bindings: state.registered_hotkeys.clone(),
+                bindings: bindings.registered_hotkeys.clone(),
                 held_vks: HashSet::new(),
                 last_delivery: HashMap::new(),
                 win_tap: None,
@@ -1048,7 +1057,9 @@ fn run_loop(
         }
     };
     let _ = unsafe { AddClipboardFormatListener(hwnd) };
-    let state_ptr = Box::into_raw(state);
+    // Both windows borrow the same stable allocation. Dispatch may synchronously
+    // reenter either procedure, so only shared references escape to Win32.
+    let state_ptr = std::ptr::from_ref(state.as_ref());
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         if let Some(bh) = broadcast_hwnd {
@@ -1067,39 +1078,38 @@ fn run_loop(
         if ret.0 <= 0 {
             break;
         }
+        if msg.hwnd == hwnd && msg.message == WM_APP_CMD {
+            if handle_commands(hwnd, &state, &mut bindings) {
+                break;
+            }
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     drop(low_level_hotkey_hook);
-    unsafe {
-        {
-            let state = &mut *state_ptr;
-            let window_alive = state.hwnd_slot.swap(0, Ordering::SeqCst) != 0;
-            state.closed.store(true, Ordering::SeqCst);
-            MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
-            state.image_encoder.shutdown();
-            if let Some(bh) = state.broadcast_hwnd.take() {
-                SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(bh);
-            }
-            if window_alive {
-                let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
-                let _ = RemoveClipboardFormatListener(hwnd);
-                for &id in state.registered_hotkeys.keys() {
-                    let _ = UnregisterHotKey(Some(hwnd), id);
-                }
-                state.registered_hotkeys.clear();
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-        drop(Box::from_raw(state_ptr));
-    }
-    MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
-    hwnd_slot.store(0, Ordering::SeqCst);
     closed.store(true, Ordering::SeqCst);
+    MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
+    let window_alive = hwnd_slot.swap(0, Ordering::SeqCst) != 0;
+    unsafe {
+        if let Some(bh) = state.broadcast_hwnd.take() {
+            SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(bh);
+        }
+        if window_alive {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
+            let _ = RemoveClipboardFormatListener(hwnd);
+            for &id in bindings.registered_hotkeys.keys() {
+                let _ = UnregisterHotKey(Some(hwnd), id);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    // The windows no longer reference state. Joining the encoder is now exclusive.
+    state.image_encoder.shutdown();
 }
 
 fn init_tray(on_event: Arc<dyn Fn(PlatformEvent) + Send + Sync>) -> Option<TrayIcon> {
@@ -1144,12 +1154,25 @@ fn build_tray_icon() -> Result<Icon> {
         .map_err(|e| anyhow!("tray icon resource {res_id} error: {e}"))
 }
 
-fn dispatch_external_launcher_message(state: &mut LoopState, msg: u32, event: PlatformEvent) {
-    if !should_accept_external_message(&mut state.last_external_trigger, msg, Instant::now()) {
+fn dispatch_trigger(
+    slot: &Cell<Option<(u32, Instant)>>,
+    msg: u32,
+    now: Instant,
+    deliver: impl FnOnce(),
+) {
+    let mut last = slot.get();
+    if !should_accept_external_message(&mut last, msg, now) {
         return;
     }
-    let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
-    (state.on_event)(event);
+    slot.set(last);
+    deliver();
+}
+
+fn dispatch_external_launcher_message(state: &LoopState, msg: u32, event: PlatformEvent) {
+    dispatch_trigger(&state.last_external_trigger, msg, Instant::now(), || {
+        let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
+        (state.on_event)(event);
+    });
 }
 
 unsafe extern "system" fn broadcast_wnd_proc(
@@ -1158,15 +1181,18 @@ unsafe extern "system" fn broadcast_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LoopState;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const LoopState;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let state = unsafe { &mut *ptr };
+    let state = unsafe { &*ptr };
 
     if let Some(event) = state.launcher_messages.event(msg) {
         dispatch_external_launcher_message(state, msg, event);
         return LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        state.broadcast_hwnd.set(None);
     }
     if msg == WM_SETTINGCHANGE {
         if lparam.0 != 0
@@ -1186,88 +1212,61 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LoopState;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const LoopState;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    let mut should_shutdown = false;
-    {
-        let state = unsafe { &mut *ptr };
-        if let Some(event) = state.launcher_messages.event(msg) {
-            dispatch_external_launcher_message(state, msg, event);
-            return LRESULT(0);
-        }
-        match msg {
-            WM_HOTKEY => {
-                let id = wparam.0 as i32;
-                if accept_native_hotkey(id, Instant::now()) {
-                    let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
-                    (state.on_event)(event_for_native_hotkey(id));
-                }
-            }
-            WM_APP_HOTKEY_FALLBACK => {
-                let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
-                let id = wparam.0 as i32;
-                (state.on_event)(event_for_fallback_hotkey(id));
-            }
-            WM_CLIPBOARDUPDATE => {
-                if !state.monitor.paused {
-                    state.monitor.retries = 0;
-                    unsafe {
-                        SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None)
-                    };
-                }
-            }
-            WM_TIMER => {
-                if wparam.0 == CLIPBOARD_TIMER_ID {
-                    let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
-                    if !state.monitor.paused {
-                        handle_debounced_clipboard(hwnd, state);
-                    }
-                }
-            }
-            WM_SETTINGCHANGE => {
-                if lparam.0 != 0
-                    && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
-                        == Some("ImmersiveColorSet")
-                {
-                    (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
-                }
-            }
-            WM_APP_CMD => {
-                should_shutdown = handle_commands(hwnd, state);
-            }
-            WM_DESTROY => unsafe {
-                let _ = KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID);
-                let _ = RemoveClipboardFormatListener(hwnd);
-                for &id in state.registered_hotkeys.keys() {
-                    let _ = UnregisterHotKey(Some(hwnd), id);
-                }
-                state.registered_hotkeys.clear();
-                state.hwnd_slot.store(0, Ordering::SeqCst);
-                state.closed.store(true, Ordering::SeqCst);
-                MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
-                if let Some(bh) = state.broadcast_hwnd.take() {
-                    SetWindowLongPtrW(bh, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(bh);
-                }
-                PostQuitMessage(0);
-            },
-            _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
+    let state = unsafe { &*ptr };
+    if let Some(event) = state.launcher_messages.event(msg) {
+        dispatch_external_launcher_message(state, msg, event);
+        return LRESULT(0);
     }
-
-    if should_shutdown {
-        unsafe {
-            (*ptr).hwnd_slot.store(0, Ordering::SeqCst);
-            (*ptr).closed.store(true, Ordering::SeqCst);
-            MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
-            if DestroyWindow(hwnd).is_err() {
-                (*ptr).hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
-                PostQuitMessage(0);
+    match msg {
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            if accept_native_hotkey(id, Instant::now()) {
+                let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
+                (state.on_event)(event_for_native_hotkey(id));
             }
         }
+        WM_APP_HOTKEY_FALLBACK => {
+            let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
+            let id = wparam.0 as i32;
+            (state.on_event)(event_for_fallback_hotkey(id));
+        }
+        WM_CLIPBOARDUPDATE => {
+            let mut monitor = state.monitor.get();
+            if !monitor.paused {
+                monitor.retries = 0;
+                state.monitor.set(monitor);
+                unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
+            }
+        }
+        WM_TIMER => {
+            if wparam.0 == CLIPBOARD_TIMER_ID {
+                let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
+                if !state.monitor.get().paused {
+                    handle_debounced_clipboard(hwnd, state);
+                }
+            }
+        }
+        WM_SETTINGCHANGE => {
+            if lparam.0 != 0
+                && unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }.as_deref()
+                    == Some("ImmersiveColorSet")
+            {
+                (state.on_event)(PlatformEvent::ThemeChanged(system_uses_dark_mode()));
+            }
+        }
+        WM_DESTROY => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            state.hwnd_slot.store(0, Ordering::SeqCst);
+            state.closed.store(true, Ordering::SeqCst);
+            MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
+            PostQuitMessage(0);
+        },
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
 }
@@ -1293,7 +1292,7 @@ fn replace_hotkey(
     }
 }
 
-fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
+fn handle_commands(hwnd: HWND, state: &LoopState, bindings: &mut Bindings) -> bool {
     let pending: Vec<LoopCommand> = match state.commands.lock() {
         Ok(mut q) => q.drain(..).collect(),
         Err(_) => return false,
@@ -1303,7 +1302,7 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
             LoopCommand::RegisterHotkey { id, modifiers, vk } => unsafe {
                 let requested = (modifiers, vk);
                 let active = replace_hotkey(
-                    state.registered_hotkeys.get(&id).copied(),
+                    bindings.registered_hotkeys.get(&id).copied(),
                     requested,
                     || {
                         let _ = UnregisterHotKey(Some(hwnd), id);
@@ -1313,9 +1312,9 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                     },
                 );
                 if let Some(binding) = active {
-                    state.registered_hotkeys.insert(id, binding);
+                    bindings.registered_hotkeys.insert(id, binding);
                 } else {
-                    state.registered_hotkeys.remove(&id);
+                    bindings.registered_hotkeys.remove(&id);
                 }
                 if active != Some(requested) {
                     (state.on_event)(PlatformEvent::HotkeyError(format!(
@@ -1325,7 +1324,7 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
             },
             LoopCommand::UnregisterHotkey { id } => {
                 let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
-                state.registered_hotkeys.remove(&id);
+                bindings.registered_hotkeys.remove(&id);
             }
             LoopCommand::UpdateToggleHotkey {
                 modifiers,
@@ -1333,17 +1332,17 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                 label,
             } => {
                 let mods = modifiers | MOD_NOREPEAT.0;
-                if state.current_toggle_hotkey.0 == mods
-                    && state.current_toggle_hotkey.1 == vk
-                    && state
+                if bindings.current_toggle_hotkey.0 == mods
+                    && bindings.current_toggle_hotkey.1 == vk
+                    && bindings
                         .registered_hotkeys
                         .contains_key(&DEFAULT_TOGGLE_HOTKEY_ID)
                 {
-                    state.current_toggle_hotkey.2 = label;
+                    bindings.current_toggle_hotkey.2 = label;
                     continue;
                 }
-                let prev = state.current_toggle_hotkey.clone();
-                let had_prev = state
+                let prev = bindings.current_toggle_hotkey.clone();
+                let had_prev = bindings
                     .registered_hotkeys
                     .remove(&DEFAULT_TOGGLE_HOTKEY_ID)
                     .is_some();
@@ -1358,10 +1357,10 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                 }
                 .is_ok()
                 {
-                    state
+                    bindings
                         .registered_hotkeys
                         .insert(DEFAULT_TOGGLE_HOTKEY_ID, (mods, vk));
-                    state.current_toggle_hotkey = (mods, vk, label);
+                    bindings.current_toggle_hotkey = (mods, vk, label);
                 } else {
                     if had_prev
                         && unsafe {
@@ -1374,7 +1373,7 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                         }
                         .is_ok()
                     {
-                        state
+                        bindings
                             .registered_hotkeys
                             .insert(DEFAULT_TOGGLE_HOTKEY_ID, (prev.0, prev.1));
                     }
@@ -1384,18 +1383,19 @@ fn handle_commands(hwnd: HWND, state: &mut LoopState) -> bool {
                 }
             }
             LoopCommand::SetClipboardPaused(paused) => {
-                state.monitor.paused = paused;
+                let mut monitor = state.monitor.get();
+                monitor.paused = paused;
+                state.monitor.set(monitor);
                 if paused {
                     let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER_ID) };
                 }
             }
             LoopCommand::Shutdown => {
-                state.image_encoder.shutdown();
                 return true;
             }
         }
     }
-    sync_low_level_hotkey_bindings(&state.registered_hotkeys);
+    sync_low_level_hotkey_bindings(&bindings.registered_hotkeys);
     false
 }
 
@@ -1496,20 +1496,27 @@ fn choose_clipboard_format(
     }
 }
 
-fn handle_debounced_clipboard(hwnd: HWND, state: &mut LoopState) {
+fn handle_debounced_clipboard(hwnd: HWND, state: &LoopState) {
     let seq = unsafe { GetClipboardSequenceNumber() };
-    if !state.monitor.should_read(seq) {
+    if !state.monitor.get().should_read(seq) {
         return;
     }
-    match snapshot_clipboard(hwnd, &state.formats) {
+    let snapshot = snapshot_clipboard(hwnd, &state.formats);
+    let mut monitor = state.monitor.get();
+    if !monitor.should_read(seq) {
+        return;
+    }
+    match snapshot {
         Ok(raw_opt) => {
-            state.monitor.success(seq);
+            monitor.success(seq);
+            state.monitor.set(monitor);
             if let Some(raw) = raw_opt {
                 dispatch_clipboard_data(raw, Arc::clone(&state.on_event), &state.image_encoder);
             }
         }
         Err(ClipboardReadError::Busy) => {
-            if state.monitor.retry() {
+            if monitor.retry() {
+                state.monitor.set(monitor);
                 unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER_ID, CLIPBOARD_DEBOUNCE_MS, None) };
             }
         }
@@ -2487,5 +2494,17 @@ mod tests {
             raw[..4].copy_from_slice(&offset.to_le_bytes());
             assert!(parse_dropfiles_payload(&raw).is_empty());
         }
+    }
+
+    #[test]
+    fn synchronous_callback_can_reenter_trigger_filter() {
+        let last = Cell::new(None);
+        let now = Instant::now();
+        let nested = Cell::new(false);
+        dispatch_trigger(&last, 1, now, || {
+            dispatch_trigger(&last, 1, now, || panic!("duplicate"));
+            dispatch_trigger(&last, 2, now, || nested.set(true));
+        });
+        assert!(nested.get());
     }
 }
