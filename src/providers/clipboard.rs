@@ -19,7 +19,6 @@ use crate::providers::utilities::{parse_color, rgb_to_hsl};
 
 const MAX_RESULTS: usize = 50;
 const UNFILTERED_QUERY_LIMIT: usize = 100;
-const FILTERED_QUERY_LIMIT: usize = 250;
 const MAX_PREVIEW_CHARS: usize = 4096;
 
 pub struct ClipboardProvider {
@@ -67,21 +66,25 @@ impl Provider for ClipboardProvider {
         } else {
             ClipboardFilter::All
         };
-        let query_limit = if active_filter == ClipboardFilter::All {
-            UNFILTERED_QUERY_LIMIT
-        } else {
-            FILTERED_QUERY_LIMIT
-        };
-        let entries = match self.storage.lock() {
-            Ok(guard) => guard
-                .search_clipboard_summaries(&search_term, query_limit)
-                .unwrap_or_default(),
-            Err(_) => return Vec::new(),
+        let entries = {
+            let Ok(storage) = self.storage.lock() else {
+                return Vec::new();
+            };
+            let limit = if active_filter == ClipboardFilter::All {
+                UNFILTERED_QUERY_LIMIT
+            } else {
+                // Retention applies only to unpinned entries. Include the pins sorted ahead of them.
+                let pinned = storage.clipboard_counts().map_or(0, |(_, pinned)| pinned);
+                storage.clipboard_limit().saturating_add(pinned)
+            };
+            storage
+                .search_clipboard_summaries(&search_term, limit)
+                .unwrap_or_default()
         };
 
         let now = now_epoch_secs();
         let mut results = Vec::new();
-        for (idx, entry) in entries.into_iter().enumerate() {
+        for entry in entries {
             if ctx.is_cancelled() {
                 break;
             }
@@ -89,7 +92,7 @@ impl Provider for ClipboardProvider {
             if active_filter != ClipboardFilter::All && kind != active_filter {
                 continue;
             }
-            results.push(entry_to_result(entry, idx, now, self.id(), kind));
+            results.push(entry_to_result(entry, results.len(), now, self.id(), kind));
             if results.len() >= MAX_RESULTS {
                 break;
             }
@@ -584,6 +587,45 @@ mod tests {
                 .unwrap()
                 .last_copied_at
                 > 100
+        );
+    }
+
+    #[test]
+    fn filters_find_oldest_retained_matches_beyond_250_and_pins() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let limit = 255;
+        storage.set_clipboard_limit(limit).unwrap();
+        let (pin, _) = storage.upsert_clipboard_text("pinned").unwrap();
+        storage.toggle_clipboard_pin(pin).unwrap();
+        let (image, _) = storage
+            .upsert_clipboard_image("img", "img.png", "image")
+            .unwrap();
+        let (color, _) = storage.upsert_clipboard_text("#abcdef").unwrap();
+        let (link, _) = storage
+            .upsert_clipboard_text("https://example.org")
+            .unwrap();
+        let (files, _) = storage
+            .upsert_clipboard_files_with_source("files", &[PathBuf::from(r"C:\file")], None, limit)
+            .unwrap();
+        for i in 0..limit - 4 {
+            storage
+                .upsert_clipboard_text(&format!("example {i}"))
+                .unwrap();
+        }
+        let provider = ClipboardProvider::new(Arc::new(Mutex::new(storage)));
+        for (filter, query, expected) in [
+            (ClipboardFilter::Images, "", image),
+            (ClipboardFilter::Colors, "", color),
+            (ClipboardFilter::Links, "example", link),
+            (ClipboardFilter::Files, "", files),
+        ] {
+            let items = provider.query(&mk_ctx(query, filter));
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, format!("clip:{expected}"));
+        }
+        assert_eq!(
+            provider.query(&mk_ctx("", ClipboardFilter::All)).len(),
+            MAX_RESULTS
         );
     }
 }
