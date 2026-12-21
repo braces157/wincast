@@ -16,7 +16,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
@@ -49,6 +49,9 @@ pub const NTFS_SERVICE_DISPLAY: &str = "Wincast Instant NTFS File Indexer";
 pub const NTFS_PIPE_NAME: &str = r"\\.\pipe\WincastNtfsIndex";
 const LEGACY_SERVICE_NAME: &str = "TinycastNtfsIndex";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_RESULTS: u32 = 2048;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CMD_STATUS: u8 = 1;
 const CMD_SEARCH: u8 = 2;
@@ -111,7 +114,7 @@ pub fn query_service_status() -> Option<ServiceStatusInfo> {
 }
 
 pub fn query_service_search(query: &str, limit: usize) -> Option<Vec<FileHit>> {
-    let req = encode_search_request(query, limit as u32);
+    let req = encode_search_request(query, limit.min(MAX_RESULTS as usize) as u32);
     let resp = send_pipe_request(&req).ok()?;
     decode_search_response(&resp)
 }
@@ -465,8 +468,7 @@ fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()>
         };
 
         if connected && !stop.load(Ordering::Relaxed) {
-            handle_pipe_client(pipe, connect_event, &shared);
-            let _ = unsafe { FlushFileBuffers(pipe) };
+            handle_pipe_client(pipe, connect_event, stop_event, &shared);
             let _ = unsafe { DisconnectNamedPipe(pipe) };
         }
     }
@@ -536,8 +538,9 @@ fn ntfs_indexer_lifecycle(shared: Arc<ServiceShared>, stop: Arc<AtomicBool>) {
     }
 }
 
-fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, shared: &ServiceShared) {
-    let Ok(req) = read_frame(pipe, Some(io_event)) else {
+fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, stop: HANDLE, shared: &ServiceShared) {
+    let io = PipeIo::new(pipe, io_event, Some(stop));
+    let Ok(req) = io.read_frame() else {
         return;
     };
     let Some(&cmd) = req.first() else {
@@ -558,7 +561,7 @@ fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, shared: &ServiceShared) {
                 shared
                     .arena
                     .read()
-                    .map(|a| a.search(&query, limit as usize, || false))
+                    .map(|a| a.search(&query, limit as usize, || io.cancelled()))
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -576,7 +579,11 @@ fn handle_pipe_client(pipe: HANDLE, io_event: HANDLE, shared: &ServiceShared) {
         }
         _ => vec![0u8],
     };
-    let _ = write_frame(pipe, &resp, Some(io_event));
+    if io.write_frame(&resp).is_ok() {
+        // One request per connection. Wait for the client to read and close before
+        // disconnecting, without a synchronous flush that can block indefinitely.
+        let _ = io.read_exact(&mut [0]);
+    }
 }
 
 fn send_pipe_request(payload: &[u8]) -> Result<Vec<u8>> {
@@ -594,7 +601,7 @@ fn send_pipe_request_to(pipe_name: &str, payload: &[u8]) -> Result<Vec<u8>> {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            FILE_FLAG_OVERLAPPED,
             None,
         )
     }
@@ -603,85 +610,115 @@ fn send_pipe_request_to(pipe_name: &str, payload: &[u8]) -> Result<Vec<u8>> {
         return Err(anyhow!("invalid pipe handle"));
     }
     let result = (|| {
-        write_frame(handle, payload, None)?;
-        read_frame(handle, None)
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
+        let io = PipeIo::new(handle, event, None);
+        let response = io.write_frame(payload).and_then(|()| io.read_frame());
+        let _ = unsafe { CloseHandle(event) };
+        response
     })();
     let _ = unsafe { CloseHandle(handle) };
     result
 }
 
-fn write_frame(handle: HANDLE, payload: &[u8], ov_event: Option<HANDLE>) -> Result<()> {
-    let len = (payload.len() as u32).to_le_bytes();
-    write_all_handle(handle, &len, ov_event)?;
-    write_all_handle(handle, payload, ov_event)
+struct PipeIo {
+    pipe: HANDLE,
+    event: HANDLE,
+    stop: Option<HANDLE>,
+    deadline: Instant,
 }
 
-fn read_frame(handle: HANDLE, ov_event: Option<HANDLE>) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    read_exact_handle(handle, &mut len_buf, ov_event)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
-        bail!("invalid IPC frame length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    read_exact_handle(handle, &mut buf, ov_event)?;
-    Ok(buf)
-}
-
-fn write_all_handle(handle: HANDLE, mut data: &[u8], ov_event: Option<HANDLE>) -> Result<()> {
-    while !data.is_empty() {
-        let written = if let Some(ev) = ov_event {
-            let _ = unsafe { ResetEvent(ev) };
-            let mut ov = OVERLAPPED {
-                hEvent: ev,
-                ..Default::default()
-            };
-            let res = unsafe { WriteFile(handle, Some(data), None, Some(&mut ov)) };
-            if res.is_err() && unsafe { GetLastError() } != ERROR_IO_PENDING {
-                res?;
-            }
-            let mut n = 0u32;
-            unsafe { GetOverlappedResult(handle, &ov, &mut n, true) }?;
-            n
-        } else {
-            let mut n = 0u32;
-            unsafe { WriteFile(handle, Some(data), Some(&mut n), None) }?;
-            n
-        };
-        if written == 0 {
-            bail!("short write on named pipe");
+impl PipeIo {
+    fn new(pipe: HANDLE, event: HANDLE, stop: Option<HANDLE>) -> Self {
+        Self {
+            pipe,
+            event,
+            stop,
+            deadline: Instant::now() + IO_TIMEOUT,
         }
-        data = &data[written as usize..];
     }
-    Ok(())
-}
 
-fn read_exact_handle(handle: HANDLE, mut buf: &mut [u8], ov_event: Option<HANDLE>) -> Result<()> {
-    while !buf.is_empty() {
-        let read = if let Some(ev) = ov_event {
-            let _ = unsafe { ResetEvent(ev) };
-            let mut ov = OVERLAPPED {
-                hEvent: ev,
-                ..Default::default()
-            };
-            let res = unsafe { ReadFile(handle, Some(buf), None, Some(&mut ov)) };
-            if res.is_err() && unsafe { GetLastError() } != ERROR_IO_PENDING {
-                res?;
-            }
-            let mut n = 0u32;
-            unsafe { GetOverlappedResult(handle, &ov, &mut n, true) }?;
-            n
-        } else {
-            let mut n = 0u32;
-            unsafe { ReadFile(handle, Some(buf), Some(&mut n), None) }?;
-            n
+    fn cancelled(&self) -> bool {
+        Instant::now() >= self.deadline
+            || self.stop.is_some_and(|stop| unsafe {
+                WaitForMultipleObjects(&[stop], false, 0) == WAIT_OBJECT_0
+            })
+    }
+
+    fn transfer(
+        &self,
+        issue: impl FnOnce(&mut OVERLAPPED) -> windows::core::Result<()>,
+    ) -> Result<usize> {
+        if self.cancelled() {
+            bail!("pipe I/O stopped or timed out");
+        }
+        unsafe { ResetEvent(self.event) }?;
+        let mut ov = OVERLAPPED {
+            hEvent: self.event,
+            ..Default::default()
         };
-        if read == 0 {
+        let mut n = 0;
+        if let Err(err) = issue(&mut ov) {
+            if err.code() != ERROR_IO_PENDING.to_hresult() {
+                return Err(err.into());
+            }
+            let handles = [self.event, self.stop.unwrap_or_default()];
+            let count = if self.stop.is_some() { 2 } else { 1 };
+            let timeout = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            if unsafe { WaitForMultipleObjects(&handles[..count], false, timeout) } != WAIT_OBJECT_0
+            {
+                // The kernel may still reference ov and the borrowed buffer. Drain
+                // the cancellation even when completion raced with CancelIoEx.
+                unsafe {
+                    let _ = CancelIoEx(self.pipe, Some(&ov));
+                    let _ = GetOverlappedResult(self.pipe, &ov, &mut n, true);
+                }
+                bail!("pipe I/O stopped or timed out");
+            }
+        }
+        unsafe { GetOverlappedResult(self.pipe, &ov, &mut n, false) }?;
+        if n == 0 {
             bail!("unexpected EOF on named pipe");
         }
-        buf = &mut buf[read as usize..];
+        Ok(n as usize)
     }
-    Ok(())
+
+    fn write_frame(&self, payload: &[u8]) -> Result<()> {
+        if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
+            bail!("invalid IPC frame length {}", payload.len());
+        }
+        for mut data in [&(payload.len() as u32).to_le_bytes()[..], payload] {
+            while !data.is_empty() {
+                let written = self
+                    .transfer(|ov| unsafe { WriteFile(self.pipe, Some(data), None, Some(ov)) })?;
+                data = &data[written..];
+            }
+        }
+        Ok(())
+    }
+
+    fn read_frame(&self) -> Result<Vec<u8>> {
+        let mut header = [0; 4];
+        self.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header) as usize;
+        if len == 0 || len > MAX_FRAME_BYTES {
+            bail!("invalid IPC frame length {len}");
+        }
+        let mut buf = vec![0; len];
+        self.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn read_exact(&self, mut buf: &mut [u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let read =
+                self.transfer(|ov| unsafe { ReadFile(self.pipe, Some(buf), None, Some(ov)) })?;
+            buf = &mut buf[read..];
+        }
+        Ok(())
+    }
 }
 
 pub fn encode_status_response(ready: bool, count: u64, volumes: &[char]) -> Vec<u8> {
@@ -716,6 +753,9 @@ pub fn decode_status_response(buf: &[u8]) -> Option<ServiceStatusInfo> {
 }
 
 pub fn encode_search_request(query: &str, limit: u32) -> Vec<u8> {
+    if query.len() > MAX_FRAME_BYTES - 9 {
+        return Vec::new();
+    }
     let q = query.as_bytes();
     let mut out = Vec::with_capacity(9 + q.len());
     out.push(CMD_SEARCH);
@@ -731,22 +771,28 @@ pub fn decode_search_request(buf: &[u8]) -> Option<(String, u32)> {
     }
     let limit = u32::from_le_bytes(buf[1..5].try_into().ok()?);
     let q_len = u32::from_le_bytes(buf[5..9].try_into().ok()?) as usize;
-    let query = std::str::from_utf8(buf.get(9..9 + q_len)?)
-        .ok()?
-        .to_string();
-    Some((query, limit.clamp(1, 200)))
+    if buf.len() > MAX_FRAME_BYTES || q_len != buf.len() - 9 {
+        return None;
+    }
+    let query = std::str::from_utf8(&buf[9..]).ok()?.to_string();
+    Some((query, limit.clamp(1, MAX_RESULTS)))
 }
 
 pub fn encode_search_response(hits: &[FileHit]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + hits.len() * 64);
+    let mut out = Vec::with_capacity(5 + hits.len().min(MAX_RESULTS as usize) * 64);
     out.push(1);
-    out.extend_from_slice(&(hits.len() as u32).to_le_bytes());
+    let mut encoded = 0u32;
+    out.extend_from_slice(&encoded.to_le_bytes());
     for h in hits {
         let nb = h.name.as_bytes();
         let pb = h.path.as_bytes();
         if nb.len() > u16::MAX as usize || pb.len() > u16::MAX as usize {
             continue;
         }
+        if encoded == MAX_RESULTS || out.len() + 13 + nb.len() + pb.len() > MAX_FRAME_BYTES {
+            break;
+        }
+        encoded += 1;
         out.push(u8::from(h.is_dir));
         out.extend_from_slice(&h.score.to_le_bytes());
         out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -754,19 +800,23 @@ pub fn encode_search_response(hits: &[FileHit]) -> Vec<u8> {
         out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
         out.extend_from_slice(pb);
     }
+    out[1..5].copy_from_slice(&encoded.to_le_bytes());
     out
 }
 
 pub fn decode_search_response(buf: &[u8]) -> Option<Vec<FileHit>> {
-    if buf.len() < 5 || buf[0] != 1 {
+    if buf.len() < 5 || buf.len() > MAX_FRAME_BYTES || buf[0] != 1 {
         return None;
     }
     let count = u32::from_le_bytes(buf[1..5].try_into().ok()?) as usize;
     let mut off = 5usize;
-    let mut out = Vec::with_capacity(count.min(200));
+    if count > MAX_RESULTS as usize || count > (buf.len() - 5) / 13 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         if off + 11 > buf.len() {
-            break;
+            return None;
         }
         let is_dir = buf[off] != 0;
         let score = i64::from_le_bytes(buf[off + 1..off + 9].try_into().ok()?);
@@ -789,7 +839,7 @@ pub fn decode_search_response(buf: &[u8]) -> Option<Vec<FileHit>> {
             score,
         });
     }
-    Some(out)
+    (off == buf.len()).then_some(out)
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -799,7 +849,6 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Storage::FileSystem::FlushFileBuffers;
 
     #[test]
     fn roundtrips_ipc_status_and_search_frames() {
@@ -861,6 +910,7 @@ mod tests {
         let srv = thread::spawn(move || {
             let wide = to_wide_null(&srv_pipe_name);
             let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
+            let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
             let pipe = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(wide.as_ptr()),
@@ -886,12 +936,12 @@ mod tests {
                     let mut n = 0u32;
                     let _ = unsafe { GetOverlappedResult(pipe, &ov, &mut n, true) };
                 }
-                handle_pipe_client(pipe, ev, &srv_shared);
-                let _ = unsafe { FlushFileBuffers(pipe) };
+                handle_pipe_client(pipe, ev, stop, &srv_shared);
                 let _ = unsafe { DisconnectNamedPipe(pipe) };
             }
             let _ = unsafe { CloseHandle(pipe) };
             let _ = unsafe { CloseHandle(ev) };
+            let _ = unsafe { CloseHandle(stop) };
         });
 
         while !ready_sig.load(Ordering::SeqCst) {
@@ -908,5 +958,84 @@ mod tests {
         assert_eq!(hits[0].path, r"D:\needle.rs");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn codec_rejects_truncated_hit_count() {
+        let hit = FileHit {
+            name: "x".into(),
+            path: r"C:\x".into(),
+            is_dir: false,
+            score: 9,
+        };
+        let mut invalid = hit.clone();
+        invalid.name = "a".repeat(65536);
+        let frame = encode_search_response(&[invalid, hit.clone()]);
+        for n in 0..frame.len() {
+            assert_eq!(decode_search_response(&frame[..n]), None);
+        }
+        assert_eq!(decode_search_response(&frame), Some(vec![hit.clone()]));
+        let mut missing = frame;
+        missing[1] = 2;
+        assert_eq!(decode_search_response(&missing), None);
+        assert_eq!(
+            decode_search_request(&encode_search_request("x", 1500))
+                .unwrap()
+                .1,
+            1500
+        );
+        let frame = encode_search_response(&vec![hit; 1500]);
+        assert_eq!(decode_search_response(&frame).unwrap().len(), 1500);
+        let long = FileHit {
+            name: "x".into(),
+            path: "x".repeat(65535),
+            is_dir: false,
+            score: 1,
+        };
+        let capped = encode_search_response(&vec![long; 70]);
+        assert!(capped.len() <= MAX_FRAME_BYTES);
+        assert_eq!(decode_search_response(&capped).unwrap().len(), 63);
+        assert!(decode_search_response(&vec![1; MAX_FRAME_BYTES + 1]).is_none());
+    }
+
+    #[test]
+    fn partial_frame_does_not_block_shutdown() {
+        use std::io::Write;
+        let name = format!(r"\\.\pipe\WincastPartial_{}", std::process::id());
+        let wide = to_wide_null(&name);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                500,
+                None,
+            )
+        };
+        assert_ne!(pipe, INVALID_HANDLE_VALUE);
+        let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
+        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+            .unwrap();
+        client.write_all(&[8, 0, 0, 0, CMD_SEARCH]).unwrap();
+        let signal = stop.0 as isize;
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            unsafe { SetEvent(HANDLE(signal as *mut c_void)) }.unwrap();
+        });
+        let start = Instant::now();
+        let result = PipeIo::new(pipe, ev, Some(stop)).read_frame();
+        assert!(result.unwrap_err().to_string().contains("stopped"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        stopper.join().unwrap();
+        for h in [pipe, ev, stop] {
+            unsafe { CloseHandle(h) }.unwrap();
+        }
     }
 }
