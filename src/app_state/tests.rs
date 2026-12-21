@@ -351,3 +351,16 @@ fn closing_settings_restores_selected_preview_after_image_completion() {
         std::fs::remove_file(path).unwrap();
     });
 }
+
+#[test]
+fn ai_canvas_rejects_hidden_action_panel_shortcut() {
+    with_window(|rt, ui, win| {
+        let toggle = || handle_dispatch_key_chord(rt, ui, &win.as_weak(), "Ctrl+K");
+        win.set_ai_panel_active(true);
+        assert!(toggle());
+        assert!(!win.get_action_panel_open());
+        win.set_ai_panel_active(false);
+        assert!(toggle() && win.get_action_panel_open());
+        assert!(toggle() && !win.get_action_panel_open());
+    });
+}

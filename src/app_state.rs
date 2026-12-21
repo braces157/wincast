@@ -1721,7 +1721,7 @@ pub fn handle_dispatch_key_chord(
         } else if settings_open {
             None
         } else if normalize_keybind(&kb.toggle_actions) == want {
-            Some(if simple_collapsed {
+            Some(if simple_collapsed || win.get_ai_panel_active() {
                 ChordAction::Noop
             } else {
                 ChordAction::ToggleActions
