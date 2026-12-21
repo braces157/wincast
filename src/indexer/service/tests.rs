@@ -28,6 +28,12 @@ use super::*;
 #[test]
 fn roundtrips_ipc_status_and_search_frames() {
     let st_bytes = encode_status_response(true, 412_500, &['C', 'D']);
+    for len in 0..st_bytes.len() {
+        assert!(decode_status_response(&st_bytes[..len]).is_none());
+    }
+    let mut trailing = st_bytes.clone();
+    trailing.push(0);
+    assert!(decode_status_response(&trailing).is_none());
     let st = decode_status_response(&st_bytes).unwrap();
     assert_eq!(
         st,
@@ -39,6 +45,15 @@ fn roundtrips_ipc_status_and_search_frames() {
     );
 
     let req = encode_search_request("ext:rs main", 50);
+    for len in 0..req.len() {
+        assert!(decode_search_request(&req[..len]).is_none());
+    }
+    let oversized = "q".repeat(MAX_FRAME_BYTES - 8);
+    assert!(encode_search_request(&oversized, 1).is_empty());
+    assert_eq!(
+        encode_search_request(&oversized[1..], 1).len(),
+        MAX_FRAME_BYTES
+    );
     assert_eq!(
         decode_search_request(&req),
         Some(("ext:rs main".into(), 50))

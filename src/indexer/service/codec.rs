@@ -33,6 +33,9 @@ pub fn decode_status_response(buf: &[u8]) -> Option<ServiceStatusInfo> {
     let ready = buf[1] != 0;
     let indexed_count = u64::from_le_bytes(buf[2..10].try_into().ok()?);
     let vol_len = buf[10] as usize;
+    if buf.len() != 11 + vol_len {
+        return None;
+    }
     let vols = buf
         .get(11..11 + vol_len)?
         .iter()
