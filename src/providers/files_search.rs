@@ -907,4 +907,56 @@ mod tests {
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn scope_is_case_insensitive_and_excludes_sibling_prefixes() {
+        let prefix = normalize_dir_prefix(r"C:\Docs");
+        let matches = |path: &str| {
+            matches_scope_and_filter(
+                &FileHit {
+                    name: "one.txt".into(),
+                    path: path.into(),
+                    is_dir: false,
+                    score: 0,
+                },
+                Some(&prefix),
+                FileFilter::All,
+            )
+        };
+        assert!(matches(r"c:\DOCS\sub\one.txt"));
+        assert!(!matches(r"C:\DocsOld\one.txt"));
+    }
+
+    #[test]
+    fn directory_listing_is_cancellable_bounded_and_folders_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "wincast_listing_{}",
+            crate::providers::utilities::generate_uuid_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..=MAX_RESULTS {
+            std::fs::write(dir.join(format!("a{i:02}.txt")), b"a\0b").unwrap();
+        }
+        std::fs::create_dir(dir.join("z")).unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            list_directory_items(&dir, FileFilter::All, || {
+                checks.set(checks.get() + 1);
+                checks.get() == 3
+            })
+            .is_empty()
+        );
+        assert_eq!(checks.get(), 3);
+        let items = list_directory_items(&dir, FileFilter::All, || false);
+        assert_eq!(items.len(), MAX_RESULTS);
+        assert_eq!(items[0].title, "z");
+        assert_eq!(items[1].title, "a00.txt");
+        assert_eq!(
+            items.last().unwrap().title,
+            format!("a{:02}.txt", MAX_RESULTS - 2)
+        );
+        assert!(matches!(resolve_file_preview(&items[1].id),
+            PreviewContent::Rich { text, is_code: false, .. } if text.is_empty()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1139,4 +1139,112 @@ mod tests {
             ExecOutcome::CopyAndToast { ref text, .. } if text == "hello world\nline 2"
         ));
     }
+
+    fn provider() -> SmartPasteProvider {
+        SmartPasteProvider::new(Arc::new(RwLock::new(AiConfig::for_backend(
+            AiBackend::Ollama,
+        ))))
+    }
+
+    fn context(text: &str, generation: u64) -> QueryContext {
+        QueryContext {
+            raw_query: format!("sp {text}"),
+            query: text.into(),
+            mode: ViewMode::SmartPaste,
+            generation,
+            cancel_gen: Arc::new(AtomicU64::new(generation)),
+            prefs: crate::core::types::SearchPrefs {
+                clipboard_enabled: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn environment() -> ExecEnv {
+        ExecEnv::new(
+            0,
+            Arc::new(Mutex::new(Storage::open_in_memory().unwrap())),
+            std::env::temp_dir(),
+        )
+    }
+
+    fn fast_preview(items: &[ResultItem]) -> (&str, &[PreviewMetaRow]) {
+        let item = items.iter().find(|i| i.id == ITEM_TRANSLATE_FAST).unwrap();
+        let PreviewContent::Rich { text, meta, .. } = &item.preview else {
+            panic!("missing preview")
+        };
+        (text, meta)
+    }
+
+    #[test]
+    fn disabled_clipboard_shows_empty_state_and_accepts_typed_text() {
+        let provider = provider();
+        let items = provider.query(&context("  ", 1));
+        assert!(fast_preview(&items).0.contains("empty"));
+        let items = provider.query(&context("typed text", 2));
+        assert_eq!(fast_preview(&items).0, "typed text");
+    }
+
+    #[test]
+    fn utf8_byte_limit_never_splits_a_character() {
+        let full = "🦀".repeat(MAX_SMART_PASTE_SOURCE_BYTES / 4);
+        assert_eq!(clip_utf8_prefix(&full, full.len()), (full.as_str(), false));
+        let over = format!("a{full}");
+        assert_eq!(
+            clip_utf8_prefix(&over, full.len()),
+            (&over[..full.len() - 3], true)
+        );
+    }
+
+    #[test]
+    fn offline_execution_keeps_all_2049_characters() {
+        let provider = provider();
+        let text = "語".repeat(2049);
+        provider.query(&context(&text, 1));
+        assert!(
+            matches!(provider.execute(ITEM_CLEAN_TEXT, "paste", &environment()).unwrap(),
+            ExecOutcome::PasteText(out) if out == text)
+        );
+    }
+
+    #[test]
+    fn fast_translation_rejects_8001_characters_before_network_access() {
+        let text = "界".repeat(8001);
+        let items = provider().query(&context(&text, 1));
+        assert!(
+            fast_preview(&items)
+                .1
+                .iter()
+                .any(|r| r.value.contains("Too long"))
+        );
+        assert!(
+            translate_to_english_cached(&text)
+                .unwrap_err()
+                .to_string()
+                .contains("8000")
+        );
+    }
+
+    #[test]
+    fn cached_fast_preview_and_execution_agree() {
+        let provider = provider();
+        let text = "prueba de caché";
+        store_cached_translation(
+            text,
+            "en",
+            &TranslationResult {
+                translated: "cache test".into(),
+                detected_lang_code: "es".into(),
+                detected_lang_name: "Spanish".into(),
+            },
+        );
+        let items = provider.query(&context(text, 1));
+        let (preview, meta) = fast_preview(&items);
+        assert!(meta.iter().any(|r| r.value.contains("Cached")));
+        assert_eq!(preview, "cache test");
+        assert!(
+            matches!(provider.execute(ITEM_TRANSLATE_FAST,"paste",&environment()).unwrap(),
+            ExecOutcome::PasteText(out) if out == preview)
+        );
+    }
 }
