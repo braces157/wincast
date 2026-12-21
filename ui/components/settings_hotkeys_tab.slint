@@ -1,17 +1,5 @@
 import { Theme, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem } from "../theme.slint";
-
-component HkCard inherits Rectangle {
-    border-radius: Theme.radius_row;
-    background: Theme.surface_card;
-    border-width: 1px;
-    border-color: Theme.divider;
-    clip: true;
-
-    VerticalLayout {
-        spacing: 0px;
-        @children
-    }
-}
+import { SettingsCardFrame } from "settings_controls.slint";
 
 component SmallActionBtn inherits Rectangle {
     in property <string> label: "";
@@ -294,7 +282,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    HkCard {
+    SettingsCardFrame {
         if root.favorites.length == 0: Rectangle {
             height: 48px;
             Text {
@@ -377,7 +365,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    HkCard {
+    SettingsCardFrame {
         if root.global_hotkeys.length == 0: Rectangle {
             height: 48px;
             Text {
@@ -495,7 +483,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    HkCard {
+    SettingsCardFrame {
         QuickBindRow {
             show_divider: false;
             title: "Clipboard History";
@@ -627,7 +615,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    HkCard {
+    SettingsCardFrame {
         if root.aliases.length == 0: Rectangle {
             height: 44px;
             Text {

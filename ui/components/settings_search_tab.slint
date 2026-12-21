@@ -1,0 +1,235 @@
+import { Theme, UiSettingsState } from "../theme.slint";
+import {
+    SettingsButton, SettingsCard, SettingsHeading, SettingsInput,
+    SettingsRow, SettingsSegments, SettingsToggle, SegmentedChip,
+} from "settings_controls.slint";
+
+export component SettingsSearchTab inherits VerticalLayout {
+    in-out property <UiSettingsState> state;
+    in-out property <string> draft_indexed_folders;
+    in-out property <string> draft_excluded_folders;
+
+    callback state_changed(UiSettingsState);
+    callback rebuild_file_index();
+    callback toggle_ntfs_service();
+    callback save_index_paths(string, string);
+    callback refresh_apps();
+
+    padding: 0px;
+    spacing: 12px;
+    alignment: start;
+
+    SettingsHeading { text: "Root Search"; }
+
+    SettingsCard {
+        SettingsRow {
+            show_divider: false;
+            title: "Include Files in Root Search";
+            subtitle: "Show top file matches inline when typing 2+ characters";
+
+            SettingsToggle {
+                checked: root.state.root_include_files;
+                toggled(v) => { root.state.root_include_files = v; root.state_changed(root.state); }
+            }
+        }
+
+        SettingsRow {
+            title: "Max Inline Files";
+            subtitle: "Maximum files shown in Root Search";
+
+            SettingsSegments {
+                width: 144px;
+
+                SegmentedChip {
+                    label: "3";
+                    active: root.state.root_max_files == 3;
+                    clicked => { root.state.root_max_files = 3; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "5";
+                    active: root.state.root_max_files == 5;
+                    clicked => { root.state.root_max_files = 5; root.state_changed(root.state); }
+                }
+                SegmentedChip {
+                    label: "8";
+                    active: root.state.root_max_files == 8;
+                    clicked => { root.state.root_max_files = 8; root.state_changed(root.state); }
+                }
+            }
+        }
+
+        SettingsRow {
+            title: "Live Currency Conversion";
+            subtitle: "Fetch exchange rates for calculator currency queries";
+
+            SettingsToggle {
+                checked: root.state.live_currency_enabled;
+                toggled(v) => { root.state.live_currency_enabled = v; root.state_changed(root.state); }
+            }
+        }
+    }
+
+    SettingsHeading { text: "File Index"; }
+
+    SettingsCard {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.state.index_status_text != "" ? root.state.index_status_text : "Native Local Index";
+                        font-family: Theme.font_sans;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: Theme.text_primary;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.state.index_file_count_text;
+                        font-family: Theme.font_sans;
+                        font-size: 11px;
+                        color: Theme.text_muted;
+                        overflow: elide;
+                    }
+                }
+
+                SettingsButton {
+                    label: "Rebuild Index";
+                    clicked => { root.rebuild_file_index(); }
+                }
+
+                SettingsButton {
+                    label: root.state.ntfs_service_active ? "Disable NTFS" : "Enable NTFS";
+                    destructive: root.state.ntfs_service_active;
+                    clicked => { root.toggle_ntfs_service(); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            VerticalLayout {
+                spacing: 4px;
+
+                Text {
+                    text: "Indexed Folders (semicolon-separated, blank = default)";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                }
+
+                SettingsInput {
+                    text <=> root.draft_indexed_folders;
+                    placeholder: "C:\\Users\\You;D:\\Projects";
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+
+                Text {
+                    text: "Excluded Folder Names (semicolon-separated)";
+                    font-family: Theme.font_sans;
+                    font-size: 11px;
+                    color: Theme.text_secondary;
+                }
+
+                SettingsInput {
+                    text <=> root.draft_excluded_folders;
+                    placeholder: "node_modules;.git;target;AppData";
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                SettingsButton {
+                    label: "Apply & Reindex";
+                    primary: true;
+                    clicked => {
+                        root.state.indexed_folders = root.draft_indexed_folders;
+                        root.state.excluded_folders = root.draft_excluded_folders;
+                        root.save_index_paths(root.draft_indexed_folders, root.draft_excluded_folders);
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: stretch;
+
+        SettingsHeading {
+            horizontal-stretch: 1;
+            text: "Built-in Providers";
+            vertical-alignment: center;
+        }
+
+        SettingsButton {
+            label: "Refresh Apps";
+            clicked => { root.refresh_apps(); }
+        }
+    }
+
+    SettingsCard {
+        SettingsRow {
+            show_divider: false;
+            title: "Calculator & Unit Conversion";
+            SettingsToggle {
+                checked: root.state.prov_calculator;
+                toggled(v) => { root.state.prov_calculator = v; root.state_changed(root.state); }
+            }
+        }
+        SettingsRow {
+            title: "Clipboard History";
+            SettingsToggle {
+                checked: root.state.prov_clipboard;
+                toggled(v) => { root.state.prov_clipboard = v; root.state_changed(root.state); }
+            }
+        }
+        SettingsRow {
+            title: "Window Management";
+            SettingsToggle {
+                checked: root.state.prov_window_commands;
+                toggled(v) => { root.state.prov_window_commands = v; root.state_changed(root.state); }
+            }
+        }
+        SettingsRow {
+            title: "Open Windows Switcher";
+            SettingsToggle {
+                checked: root.state.prov_open_windows;
+                toggled(v) => { root.state.prov_open_windows = v; root.state_changed(root.state); }
+            }
+        }
+        SettingsRow {
+            title: "Quicklinks";
+            SettingsToggle {
+                checked: root.state.prov_quicklinks;
+                toggled(v) => { root.state.prov_quicklinks = v; root.state_changed(root.state); }
+            }
+        }
+        SettingsRow {
+            title: "Snippets";
+            SettingsToggle {
+                checked: root.state.prov_snippets;
+                toggled(v) => { root.state.prov_snippets = v; root.state_changed(root.state); }
+            }
+        }
+        SettingsRow {
+            title: "System Commands";
+            SettingsToggle {
+                checked: root.state.prov_system_commands;
+                toggled(v) => { root.state.prov_system_commands = v; root.state_changed(root.state); }
+            }
+        }
+    }
+}

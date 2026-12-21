@@ -1,0 +1,112 @@
+import { Theme, UiSettingsState } from "../theme.slint";
+import { BrandMark } from "icon_badge.slint";
+import { SettingsButton, SettingsCard, SettingsHeading, SettingsRow } from "settings_controls.slint";
+
+component ShortcutSummaryRow inherits SettingsRow {
+    in property <string> shortcut;
+
+    Text {
+        text: root.shortcut;
+        font-family: Theme.font_mono;
+        font-size: 11px;
+        color: Theme.text_secondary;
+        vertical-alignment: center;
+    }
+}
+
+export component SettingsAboutTab inherits VerticalLayout {
+    in property <UiSettingsState> state;
+
+    callback open_data_folder();
+    callback clear_clipboard();
+    callback reset_frecency();
+
+    padding: 0px;
+    spacing: 12px;
+    alignment: start;
+
+    SettingsCard {
+        HorizontalLayout {
+            padding: 14px;
+            spacing: 12px;
+            alignment: start;
+
+            BrandMark {
+                size: 32px;
+                y: (parent.height - self.height) / 2;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: "Wincast " + (root.state.app_version != "" ? root.state.app_version : "v0.2.1");
+                    font-family: Theme.font_sans;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text_primary;
+                }
+
+                Text {
+                    text: "Native Rust + Slint + Win32 Acrylic launcher for Windows 11";
+                    font-family: Theme.font_sans;
+                    font-size: 11.5px;
+                    color: Theme.text_muted;
+                }
+            }
+        }
+    }
+
+    SettingsCard {
+        SettingsRow {
+            show_divider: false;
+            title: "Data Directory";
+            subtitle: root.state.data_dir_path;
+
+            SettingsButton {
+                label: "Open Folder";
+                clicked => { root.open_data_folder(); }
+            }
+        }
+
+        SettingsRow {
+            title: "Maintenance";
+            subtitle: "Clear stored clipboard entries or reset search frecency";
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+
+                SettingsButton {
+                    label: "Clear Clipboard";
+                    destructive: true;
+                    clicked => { root.clear_clipboard(); }
+                }
+
+                SettingsButton {
+                    label: "Reset Frecency";
+                    destructive: true;
+                    clicked => { root.reset_frecency(); }
+                }
+            }
+        }
+    }
+
+    SettingsHeading { text: "Keyboard Shortcuts"; }
+
+    SettingsCard {
+        ShortcutSummaryRow {
+            show_divider: false;
+            title: "Toggle Launcher";
+            shortcut: root.state.hotkey_label != "" ? root.state.hotkey_label : "Alt+Space";
+        }
+        ShortcutSummaryRow { title: "Open / Close Settings"; shortcut: root.state.kb_open_settings; }
+        ShortcutSummaryRow { title: "Action Panel"; shortcut: root.state.kb_toggle_actions; }
+        ShortcutSummaryRow { title: "Run as Administrator"; shortcut: root.state.kb_run_admin; }
+        ShortcutSummaryRow { title: "Reveal in Explorer"; shortcut: root.state.kb_reveal_in_explorer; }
+        ShortcutSummaryRow { title: "Cycle File Type Filter"; shortcut: root.state.kb_cycle_file_filter; }
+        ShortcutSummaryRow { title: "Quick AI / Browse Folder"; shortcut: "Tab"; }
+        ShortcutSummaryRow { title: "Back / Clear / Dismiss"; shortcut: "Esc"; }
+    }
+}

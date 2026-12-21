@@ -1,17 +1,5 @@
 import { Theme, UiQuicklinkItem, UiSnippetItem } from "../theme.slint";
-
-component LibCard inherits Rectangle {
-    border-radius: Theme.radius_row;
-    background: Theme.surface_card;
-    border-width: 1px;
-    border-color: Theme.divider;
-    clip: true;
-
-    VerticalLayout {
-        spacing: 0px;
-        @children
-    }
-}
+import { SettingsCardFrame } from "settings_controls.slint";
 
 component LibInput inherits Rectangle {
     in-out property <string> text;
@@ -121,7 +109,7 @@ export component SettingsLibraryTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    LibCard {
+    SettingsCardFrame {
         VerticalLayout {
             padding: 12px;
             spacing: 8px;
@@ -247,7 +235,7 @@ export component SettingsLibraryTab inherits VerticalLayout {
         color: Theme.text_secondary;
     }
 
-    LibCard {
+    SettingsCardFrame {
         VerticalLayout {
             padding: 12px;
             spacing: 8px;

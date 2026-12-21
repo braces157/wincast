@@ -1,0 +1,183 @@
+import { Theme } from "../theme.slint";
+import { BrandMark } from "icon_badge.slint";
+
+component SidebarTab inherits Rectangle {
+    in property <string> label: "";
+    in property <image> icon;
+    in property <bool> use_brand: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: Theme.radius_pill;
+    background: root.active
+        ? Theme.row_selected_bg
+        : (tab_touch.pressed ? Theme.row_pressed_bg : (tab_touch.has-hover ? Theme.row_hover_bg : transparent));
+    animate background { duration: 95ms; easing: ease-out; }
+
+    if root.active: Rectangle {
+        x: 4px;
+        y: (parent.height - 14px) / 2;
+        width: 2.5px;
+        height: 14px;
+        border-radius: 1.25px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 9px;
+        alignment: start;
+
+        if root.use_brand: BrandMark {
+            size: 16px;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if !root.use_brand: Image {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: root.active ? Theme.accent : Theme.text_secondary;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            font-family: Theme.font_sans;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    tab_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsSidebar inherits Rectangle {
+    in-out property <int> active_tab;
+    in property <string> app_version;
+
+    width: 186px;
+    background: Theme.surface_pane;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 2px;
+        alignment: stretch;
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 2px;
+            alignment: start;
+
+            SidebarTab {
+                label: "General";
+                icon: @image-url("../../assets/icons/settings.svg");
+                active: root.active_tab == 0;
+                clicked => { root.active_tab = 0; }
+            }
+
+            SidebarTab {
+                label: "Appearance";
+                icon: @image-url("../../assets/icons/theme.svg");
+                active: root.active_tab == 1;
+                clicked => { root.active_tab = 1; }
+            }
+
+            SidebarTab {
+                label: "Hotkeys & Favs";
+                icon: @image-url("../../assets/icons/pin.svg");
+                active: root.active_tab == 2;
+                clicked => { root.active_tab = 2; }
+            }
+
+            SidebarTab {
+                label: "Shortcuts";
+                icon: @image-url("../../assets/icons/tab.svg");
+                active: root.active_tab == 3;
+                clicked => { root.active_tab = 3; }
+            }
+
+            Text {
+                text: "FEATURES";
+                font-family: Theme.font_sans;
+                font-size: 10px;
+                font-weight: 600;
+                color: Theme.text_muted;
+                vertical-alignment: bottom;
+                height: 24px;
+            }
+
+            SidebarTab {
+                label: "Library";
+                icon: @image-url("../../assets/icons/quicklinks.svg");
+                active: root.active_tab == 4;
+                clicked => { root.active_tab = 4; }
+            }
+
+            SidebarTab {
+                label: "Search & Files";
+                icon: @image-url("../../assets/icons/files.svg");
+                active: root.active_tab == 5;
+                clicked => { root.active_tab = 5; }
+            }
+
+            SidebarTab {
+                label: "AI";
+                icon: @image-url("../../assets/icons/ai.svg");
+                active: root.active_tab == 6;
+                clicked => { root.active_tab = 6; }
+            }
+
+            Rectangle { height: 6px; background: transparent; }
+
+            SidebarTab {
+                label: "About";
+                use_brand: true;
+                active: root.active_tab == 7;
+                clicked => { root.active_tab = 7; }
+            }
+        }
+
+        // Version + live status footer in sidebar
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 6px;
+            padding-bottom: 2px;
+            alignment: space-between;
+
+            Text {
+                text: "v" + (root.app_version != "" ? root.app_version : "0.2.1");
+                font-family: Theme.font_mono;
+                font-size: 10.5px;
+                color: Theme.text_muted;
+            }
+
+            Text {
+                text: "● Ready";
+                font-family: Theme.font_sans;
+                font-size: 10.5px;
+                font-weight: 500;
+                color: Theme.status_green;
+            }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.divider;
+    }
+}
