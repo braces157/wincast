@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,8 @@ enum WorkerOutput {
 
 struct WorkerProcess {
     child: Child,
-    stdin: ChildStdin,
+    requests: mpsc::SyncSender<String>,
+    written: Receiver<std::io::Result<()>>,
     lines_rx: Receiver<WorkerOutput>,
 }
 
@@ -57,7 +58,7 @@ impl WorkerProcess {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn extension {}", spec.id))?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| anyhow!("missing stdin pipe for {}", spec.id))?;
@@ -65,6 +66,20 @@ impl WorkerProcess {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("missing stdout pipe for {}", spec.id))?;
+        // A worker may stop consuming stdin. Keep blocking pipe writes off
+        // the calling thread so the same deadline covers both directions.
+        let (requests, incoming) = mpsc::sync_channel::<String>(1);
+        let (ack, written) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            while let Ok(payload) = incoming.recv() {
+                let result = stdin
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| stdin.flush());
+                if ack.send(result).is_err() {
+                    break;
+                }
+            }
+        });
         let (tx, rx) = mpsc::sync_channel(STDOUT_CHANNEL_CAPACITY);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -87,7 +102,8 @@ impl WorkerProcess {
         });
         Ok(Self {
             child,
-            stdin,
+            requests,
+            written,
             lines_rx: rx,
         })
     }
@@ -209,7 +225,7 @@ impl ExtensionHost {
         let result = worker
             .lock()
             .map_err(|_| anyhow!("extension worker lock poisoned"))
-            .and_then(|mut process| self.exchange(&mut process, &spec, req_id, &payload));
+            .and_then(|mut process| self.exchange(&mut process, &spec, req_id, payload));
         match result {
             Ok(view) => view,
             Err(err) => {
@@ -224,18 +240,33 @@ impl ExtensionHost {
         worker: &mut WorkerProcess,
         spec: &ExtensionSpec,
         req_id: u64,
-        payload: &str,
+        payload: String,
     ) -> Result<ExtensionView> {
         if let Ok(Some(status)) = worker.child.try_wait() {
             return Err(anyhow!("Extension exited early ({status})"));
         }
+        let started = Instant::now();
+        let remaining = || self.read_timeout.saturating_sub(started.elapsed());
+        let timeout = || {
+            anyhow!(
+                "Extension timed out after {}ms",
+                self.read_timeout.as_millis()
+            )
+        };
         worker
-            .stdin
-            .write_all(payload.as_bytes())
-            .and_then(|_| worker.stdin.flush())
+            .requests
+            .try_send(payload)
+            .map_err(|_| anyhow!("Extension stdin unavailable"))?;
+        worker
+            .written
+            .recv_timeout(remaining())
+            .map_err(|err| match err {
+                RecvTimeoutError::Timeout => timeout(),
+                RecvTimeoutError::Disconnected => anyhow!("Extension stdin disconnected"),
+            })?
             .context("Failed writing JSON-RPC request to extension")?;
 
-        let raw_line = match worker.lines_rx.recv_timeout(self.read_timeout) {
+        let raw_line = match worker.lines_rx.recv_timeout(remaining()) {
             Ok(WorkerOutput::Line(line)) => line,
             Ok(WorkerOutput::LineTooLong) => {
                 return Err(anyhow!(
@@ -253,12 +284,7 @@ impl ExtensionHost {
                     .unwrap_or_else(|| "EOF".into());
                 return Err(anyhow!("Extension crashed or closed stdout ({code})"));
             }
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(anyhow!(
-                    "Extension timed out after {}ms",
-                    self.read_timeout.as_millis()
-                ));
-            }
+            Err(RecvTimeoutError::Timeout) => return Err(timeout()),
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(anyhow!("Extension stdout channel disconnected"));
             }
@@ -462,6 +488,33 @@ mod tests {
         assert_eq!(host.active_worker_count(), 1);
         host.mark_view_closed_at(&spec.id, expired);
         assert_eq!(host.reap_idle_at(expired + DEFAULT_IDLE_TIMEOUT), [spec.id]);
+    }
+
+    #[test]
+    fn blocked_stdin_obeys_exchange_timeout() {
+        let host = ExtensionHost::new(Duration::from_millis(200), DEFAULT_IDLE_TIMEOUT);
+        host.register(ExtensionSpec {
+            id: "blocked".into(),
+            title: "Blocked".into(),
+            program: "powershell.exe".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 15".into(),
+            ],
+            cwd: None,
+        });
+        let started = Instant::now();
+        let view = host.call(
+            "blocked",
+            "query",
+            serde_json::Value::String("x".repeat(1024 * 1024)),
+        );
+        assert!(
+            matches!(view, ExtensionView::Detail { ref markdown, .. } if markdown.contains("timed out"))
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(host.active_worker_count(), 0);
     }
 
     #[test]
