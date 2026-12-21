@@ -202,54 +202,20 @@ impl Provider for KillProcessProvider {
         };
 
         match action_id {
-            "" | "kill" => {
-                let outcome = if is_app_group {
-                    kill_app_group_and_trees(name, exe_hash, Some((pid, creation_time)))
+            "" | "kill" | "kill_all" => {
+                // A pathless app row represents just the selected PID and its verified tree.
+                let grouped = if is_app_group {
+                    exe_hash.is_some()
+                } else {
+                    action_id == "kill_all"
+                };
+                let outcome = if grouped {
+                    kill_app_group_and_trees(pid, creation_time, name, exe_hash)
                 } else {
                     kill_single_pid_or_tree(pid, creation_time, name, true)
                 };
                 self.invalidate_cache();
                 outcome
-            }
-            "kill_all" => {
-                if is_app_group {
-                    let outcome =
-                        kill_app_group_and_trees(name, exe_hash, Some((pid, creation_time)));
-                    self.invalidate_cache();
-                    outcome
-                } else {
-                    if is_protected_pid_or_name(pid, name) {
-                        return Ok(ExecOutcome::Toast(format!(
-                            "Refused to kill protected process {name} (PID {pid})"
-                        )));
-                    }
-                    let Some(expected_ct) = creation_time else {
-                        return Ok(ExecOutcome::Toast(format!(
-                            "Cannot verify {name} (PID {pid}) identity; refresh process list"
-                        )));
-                    };
-                    let snapshot = try_enumerate_running_processes()
-                        .context("Failed to enumerate running processes")?;
-                    let Some(live) = snapshot.iter().find(|p| p.pid == pid) else {
-                        return Ok(ExecOutcome::RefreshAndToast(format!(
-                            "{name} (PID {pid}) already exited"
-                        )));
-                    };
-                    if !live.name.eq_ignore_ascii_case(name)
-                        || live.creation_time != Some(expected_ct)
-                    {
-                        return Ok(ExecOutcome::RefreshAndToast(format!(
-                            "PID {pid} was reassigned to a new process ({}); list refreshed",
-                            live.name
-                        )));
-                    }
-                    let resolved_hash = live.exe_path.as_deref().map(hash_exe_path).or_else(|| {
-                        query_process_image_verified(pid, expected_ct).map(|p| hash_exe_path(&p))
-                    });
-                    let outcome = kill_app_group_and_trees(name, resolved_hash.as_deref(), None);
-                    self.invalidate_cache();
-                    outcome
-                }
             }
             "kill_tree" => {
                 let outcome = kill_single_pid_or_tree(pid, creation_time, name, true);
@@ -288,69 +254,62 @@ impl Provider for KillProcessProvider {
 /// Electron, Spotify) cannot respawn crashed children, then runs a mop-up sweep that also
 /// catches late-spawned descendants whose parent already exited.
 fn kill_app_group_and_trees(
+    pid: u32,
+    creation_time: Option<u64>,
     name: &str,
-    exe_hash: Option<&str>,
-    expected_identity: Option<(u32, Option<u64>)>,
+    expected_hash: Option<&str>,
 ) -> Result<ExecOutcome> {
     kill_group_with(
+        pid,
+        creation_time,
         name,
-        exe_hash,
-        expected_identity,
+        expected_hash,
         try_enumerate_running_processes,
         terminate_pid,
     )
 }
 
 fn kill_group_with(
+    pid: u32,
+    creation_time: Option<u64>,
     name: &str,
-    exe_hash: Option<&str>,
-    expected_identity: Option<(u32, Option<u64>)>,
+    expected_hash: Option<&str>,
     mut enumerate: impl FnMut() -> Result<Vec<ProcessInfo>>,
     mut terminate: impl FnMut(u32, Option<u64>, u32) -> TerminateOutcome,
 ) -> Result<ExecOutcome> {
-    if is_critical_process(name) {
+    if is_protected_pid_or_name(pid, name) {
         return Ok(ExecOutcome::Toast(format!(
             "Refused to kill protected process {name}"
         )));
     }
+    let Some(expected_ct) = creation_time else {
+        return Ok(ExecOutcome::Toast(format!(
+            "Cannot verify {name} (PID {pid}) identity; refresh process list"
+        )));
+    };
     let self_pid = current_pid();
     let snapshot = enumerate().context("Failed to enumerate running processes")?;
-    if let Some((primary_pid, Some(expected_ct))) = expected_identity {
-        let identity_matches = snapshot.iter().any(|p| {
-            p.creation_time == Some(expected_ct)
-                && (p.pid == primary_pid || matches_app_group(p, name, exe_hash))
-        });
-        if !identity_matches {
-            return Ok(ExecOutcome::RefreshAndToast(format!(
-                "{name} changed before termination; list refreshed"
-            )));
-        }
-    }
+    // Numeric Kill All resolves the path here, in the same snapshot used for targeting.
+    let primary_hash = snapshot
+        .iter()
+        .find(|p| {
+            p.pid == pid
+                && p.creation_time == Some(expected_ct)
+                && p.name.eq_ignore_ascii_case(name)
+        })
+        .and_then(ProcessInfo::verified_exe_hash)
+        .filter(|hash| expected_hash.is_none_or(|expected| hash == expected));
+    let Some(primary_hash) = primary_hash else {
+        return Ok(ExecOutcome::RefreshAndToast(format!(
+            "{name} changed or could not be verified before termination; list refreshed"
+        )));
+    };
+    let exe_hash = Some(primary_hash.as_str());
     let seed_pids: Vec<u32> = snapshot
         .iter()
-        .filter(|p| {
-            p.pid != self_pid
-                && matches_app_group(p, name, exe_hash)
-                && !is_critical_process(&p.name)
-                && p.creation_time.is_some()
-        })
+        .filter(|p| p.pid != self_pid && matches_app_group(p, name, exe_hash))
         .map(|p| p.pid)
         .collect();
-    if seed_pids.is_empty() {
-        let any_unverified_match = snapshot.iter().any(|p| {
-            p.pid != self_pid
-                && matches_app_group(p, name, exe_hash)
-                && !is_critical_process(&p.name)
-        });
-        if any_unverified_match {
-            return Ok(ExecOutcome::RefreshAndToast(format!(
-                "Cannot verify process identity for {name}; list refreshed"
-            )));
-        }
-        return Ok(ExecOutcome::RefreshAndToast(format!(
-            "No running instances of {name} found"
-        )));
-    }
 
     let target_pids = collect_multi_root_tree_pids(&snapshot, &seed_pids, self_pid);
     let ordered = order_parents_first(&snapshot, &target_pids);
@@ -640,33 +599,47 @@ pub fn hash_exe_path(path: &str) -> String {
     digest[..12].to_string()
 }
 
-fn matches_app_group(proc: &ProcessInfo, name: &str, exe_hash: Option<&str>) -> bool {
-    if !proc.name.eq_ignore_ascii_case(name) {
-        return false;
-    }
-    match exe_hash {
-        Some(want) => proc
-            .exe_path
+#[derive(PartialEq, Eq, Hash)]
+enum GroupKey {
+    Executable(String, String),
+    Isolated(u32),
+}
+
+impl ProcessInfo {
+    fn verified_exe_hash(&self) -> Option<String> {
+        self.creation_time?;
+        self.exe_path
             .as_deref()
-            .is_some_and(|p| hash_exe_path(p) == want),
-        None => proc.exe_path.is_none(),
+            .filter(|path| !path.trim().is_empty())
+            .map(hash_exe_path)
+    }
+
+    fn group_key(&self) -> GroupKey {
+        match self.verified_exe_hash() {
+            Some(hash) => GroupKey::Executable(self.name.to_ascii_lowercase(), hash),
+            None => GroupKey::Isolated(self.pid),
+        }
     }
 }
 
-/// Groups running processes by executable identity (`(name_lower, exe_hash)`) so instances of
-/// the same binary collapse into one row while unrelated binaries sharing a basename stay separate.
+fn matches_app_group(proc: &ProcessInfo, name: &str, exe_hash: Option<&str>) -> bool {
+    proc.name.eq_ignore_ascii_case(name)
+        && exe_hash.is_some_and(|hash| proc.verified_exe_hash().as_deref() == Some(hash))
+}
+
+/// Only a verified identity and a known image path permit grouping across PIDs.
 pub fn group_processes(processes: &[ProcessInfo]) -> Vec<ProcessGroup> {
-    let mut by_key: HashMap<(String, Option<String>), Vec<&ProcessInfo>> = HashMap::new();
+    let mut by_key: HashMap<GroupKey, Vec<&ProcessInfo>> = HashMap::new();
     for p in processes {
-        let key = (
-            p.name.to_ascii_lowercase(),
-            p.exe_path.as_deref().map(hash_exe_path),
-        );
-        by_key.entry(key).or_default().push(p);
+        by_key.entry(p.group_key()).or_default().push(p);
     }
 
     let mut groups = Vec::with_capacity(by_key.len());
-    for ((_, exe_hash), members) in by_key {
+    for (key, members) in by_key {
+        let exe_hash = match key {
+            GroupKey::Executable(_, hash) => Some(hash),
+            GroupKey::Isolated(_) => None,
+        };
         let member_pids: HashSet<u32> = members.iter().map(|p| p.pid).collect();
         let member_ct: HashMap<u32, u64> = members
             .iter()
@@ -1321,21 +1294,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut counts: HashMap<(String, Option<String>), usize> = HashMap::new();
-    for p in &raw {
-        let key = (
-            p.name.to_ascii_lowercase(),
-            p.exe_path.as_deref().map(hash_exe_path),
-        );
-        *counts.entry(key).or_insert(0) += 1;
-    }
-    for p in &mut raw {
-        let key = (
-            p.name.to_ascii_lowercase(),
-            p.exe_path.as_deref().map(hash_exe_path),
-        );
-        p.instance_count = *counts.get(&key).unwrap_or(&1);
-    }
+    set_instance_counts(&mut raw);
 
     raw.sort_by(|a, b| {
         b.memory_bytes
@@ -1348,6 +1307,16 @@ where
             .then_with(|| a.pid.cmp(&b.pid))
     });
     Ok(raw)
+}
+
+fn set_instance_counts(processes: &mut [ProcessInfo]) {
+    let mut counts = HashMap::new();
+    for p in processes.iter() {
+        *counts.entry(p.group_key()).or_insert(0) += 1;
+    }
+    for p in processes {
+        p.instance_count = counts[&p.group_key()];
+    }
 }
 
 fn query_process_details(pid: u32) -> (Option<String>, u64, Option<u64>) {
@@ -1366,21 +1335,6 @@ fn query_process_details(pid: u32) -> (Option<String>, u64, Option<u64>) {
 
 fn query_process_image(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let path = query_image_from_handle(handle);
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    path
-}
-
-fn query_process_image_verified(pid: u32, expected_creation_time: u64) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    if query_creation_time_from_handle(handle) != Some(expected_creation_time) {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return None;
-    }
     let path = query_image_from_handle(handle);
     unsafe {
         let _ = CloseHandle(handle);
@@ -1769,13 +1723,106 @@ mod tests {
     ) -> ExecOutcome {
         let mut snapshots = snapshots.into_iter();
         kill_group_with(
+            101,
+            Some(10),
             "app.exe",
             Some(&hash_exe_path(r"C:\app.exe")),
-            Some((101, Some(10))),
             || Ok(snapshots.next().expect("unexpected snapshot")),
             |pid, ct, _| terminate(pid, ct),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn unverified_instances_are_isolated_in_app_and_numeric_results() {
+        let mut snapshot = vec![
+            mk_proc(107, 1, "app.exe", None, Some(30), 0, None),
+            mk_proc(109, 1, "APP.EXE", None, Some(40), 0, None),
+            app(101, Some(10)),
+            app(103, Some(20)),
+            app(105, None),
+        ];
+        set_instance_counts(&mut snapshot);
+        assert_eq!(
+            snapshot
+                .iter()
+                .map(|p| p.instance_count)
+                .collect::<Vec<_>>(),
+            [1, 1, 2, 2, 1]
+        );
+        let groups = group_processes(&snapshot);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].pids, [101, 103]);
+        assert!(
+            groups[1..]
+                .iter()
+                .all(|g| g.exe_hash.is_none() && g.process_count == 1)
+        );
+        for pid in ["105", "107", "109"] {
+            let rows = build_process_results("kill_process", &snapshot, pid, || false);
+            assert!(rows[0].actions.iter().all(|a| a.id != "kill_all"));
+        }
+        let unknown = &snapshot[..2];
+        assert!(
+            collect_followup_seeds(
+                unknown,
+                "app.exe",
+                None,
+                &HashMap::new(),
+                &HashSet::new(),
+                9999
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            count_surviving_targets(unknown, "app.exe", None, &HashMap::new(), 9999),
+            0
+        );
+    }
+
+    #[test]
+    fn group_requires_the_selected_pid_time_name_and_image_together() {
+        let mut other_image = app(101, Some(10));
+        other_image.exe_path = Some(r"C:\elsewhere\app.exe".into());
+        let mut renamed = app(101, Some(10));
+        renamed.name = "other.exe".into();
+        for primary in [app(101, Some(11)), other_image, renamed] {
+            // Another instance can have exactly the selected timestamp.
+            let outcome = run_group([vec![primary, app(103, Some(10))]], |_, _| panic!());
+            assert!(matches!(outcome, ExecOutcome::RefreshAndToast(_)));
+        }
+    }
+
+    #[test]
+    fn group_rejects_absent_selection_time_before_enumerating() {
+        let outcome = kill_group_with(
+            101,
+            None,
+            "app.exe",
+            Some("hash"),
+            || panic!("missing timestamp must stop the action"),
+            |_, _, _| panic!(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ExecOutcome::Toast(msg) if msg.contains("Cannot verify")));
+    }
+
+    #[test]
+    fn numeric_kill_all_requires_a_verified_executable_path() {
+        let snapshot = vec![
+            mk_proc(101, 1, "app.exe", None, Some(10), 0, None),
+            mk_proc(103, 1, "app.exe", None, Some(20), 0, None),
+        ];
+        let outcome = kill_group_with(
+            101,
+            Some(10),
+            "app.exe",
+            None,
+            || Ok(snapshot.clone()),
+            |_, _, _| panic!(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ExecOutcome::RefreshAndToast(_)));
     }
 
     #[test]
