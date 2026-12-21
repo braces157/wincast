@@ -68,7 +68,8 @@ impl ClipboardCapture {
 
 // main constructs SharedRuntime with the handle returned by spawn_clipboard_persist_worker.
 pub struct ClipboardRuntime {
-    tx: mpsc::SyncSender<ClipboardPersistJob>,
+    tx: mpsc::SyncSender<(u64, ClipboardPersistJob)>,
+    clipboard_clear_epoch: Arc<AtomicU64>,
     capture: Mutex<ClipboardCapture>,
 }
 
@@ -109,18 +110,46 @@ impl SharedRuntime {
 }
 
 impl ClipboardRuntime {
-    fn try_send(
-        &self,
-        job: ClipboardPersistJob,
-    ) -> Result<(), mpsc::TrySendError<ClipboardPersistJob>> {
-        if matches!(job, ClipboardPersistJob::CleanupAndVacuum(_))
-            || *self.capture.lock().unwrap_or_else(|e| e.into_inner())
-                == ClipboardCapture::Capturing
+    fn enqueue(&self, job: ClipboardPersistJob) {
+        if *self.capture.lock().unwrap_or_else(|e| e.into_inner()) == ClipboardCapture::Capturing {
+            let epoch = self.clipboard_clear_epoch.load(Ordering::Acquire);
+            let _ = self.tx.try_send((epoch, job));
+        }
+    }
+
+    pub(crate) fn clear(&self, storage: &Mutex<Storage>, keep_pins: bool) -> anyhow::Result<()> {
+        let (epoch, removed) = {
+            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = if keep_pins {
+                guard.clear_unpinned_clipboard()?
+            } else {
+                guard.clear_clipboard_history()?
+            };
+            // Serialize the cutoff with the worker's final check and upsert.
+            (
+                self.clipboard_clear_epoch.fetch_add(1, Ordering::AcqRel) + 1,
+                removed,
+            )
+        };
+        crate::providers::smart_paste::clear_translation_cache();
+        let cleanup = (epoch, ClipboardPersistJob::CleanupAndVacuum(removed));
+        if let Err(
+            mpsc::TrySendError::Full((_, ClipboardPersistJob::CleanupAndVacuum(paths)))
+            | mpsc::TrySendError::Disconnected((_, ClipboardPersistJob::CleanupAndVacuum(paths))),
+        ) = self.tx.try_send(cleanup)
         {
-            self.tx.try_send(job)?;
+            cleanup_and_vacuum(storage, &paths);
         }
         Ok(())
     }
+}
+
+fn cleanup_and_vacuum(storage: &Mutex<Storage>, paths: &[String]) {
+    cleanup_files(paths);
+    let _ = storage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reclaim_space();
 }
 
 pub enum ClipboardPersistJob {
@@ -151,149 +180,145 @@ pub fn spawn_clipboard_persist_worker(
     storage: Arc<Mutex<Storage>>,
     data_dir: PathBuf,
 ) -> ClipboardRuntime {
-    let (tx, rx) = mpsc::sync_channel::<ClipboardPersistJob>(32);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let clipboard_clear_epoch = Arc::new(AtomicU64::new(0));
+    let worker_epoch = clipboard_clear_epoch.clone();
     let _ = std::thread::Builder::new()
         .name("wincast-clip-persist".to_string())
         .spawn(move || {
-            let mut tmp_seq: u64 = 0;
-            while let Ok(job) = rx.recv() {
-                match job {
-                    ClipboardPersistJob::Text {
-                        text,
-                        source_app,
-                        limit,
-                    } => {
-                        let saved = {
-                            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.upsert_clipboard_text_with_source(
-                                &text,
-                                source_app.as_deref(),
-                                limit,
-                            )
-                        };
-                        if let Ok((_, pruned)) = saved {
-                            cleanup_files(&pruned);
-                            let _ = slint::invoke_from_event_loop(|| {
-                                crate::with_ui_ctx(|rt, ui, weak| {
-                                    if let Some(win) = weak.upgrade() {
-                                        maybe_refresh_clipboard_view(rt, ui, &win);
-                                    }
-                                });
-                            });
-                        }
-                    }
-                    ClipboardPersistJob::Image {
-                        hash,
-                        png_bytes,
-                        width,
-                        height,
-                        source_app,
-                        limit,
-                        max_image_mb,
-                    } => {
-                        let dir = data_dir.join("clipboard");
-                        if std::fs::create_dir_all(&dir).is_err() {
-                            continue;
-                        }
-                        let path = dir.join(format!("{hash}.png"));
-                        let mut created_new = false;
-                        let write_ok = if path.exists() {
-                            true
-                        } else {
-                            tmp_seq = tmp_seq.wrapping_add(1);
-                            let tmp =
-                                dir.join(format!("{hash}.{}.{tmp_seq}.tmp", std::process::id()));
-                            if std::fs::write(&tmp, &png_bytes).is_ok() {
-                                if std::fs::rename(&tmp, &path).is_ok() {
-                                    created_new = true;
-                                    true
-                                } else {
-                                    let _ = std::fs::remove_file(&tmp);
-                                    path.exists()
-                                }
-                            } else {
-                                let _ = std::fs::remove_file(&tmp);
-                                false
+            let mut tmp_seq = 0;
+            for (epoch, job) in rx {
+                if persist_job(&storage, &data_dir, &worker_epoch, epoch, job, &mut tmp_seq) {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        crate::with_ui_ctx(|rt, ui, weak| {
+                            if let Some(win) = weak.upgrade() {
+                                maybe_refresh_clipboard_view(rt, ui, &win);
                             }
-                        };
-                        if !write_ok {
-                            continue;
-                        }
-                        let (saved, budget_pruned) = {
-                            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
-                            let res = guard.upsert_clipboard_image_with_source(
-                                &hash,
-                                &path.to_string_lossy(),
-                                &format!("Image {width}x{height}"),
-                                source_app.as_deref(),
-                                limit,
-                            );
-                            let budget = if res.is_ok() {
-                                let max_bytes = u64::from(max_image_mb) * 1024 * 1024;
-                                guard
-                                    .prune_clipboard_images_to_budget(max_bytes)
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            (res, budget)
-                        };
-                        match saved {
-                            Ok((_, pruned)) => {
-                                cleanup_files(&pruned);
-                                cleanup_files(&budget_pruned);
-                                let _ = slint::invoke_from_event_loop(|| {
-                                    crate::with_ui_ctx(|rt, ui, weak| {
-                                        if let Some(win) = weak.upgrade() {
-                                            maybe_refresh_clipboard_view(rt, ui, &win);
-                                        }
-                                    });
-                                });
-                            }
-                            Err(_) if created_new => {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    ClipboardPersistJob::Files {
-                        hash,
-                        paths,
-                        source_app,
-                        limit,
-                    } => {
-                        let saved = {
-                            let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.upsert_clipboard_files_with_source(
-                                &hash,
-                                &paths,
-                                source_app.as_deref(),
-                                limit,
-                            )
-                        };
-                        if let Ok((_, pruned)) = saved {
-                            cleanup_files(&pruned);
-                            let _ = slint::invoke_from_event_loop(|| {
-                                crate::with_ui_ctx(|rt, ui, weak| {
-                                    if let Some(win) = weak.upgrade() {
-                                        maybe_refresh_clipboard_view(rt, ui, &win);
-                                    }
-                                });
-                            });
-                        }
-                    }
-                    ClipboardPersistJob::CleanupAndVacuum(removed) => {
-                        cleanup_files(&removed);
-                        if let Ok(guard) = storage.lock() {
-                            let _ = guard.reclaim_space();
-                        }
-                    }
+                        });
+                    });
                 }
             }
         });
     ClipboardRuntime {
         tx,
+        clipboard_clear_epoch,
         capture: Mutex::new(ClipboardCapture::Capturing),
+    }
+}
+
+fn persist_job(
+    storage: &Mutex<Storage>,
+    data_dir: &std::path::Path,
+    current: &AtomicU64,
+    epoch: u64,
+    job: ClipboardPersistJob,
+    tmp_seq: &mut u64,
+) -> bool {
+    // Cleanup is owed even when another clear has since advanced the epoch.
+    if let ClipboardPersistJob::CleanupAndVacuum(paths) = job {
+        cleanup_and_vacuum(storage, &paths);
+        return false;
+    }
+    let current_storage = || {
+        let guard = storage.lock().unwrap_or_else(|e| e.into_inner());
+        (epoch == current.load(Ordering::Acquire)).then_some(guard)
+    };
+    if epoch != current.load(Ordering::Acquire) {
+        return false;
+    }
+    let saved = match job {
+        ClipboardPersistJob::Text {
+            text,
+            source_app,
+            limit,
+        } => {
+            let Some(guard) = current_storage() else {
+                return false;
+            };
+            guard.upsert_clipboard_text_with_source(&text, source_app.as_deref(), limit)
+        }
+        ClipboardPersistJob::Files {
+            hash,
+            paths,
+            source_app,
+            limit,
+        } => {
+            let Some(guard) = current_storage() else {
+                return false;
+            };
+            guard.upsert_clipboard_files_with_source(&hash, &paths, source_app.as_deref(), limit)
+        }
+        ClipboardPersistJob::Image {
+            hash,
+            png_bytes,
+            width,
+            height,
+            source_app,
+            limit,
+            max_image_mb,
+        } => {
+            let dir = data_dir.join("clipboard");
+            if std::fs::create_dir_all(&dir).is_err() {
+                return false;
+            }
+            let path = dir.join(format!("{hash}.png"));
+            // Keep slow writes off the storage lock. Only publish a current capture.
+            let tmp = if path.exists() {
+                None
+            } else {
+                *tmp_seq = tmp_seq.wrapping_add(1);
+                let tmp = dir.join(format!("{hash}.{}.{tmp_seq}.tmp", std::process::id()));
+                if std::fs::write(&tmp, png_bytes).is_err() {
+                    let _ = std::fs::remove_file(tmp);
+                    return false;
+                }
+                Some(tmp)
+            };
+            let Some(guard) = current_storage() else {
+                if let Some(tmp) = tmp {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return false;
+            };
+            let created = if let Some(tmp) = tmp {
+                if std::fs::rename(&tmp, &path).is_ok() {
+                    true
+                } else {
+                    let _ = std::fs::remove_file(tmp);
+                    if !path.exists() {
+                        return false;
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            let result = guard.upsert_clipboard_image_with_source(
+                &hash,
+                &path.to_string_lossy(),
+                &format!("Image {width}x{height}"),
+                source_app.as_deref(),
+                limit,
+            );
+            if result.is_ok() {
+                let budget = u64::from(max_image_mb) * 1024 * 1024;
+                let pruned = guard
+                    .prune_clipboard_images_to_budget(budget)
+                    .unwrap_or_default();
+                drop(guard);
+                cleanup_files(&pruned);
+            } else if created {
+                let _ = std::fs::remove_file(path);
+            }
+            result
+        }
+        ClipboardPersistJob::CleanupAndVacuum(_) => unreachable!(),
+    };
+    if let Ok((_, pruned)) = saved {
+        cleanup_files(&pruned);
+        true
+    } else {
+        false
     }
 }
 
@@ -1386,16 +1411,8 @@ fn handle_outcome_at(
                     true,
                 );
             } else {
-                let res = {
-                    let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    storage.clear_unpinned_clipboard()
-                };
-                match res {
-                    Ok(removed) => {
-                        crate::providers::smart_paste::clear_translation_cache();
-                        let _ = rt
-                            .clip_tx
-                            .try_send(ClipboardPersistJob::CleanupAndVacuum(removed));
+                match rt.clip_tx.clear(&rt.storage, true) {
+                    Ok(()) => {
                         submit_query(rt, ui, win, win.get_query().to_string());
                         show_toast(
                             ui,
@@ -1838,7 +1855,7 @@ pub fn handle_platform_event(
                 )
             };
             if allowed {
-                let _ = rt.clip_tx.try_send(ClipboardPersistJob::Text {
+                rt.clip_tx.enqueue(ClipboardPersistJob::Text {
                     text,
                     source_app,
                     limit,
@@ -1861,7 +1878,7 @@ pub fn handle_platform_event(
                 )
             };
             if allowed {
-                let _ = rt.clip_tx.try_send(ClipboardPersistJob::Image {
+                rt.clip_tx.enqueue(ClipboardPersistJob::Image {
                     hash,
                     png_bytes,
                     width,
@@ -1885,7 +1902,7 @@ pub fn handle_platform_event(
                 )
             };
             if allowed && !paths.is_empty() {
-                let _ = rt.clip_tx.try_send(ClipboardPersistJob::Files {
+                rt.clip_tx.enqueue(ClipboardPersistJob::Files {
                     hash,
                     paths,
                     source_app,

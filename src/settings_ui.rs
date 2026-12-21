@@ -1018,17 +1018,8 @@ pub fn wire_settings_callbacks(
         let (rt, ui, w) = (Arc::clone(rt), Rc::clone(ui), app.as_weak());
         app.on_settings_clear_clipboard(move || {
             let Some(win) = w.upgrade() else { return };
-            let removed = {
-                let storage = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
-                let res = storage.clear_clipboard_history();
-                if res.is_ok() {
-                    let _ = storage.reclaim_space();
-                }
-                res
-            };
-            match removed {
-                Ok(paths) => {
-                    cleanup_files(&paths);
+            match rt.clip_tx.clear(&rt.storage, false) {
+                Ok(()) => {
                     crate::app_state::maybe_refresh_clipboard_view(&rt, &ui, &win);
                     flash_settings_status(&ui, &w, &win, "Clipboard history cleared");
                 }

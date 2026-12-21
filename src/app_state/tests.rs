@@ -229,3 +229,61 @@ fn quicklink_hotkey_roundtrips_provider_item_id() {
         assert_eq!(quicklink_hotkey_id(&bindings[0].target_id), encoded);
     });
 }
+
+#[test]
+fn clear_clipboard_invalidates_pending_capture_and_preserves_pins_when_requested() {
+    let storage = Mutex::new(Storage::open_in_memory().unwrap());
+    let (tx, rx) = mpsc::sync_channel(1);
+    let clip = ClipboardRuntime {
+        tx,
+        clipboard_clear_epoch: Arc::new(AtomicU64::new(0)),
+        capture: Mutex::new(ClipboardCapture::Capturing),
+    };
+    let image = std::env::temp_dir().join(format!("wincast-clear-{}.png", std::process::id()));
+    std::fs::write(&image, b"image").unwrap();
+    {
+        let db = storage.lock().unwrap();
+        let (id, _) = db.upsert_clipboard_text("pinned").unwrap();
+        db.toggle_clipboard_pin(id).unwrap();
+        db.upsert_clipboard_image_with_source("image", &image.to_string_lossy(), "image", None, 10)
+            .unwrap();
+    }
+    let enqueue = || {
+        clip.enqueue(ClipboardPersistJob::Text {
+            text: "queued".into(),
+            source_app: None,
+            limit: 10,
+        })
+    };
+    let drain = || {
+        let (epoch, job) = rx.try_recv().unwrap();
+        persist_job(
+            &storage,
+            &std::env::temp_dir(),
+            &clip.clipboard_clear_epoch,
+            epoch,
+            job,
+            &mut 0,
+        )
+    };
+    enqueue();
+    clip.clear(&storage, true).unwrap();
+    assert!(!image.exists(), "cleanup must survive a full queue");
+    assert!(!drain());
+    let rows = storage.lock().unwrap().list_clipboard(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].pinned);
+    enqueue();
+    assert!(drain());
+    enqueue();
+    clip.clear(&storage, false).unwrap();
+    assert!(!drain());
+    assert!(
+        storage
+            .lock()
+            .unwrap()
+            .list_clipboard(10)
+            .unwrap()
+            .is_empty()
+    );
+}
