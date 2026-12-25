@@ -8,12 +8,15 @@ use anyhow::{Context, Result, anyhow};
 use windows::Graphics::Imaging::BitmapDecoder;
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::{FileAccessMode, StorageFile};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{CLR_INVALID, GetDC, GetPixel, ReleaseDC};
-use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SpVoice};
+use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SpVoice};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_ESCAPE,
 };
@@ -313,14 +316,20 @@ fn speak(text: &str, number: u64) -> Result<()> {
     unsafe {
         let voice: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_ALL)?;
         // SPF_IS_NOT_XML: typed text such as `a < b` must not be read as markup.
-        const PLAIN_TEXT: i32 = 16;
         voice.Speak(
             &HSTRING::from(text),
-            (SPF_ASYNC.0 | PLAIN_TEXT) as u32,
+            (SPF_ASYNC.0 | SPF_IS_NOT_XML.0) as u32,
             None,
         )?;
-        // The call returns an error after each interval in which the voice was still busy.
-        while SPEECH.load(Ordering::Acquire) == number && voice.WaitUntilDone(CHECK_MS).is_err() {}
+        // The voice owns this event. Wake periodically to check for a stop or replacement.
+        let done = voice.SpeakCompleteEvent();
+        while SPEECH.load(Ordering::Acquire) == number {
+            match WaitForSingleObject(done, CHECK_MS) {
+                WAIT_OBJECT_0 => break,
+                WAIT_TIMEOUT => continue,
+                _ => return Err(std::io::Error::last_os_error().into()),
+            }
+        }
     }
     Ok(())
 }

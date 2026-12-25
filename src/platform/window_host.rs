@@ -150,7 +150,7 @@ impl WindowHost {
 
     pub fn scale_factor_override(&self) -> Option<f32> {
         let dpi = self.current_dpi.load(Ordering::SeqCst);
-        (dpi >= 96).then(|| dpi as f32 / 96.0)
+        (dpi >= 96).then_some(dpi as f32 / 96.0)
     }
 
     pub fn launcher_hwnd(&self) -> isize {

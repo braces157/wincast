@@ -487,8 +487,11 @@ impl Volume for Fake {
         disk.reads += 1;
         if disk.reads.is_multiple_of(5) {
             // Half of a record is new and the other half is not.
-            let mut records = buf.chunks_exact_mut(RECORD_BYTES);
-            if let Some(record) = records.find(|record| record.starts_with(b"FILE")) {
+            let (records, _) = buf.as_chunks_mut::<RECORD_BYTES>();
+            if let Some(record) = records
+                .iter_mut()
+                .find(|record| record.starts_with(b"FILE"))
+            {
                 record[510] ^= 0x40;
             }
         }

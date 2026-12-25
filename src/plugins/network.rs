@@ -251,16 +251,18 @@ fn listeners() -> Vec<Listener> {
         let port = |raw: u32| u16::from_be(raw as u16);
         if family == AF_INET {
             const WORDS: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
-            found.extend(rows.chunks_exact(WORDS).take(count).map(|row| Listener {
+            let (records, _) = rows.as_chunks::<WORDS>();
+            found.extend(records.iter().take(count).map(|row| Listener {
                 address: Ipv4Addr::from(row[1].to_ne_bytes()).into(),
                 port: port(row[2]),
                 pid: row[5],
             }));
         } else {
             const WORDS: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
-            found.extend(rows.chunks_exact(WORDS).take(count).map(|row| {
+            let (records, _) = rows.as_chunks::<WORDS>();
+            found.extend(records.iter().take(count).map(|row| {
                 let mut address = [0u8; 16];
-                for (bytes, word) in address.chunks_exact_mut(4).zip(row) {
+                for (bytes, word) in address.as_chunks_mut::<4>().0.iter_mut().zip(row) {
                     bytes.copy_from_slice(&word.to_ne_bytes());
                 }
                 Listener {
