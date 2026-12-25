@@ -41,6 +41,8 @@ pub(super) fn rank_results(
         ctx.query.trim()
     };
     let is_smart_paste = matches!(ctx.mode, ViewMode::SmartPaste);
+    let in_plugin_view = matches!(ctx.mode, ViewMode::Extension { .. });
+    let is_plugin_list = in_plugin_view && q.is_empty();
     let q_lower = if is_smart_paste {
         String::new()
     } else {
@@ -66,7 +68,12 @@ pub(super) fn rank_results(
             return None;
         }
         let title_lower = item.title.to_lowercase();
-        if is_smart_paste {
+        // These rows are computed from the query, so matching it against them again would
+        // only shuffle the order their provider chose.
+        let is_computed = is_smart_paste
+            || is_plugin_list
+            || item.id.starts_with(crate::plugins::EPHEMERAL_PREFIX);
+        if is_computed {
             ranked.push(RankedCandidate { item, title_lower });
             continue;
         }
@@ -191,7 +198,13 @@ pub(super) fn rank_results(
                 .then_with(|| a.title_lower.cmp(&b.title_lower))
         });
     } else {
-        keep_top_and_sort(&mut ranked, MAX_RESULTS, |a, b| {
+        // The plugin list must reach its last entry; other lists are searched, not scrolled.
+        let limit = if in_plugin_view {
+            crate::plugins::MAX_VIEW_ROWS
+        } else {
+            MAX_RESULTS
+        };
+        keep_top_and_sort(&mut ranked, limit, |a, b| {
             b.item
                 .score
                 .cmp(&a.item.score)

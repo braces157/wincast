@@ -1,5 +1,10 @@
 import { Theme } from "../theme.slint";
 
+/// Finds a symbol by name. The names are in `src/ui_bridge/symbols.rs`.
+export global Symbols {
+    pure callback find(string) -> image;
+}
+
 export component BrandMark inherits Image {
     in property <length> size: 20px;
     width: root.size;
@@ -15,83 +20,66 @@ export component BrandMark inherits Image {
     image-fit: contain;
 }
 
-export component EnterIcon inherits Image {
-    width: 12px;
-    height: 12px;
-    source: @image-url("../../assets/icons/enter.svg");
-    colorize: Theme.text_secondary;
-}
-
-export component TabIcon inherits Image {
-    width: 12px;
-    height: 12px;
-    source: @image-url("../../assets/icons/tab.svg");
-    colorize: Theme.text_secondary;
-}
-
-export component SettingsIcon inherits Image {
+/// One of the outlines in assets/icons, drawn in a single color.
+export component Glyph inherits Image {
     in property <length> size: 16px;
     in property <color> tint: Theme.text_secondary;
     width: root.size;
     height: root.size;
-    source: @image-url("../../assets/icons/settings.svg");
+    image-fit: contain;
     colorize: root.tint;
 }
 
-export component BackArrowIcon inherits Path {
-    in property <color> tint: Theme.text_primary;
-    width: 14px;
-    height: 14px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 16;
-    viewbox-height: 16;
-    stroke: root.tint;
-    stroke-width: 1.75px;
-    fill: transparent;
-
-    MoveTo { x: 10.0; y: 3.5; }
-    LineTo { x: 5.5; y: 8.0; }
-    LineTo { x: 10.0; y: 12.5; }
+export component EnterIcon inherits Glyph {
+    size: 14px;
+    source: @image-url("../../assets/icons/fluent/arrow_enter_left_20_filled.svg");
 }
 
-export component ChevronDownIcon inherits Path {
-    in property <color> tint: Theme.text_secondary;
-    width: 10px;
-    height: 10px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 12;
-    viewbox-height: 12;
-    stroke: root.tint;
-    stroke-width: 1.5px;
-    fill: transparent;
-
-    MoveTo { x: 2.5; y: 4.5; }
-    LineTo { x: 6.0; y: 8.0; }
-    LineTo { x: 9.5; y: 4.5; }
+export component TabIcon inherits Glyph {
+    size: 14px;
+    source: @image-url("../../assets/icons/fluent/keyboard_tab_20_filled.svg");
 }
 
-export component SearchLensIcon inherits Path {
-    in property <color> tint: Theme.text_muted;
-    in property <length> size: 16px;
-    width: root.size;
-    height: root.size;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 20;
-    viewbox-height: 20;
-    stroke: root.tint;
-    stroke-width: 1.75px;
-    fill: transparent;
-
-    MoveTo { x: 14.5; y: 8.5; }
-    ArcTo { x: 2.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
-    ArcTo { x: 14.5; y: 8.5; radius-x: 6; radius-y: 6; sweep: true; }
-    MoveTo { x: 13.0; y: 13.0; }
-    LineTo { x: 17.5; y: 17.5; }
+export component SettingsIcon inherits Glyph {
+    source: @image-url("../../assets/icons/fluent/settings_16_regular.svg");
 }
 
+export component BackArrowIcon inherits Glyph {
+    size: 20px;
+    tint: Theme.text_primary;
+    source: @image-url("../../assets/icons/fluent/chevron_left_20_regular.svg");
+}
+
+export component ChevronDownIcon inherits Glyph {
+    size: 12px;
+    source: @image-url("../../assets/icons/fluent/chevron_down_12_regular.svg");
+}
+
+export component SearchLensIcon inherits Glyph {
+    tint: Theme.text_muted;
+    source: root.size > 16px
+        ? @image-url("../../assets/icons/fluent/search_20_regular.svg")
+        : @image-url("../../assets/icons/fluent/search_16_regular.svg");
+}
+
+export component CloseIcon inherits Glyph {
+    tint: Theme.text_muted;
+    source: root.size > 12px
+        ? @image-url("../../assets/icons/fluent/dismiss_16_regular.svg")
+        : @image-url("../../assets/icons/fluent/dismiss_12_regular.svg");
+}
+
+export component ArrowRightIcon inherits Glyph {
+    size: 12px;
+    source: @image-url("../../assets/icons/fluent/arrow_right_12_regular.svg");
+}
+
+export component FavoriteIcon inherits Glyph {
+    size: 12px;
+    source: @image-url("../../assets/icons/fluent/star_12_filled.svg");
+}
+
+/// The picture of an item: its own icon, a thumbnail, a color, or else a symbol.
 export component IconBadge inherits Rectangle {
     in property <string> icon_key: "";
     in property <bool> has_icon: false;
@@ -102,44 +90,20 @@ export component IconBadge inherits Rectangle {
     in property <color> swatch_color: transparent;
     in property <length> tile_size: 28px;
     in property <length> tile_radius: 8px;
+    /// 20px in a list row, which is the size the outlines were drawn for.
+    in property <length> symbol_size: root.tile_size <= 20px ? 16px : round(root.tile_size / 1px * 0.71) * 1px;
 
-    private property <bool> is_crafted: !root.has_icon && !root.has_swatch && (
-        root.icon_key == "ai"
-        || root.icon_key == "files"
-        || root.icon_key == "clipboard"
-        || root.icon_key == "pin"
-        || root.icon_key == "quicklinks"
-        || root.icon_key == "snippets"
-        || root.icon_key == "calculator"
-        || root.icon_key == "window"
-        || root.icon_key == "kill"
-        || root.icon_key == "settings"
-        || root.icon_key == "script"
-        || root.icon_key == "trash"
-        || root.icon_key == "image"
-    );
-
-    private property <bool> needs_housing: root.has_swatch || root.is_thumbnail || (!root.has_icon && !root.is_crafted);
+    private property <bool> is_framed: root.has_swatch || root.is_thumbnail;
 
     width: root.tile_size;
     height: root.tile_size;
     border-radius: root.tile_radius;
-    background: root.has_swatch
-        ? root.swatch_color
-        : root.is_thumbnail
-        ? Theme.badge_bg
-        : (!root.has_icon && !root.is_crafted)
-        ? (root.tile_size <= 28px
-            ? (Theme.dark_mode ? #232834 : #2F3644)
-            : (Theme.dark_mode
-                ? @linear-gradient(155deg, #2D323E 0%, #191C24 100%)
-                : @linear-gradient(155deg, #3B4252 0%, #232834 100%)))
-        : transparent;
-    border-width: root.needs_housing ? 1px : 0px;
+    background: root.has_swatch ? root.swatch_color : root.is_thumbnail ? Theme.badge_bg : transparent;
+    border-width: root.is_framed ? 1px : 0px;
     border-color: root.has_swatch
         ? (Theme.dark_mode ? rgba(255, 255, 255, 0.22) : rgba(15, 23, 42, 0.22))
         : Theme.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.14);
-    clip: root.needs_housing;
+    clip: root.is_framed;
 
     if root.has_icon && !root.has_swatch: Image {
         width: root.is_thumbnail ? (root.tile_size - 4px) : root.tile_size;
@@ -151,47 +115,11 @@ export component IconBadge inherits Rectangle {
         image-rendering: smooth;
     }
 
-    if root.is_crafted: Image {
-        width: root.tile_size;
-        height: root.tile_size;
-        x: 0px;
-        y: 0px;
-        image-fit: contain;
-        image-rendering: smooth;
-        source: root.icon_key == "ai" ? @image-url("../../assets/icons/crafted/ai.svg")
-            : root.icon_key == "files" ? @image-url("../../assets/icons/crafted/files.svg")
-            : root.icon_key == "clipboard" ? @image-url("../../assets/icons/crafted/clipboard.svg")
-            : root.icon_key == "pin" ? @image-url("../../assets/icons/crafted/pin.svg")
-            : root.icon_key == "quicklinks" ? @image-url("../../assets/icons/crafted/quicklinks.svg")
-            : root.icon_key == "snippets" ? @image-url("../../assets/icons/crafted/snippets.svg")
-            : root.icon_key == "calculator" ? @image-url("../../assets/icons/crafted/calculator.svg")
-            : root.icon_key == "window" ? @image-url("../../assets/icons/crafted/window.svg")
-            : root.icon_key == "kill" ? @image-url("../../assets/icons/crafted/kill.svg")
-            : root.icon_key == "settings" ? @image-url("../../assets/icons/crafted/settings.svg")
-            : root.icon_key == "trash" ? @image-url("../../assets/icons/crafted/trash.svg")
-            : root.icon_key == "image" ? @image-url("../../assets/icons/crafted/image.svg")
-            : @image-url("../../assets/icons/crafted/script.svg");
-    }
-
-    if !root.has_icon && !root.has_swatch && !root.is_crafted: Image {
-        width: root.tile_size >= 40px ? 24px : (root.tile_size >= 28px ? 16px : 12px);
-        height: root.tile_size >= 40px ? 24px : (root.tile_size >= 28px ? 16px : 12px);
+    if !root.has_icon && !root.has_swatch && root.icon_key != "": Glyph {
+        size: root.symbol_size;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        colorize: #E2E8F0;
-        source: root.icon_key == "open_window" ? @image-url("../../assets/icons/open_window.svg")
-            : root.icon_key == "snap_left" ? @image-url("../../assets/icons/snap_left.svg")
-            : root.icon_key == "snap_right" ? @image-url("../../assets/icons/snap_right.svg")
-            : root.icon_key == "snap_top" ? @image-url("../../assets/icons/snap_top.svg")
-            : root.icon_key == "snap_bottom" ? @image-url("../../assets/icons/snap_bottom.svg")
-            : root.icon_key == "snap_center" ? @image-url("../../assets/icons/snap_center.svg")
-            : root.icon_key == "snap_max" ? @image-url("../../assets/icons/snap_max.svg")
-            : root.icon_key == "monitor" ? @image-url("../../assets/icons/monitor.svg")
-            : root.icon_key == "desktop" ? @image-url("../../assets/icons/desktop.svg")
-            : root.icon_key == "lock" ? @image-url("../../assets/icons/lock.svg")
-            : root.icon_key == "sleep" ? @image-url("../../assets/icons/sleep.svg")
-            : root.icon_key == "theme" ? @image-url("../../assets/icons/theme.svg")
-            : root.icon_key == "refresh" ? @image-url("../../assets/icons/refresh.svg")
-            : @image-url("../../assets/icons/script.svg");
+        source: Symbols.find(root.icon_key);
+        tint: root.is_selected ? Theme.text_selected_primary : Theme.symbol;
     }
 }

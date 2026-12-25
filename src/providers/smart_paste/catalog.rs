@@ -79,7 +79,7 @@ impl SmartPasteProvider {
                 "Clean Tracking URL",
                 "Strip utm_*, fbclid, gclid, si params",
                 "Offline",
-                "quicklinks",
+                "broom",
                 10_500,
                 PreviewContent::Rich {
                     title: "Clean Tracking URL".into(),
@@ -159,7 +159,7 @@ impl SmartPasteProvider {
                 &source_tag
             },
             "Fast",
-            "clipboard",
+            "translate",
             s_tr_fast,
             tr_preview,
         ));
@@ -171,7 +171,7 @@ impl SmartPasteProvider {
             "Translate (AI Natural)",
             &format!("Natural English phrasing · {ai_engine_label}"),
             "AI",
-            "ai",
+            "translate_ai",
             s_tr_ai,
             PreviewContent::Rich {
                 title: "Translate (AI Natural)".into(),
@@ -197,7 +197,7 @@ impl SmartPasteProvider {
             "Clean Plain Text",
             "Trim, normalize spaces & strip hidden chars",
             "Offline",
-            "clipboard",
+            "plain_text",
             s_clean,
             PreviewContent::Rich {
                 title: "Clean Plain Text".into(),
@@ -220,7 +220,7 @@ impl SmartPasteProvider {
             "Fix Grammar & Polish",
             &format!("Clear, natural English · {ai_engine_label}"),
             "AI",
-            "ai",
+            "polish",
             s_grammar,
             PreviewContent::Rich {
                 title: "Fix Grammar & Polish".into(),
@@ -247,7 +247,7 @@ impl SmartPasteProvider {
             "Join into Single Line",
             "Collapse line breaks into one clean line",
             "Offline",
-            "clipboard",
+            "single_line",
             s_single,
             PreviewContent::Rich {
                 title: "Join into Single Line".into(),
@@ -270,7 +270,7 @@ impl SmartPasteProvider {
             "Summarize",
             &format!("Concise bullet points · {ai_engine_label}"),
             "AI",
-            "ai",
+            "summary",
             s_sum,
             PreviewContent::Rich {
                 title: "Summarize".into(),

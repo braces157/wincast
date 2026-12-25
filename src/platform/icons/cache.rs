@@ -50,6 +50,11 @@ impl<V> ByteBudgetedLru<V> {
         self.entries.get(key).cloned()
     }
 
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
     pub(super) fn put(&mut self, key: String, value: V) {
         let value_cost = (self.cost)(&value);
         if value_cost > self.max_bytes {

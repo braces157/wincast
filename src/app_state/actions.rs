@@ -131,11 +131,16 @@ pub fn execute_selected_action(
     }
 
     close_actions(&win);
+    if action_id == "toggle_plugin" {
+        toggle_plugin_of_item(rt, ui, win_weak, &win, &item.id);
+        return;
+    }
     if action_id == "assign_hotkey" {
         let (target_type, target_id) = match item.provider_id {
             "apps" => ("app", item.id.as_str()),
             "window_commands" => ("window", item.id.as_str()),
             "system_commands" => ("command", item.id.as_str()),
+            crate::plugins::PROVIDER_ID => ("plugin", item.id.as_str()),
             "quicklinks" => {
                 if let Some(sn) = item.id.strip_prefix("snippet:") {
                     ("snippet", sn)
@@ -165,7 +170,10 @@ pub fn execute_selected_action(
     .with_target_monitor(rt.host.active_monitor())
     .with_query_generation(results_gen);
 
-    if is_slow_command(item.provider_id, &item.id) {
+    if is_slow_command(item.provider_id, &item.id)
+        || (item.provider_id == crate::plugins::PROVIDER_ID
+            && crate::plugins::is_slow_action(&item.id, &action_id))
+    {
         let target = PasteTarget::new(ui, env.previous_hwnd);
         win.set_is_loading(true);
         let rt_bg = Arc::clone(rt);
@@ -203,6 +211,32 @@ pub fn execute_selected_action(
     {
         Ok(outcome) => handle_outcome(rt, ui, win_weak, &win, outcome),
         Err(err) => show_toast(ui, win_weak, &win, &format!("Error: {err}"), true),
+    }
+}
+
+fn toggle_plugin_of_item(
+    rt: &Arc<SharedRuntime>,
+    ui: &Rc<RefCell<UiState>>,
+    win_weak: &Weak<AppWindow>,
+    win: &AppWindow,
+    item_id: &str,
+) {
+    let Some(plugin) = crate::plugins::plugin_for_item(item_id) else {
+        return;
+    };
+    match crate::settings_ui::toggle_plugin(rt, plugin) {
+        Ok(on) => {
+            let state = if on { "on" } else { "off" };
+            show_toast(
+                ui,
+                win_weak,
+                win,
+                &format!("Turned {state} {}", plugin.name),
+                false,
+            );
+            submit_query(rt, ui, win, win.get_query().to_string());
+        }
+        Err(err) => show_toast(ui, win_weak, win, &format!("Save failed: {err}"), true),
     }
 }
 
@@ -324,6 +358,11 @@ fn handle_outcome_at(
                     snap.is_code = true;
                 }
                 PreviewContent::ImagePath(p) => snap.image_path = Some(p),
+                PreviewContent::Pixels { image, text, meta } => {
+                    snap.image = Some(image);
+                    snap.text = text;
+                    snap.meta = meta;
+                }
                 PreviewContent::Rich {
                     title,
                     text,

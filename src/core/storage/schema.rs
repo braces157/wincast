@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS currency_rates (
     code TEXT PRIMARY KEY, rate_per_usd REAL NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plugin_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, plugin TEXT NOT NULL, body TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+);
 ";
 
 impl Storage {
@@ -97,7 +101,7 @@ impl Storage {
         }
         self.conn.execute(
             "DELETE FROM frecency WHERE item_key GLOB 'util:copy:*'
-             OR item_key GLOB 'util:secret:*' OR item_key GLOB 'script:*::arg=*'
+             OR item_key GLOB 'util:secret:*' OR item_key GLOB 'plug:*' OR item_key GLOB 'script:*::arg=*'
              OR item_key GLOB ('quicklink:*' || char(31) || '*')
              OR (item_key GLOB 'ai:*' AND item_key NOT IN
                  ('ai:ask', 'ai:fix_grammar', 'ai:summarize_clipboard', 'ai:explain_code'))",

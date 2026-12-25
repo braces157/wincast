@@ -88,6 +88,17 @@ export struct UiSnippetItem {
     body: string,
 }
 
+export struct UiPluginRow {
+    id: string,
+    name: string,
+    about: string,
+    example: string,
+    icon_key: string,
+    // Group title, set on the first row of each group.
+    heading: string,
+    enabled: bool,
+}
+
 export struct UiSettingsState {
     // Tab 0: General
     hotkey_preset: int,
@@ -165,17 +176,14 @@ export global Theme {
 
     // Luminous Obsidian / Authentic Windows 11 Fluent Porcelain surfaces
     out property <color> surface_window: root.dark_mode
-        ? (root.surface_opacity_mode == 0 ? rgba(19, 20, 27, 0.78)
-            : root.surface_opacity_mode == 2 ? rgba(20, 21, 26, 0.99)
-            : rgba(20, 21, 27, 0.89))
-        : (root.surface_opacity_mode == 0 ? rgba(238, 241, 247, 0.84)
-            : root.surface_opacity_mode == 2 ? rgba(240, 243, 248, 0.99)
-            : rgba(238, 241, 247, 0.94));
-    out property <color> surface_pane: root.dark_mode ? rgba(0, 0, 0, 0.16) : rgba(226, 232, 240, 0.45);
-    out property <color> surface_footer: root.dark_mode ? rgba(0, 0, 0, 0.26) : rgba(226, 232, 240, 0.62);
-    out property <color> surface_elevated: root.dark_mode ? #1B1C24 : #FFFFFF;
+        ? (root.surface_opacity_mode == 0 ? rgba(22, 22, 25, 0.80)
+            : root.surface_opacity_mode == 2 ? rgba(24, 24, 27, 0.99)
+            : rgba(24, 24, 27, 0.92))
+        : (root.surface_opacity_mode == 0 ? rgba(244, 245, 247, 0.86)
+            : root.surface_opacity_mode == 2 ? rgba(245, 246, 248, 0.99)
+            : rgba(244, 245, 247, 0.95));
+    out property <color> surface_elevated: root.dark_mode ? #242428 : #FFFFFF;
     out property <color> surface_pill: root.dark_mode ? rgba(255, 255, 255, 0.065) : rgba(255, 255, 255, 0.78);
-    out property <color> surface_subtle: root.dark_mode ? rgba(255, 255, 255, 0.028) : rgba(255, 255, 255, 0.45);
     out property <color> surface_card: root.dark_mode ? rgba(255, 255, 255, 0.04) : rgba(255, 255, 255, 0.86);
     out property <color> surface_input: root.dark_mode ? rgba(0, 0, 0, 0.30) : rgba(15, 23, 42, 0.065);
     out property <color> surface_segment_active: root.dark_mode ? rgba(255, 255, 255, 0.12) : #FFFFFF;
@@ -185,7 +193,6 @@ export global Theme {
     // Specular glass borders & hairlines
     out property <color> border_window: root.dark_mode ? rgba(255, 255, 255, 0.13) : rgba(15, 23, 42, 0.14);
     out property <color> border_elevated: root.dark_mode ? rgba(255, 255, 255, 0.16) : rgba(15, 23, 42, 0.16);
-    out property <color> border_pill: root.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.14);
     out property <color> scrollbar_track: root.dark_mode ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04);
     out property <color> scrollbar_thumb: root.dark_mode ? rgba(255, 255, 255, 0.24) : rgba(15, 23, 42, 0.22);
     out property <color> divider: root.dark_mode ? rgba(255, 255, 255, 0.075) : rgba(15, 23, 42, 0.10);
@@ -196,6 +203,7 @@ export global Theme {
     out property <color> text_muted: root.dark_mode ? #8D91A0 : #525768;
     out property <color> text_selected_primary: root.dark_mode ? #FFFFFF : #0B0C10;
     out property <color> text_selected_secondary: root.dark_mode ? #CBD0DC : #333745;
+    out property <color> symbol: root.dark_mode ? #E4E6EC : #2A2D37;
 
     // 6 Curated Accent Presets (default: Wincast Fluent Sky / Cast Cobalt)
     out property <color> accent: root.dark_mode
@@ -211,20 +219,6 @@ export global Theme {
             : root.accent_preset == 4 ? #047857
             : root.accent_preset == 5 ? #18181B
             : #0052A3);
-
-    out property <color> accent_2: root.dark_mode
-        ? (root.accent_preset == 1 ? #A77BFF
-            : root.accent_preset == 2 ? #F472B6
-            : root.accent_preset == 3 ? #FFB84D
-            : root.accent_preset == 4 ? #2DD4BF
-            : root.accent_preset == 5 ? #9AA0AD
-            : #388BFD)
-        : (root.accent_preset == 1 ? #7C3AED
-            : root.accent_preset == 2 ? #DB2777
-            : root.accent_preset == 3 ? #EA580C
-            : root.accent_preset == 4 ? #0D9488
-            : root.accent_preset == 5 ? #52525B
-            : #2563EB);
 
     out property <color> accent_text_on: root.dark_mode ? #09131C : #FFFFFF;
 
@@ -260,8 +254,7 @@ export global Theme {
     out property <color> shimmer_fill: root.accent;
 
     // Selection & hover states
-    out property <color> row_selected_bg: root.dark_mode ? rgba(255, 255, 255, 0.095) : #FFFFFF;
-    out property <color> row_selected_border: root.dark_mode ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.11);
+    out property <color> row_selected_bg: root.dark_mode ? rgba(255, 255, 255, 0.085) : #FFFFFF;
     out property <color> row_hover_bg: root.dark_mode ? rgba(255, 255, 255, 0.048) : rgba(255, 255, 255, 0.56);
     out property <color> row_pressed_bg: root.dark_mode ? rgba(255, 255, 255, 0.125) : rgba(15, 23, 42, 0.07);
 
@@ -275,17 +268,13 @@ export global Theme {
 
     // Calculator inline card
     out property <color> calc_card_bg: root.dark_mode ? rgba(255, 255, 255, 0.045) : rgba(15, 23, 42, 0.038);
-    out property <color> calc_card_border: root.dark_mode ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.10);
 
     // Badges & tactile keycaps
     out property <color> icon_badge_bg: root.dark_mode ? rgba(255, 255, 255, 0.07) : rgba(15, 23, 42, 0.055);
     out property <color> badge_bg: root.dark_mode ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.055);
-    out property <color> badge_border: root.dark_mode ? rgba(255, 255, 255, 0.12) : rgba(15, 23, 42, 0.12);
-    out property <color> keycap_bg: root.dark_mode ? rgba(255, 255, 255, 0.065) : rgba(255, 255, 255, 0.72);
-    out property <color> keycap_border: root.dark_mode ? rgba(255, 255, 255, 0.14) : rgba(15, 23, 42, 0.18);
+    out property <color> keycap_bg: root.dark_mode ? rgba(255, 255, 255, 0.065) : rgba(15, 23, 42, 0.06);
 
     // Semantic status colors
-    out property <color> star_gold: root.dark_mode ? #F5C451 : #CA8A04;
     out property <color> status_green: root.dark_mode ? #3DDC97 : #059669;
     out property <color> toast_bg: root.dark_mode ? rgba(36, 38, 48, 0.97) : rgba(255, 255, 255, 0.98);
     out property <color> toast_border: root.dark_mode ? rgba(255, 255, 255, 0.15) : rgba(15, 23, 42, 0.14);

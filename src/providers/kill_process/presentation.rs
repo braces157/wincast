@@ -93,7 +93,7 @@ where
             .exe_path
             .clone()
             .map(IconSource::ShellPath)
-            .unwrap_or_else(|| IconSource::Symbol("kill".into()));
+            .unwrap_or_else(|| IconSource::Symbol("process".into()));
 
         let mut meta = vec![
             PreviewMetaRow::new("Memory", ram_label.clone()),
@@ -211,7 +211,7 @@ where
             .exe_path
             .clone()
             .map(IconSource::ShellPath)
-            .unwrap_or_else(|| IconSource::Symbol("kill".into()));
+            .unwrap_or_else(|| IconSource::Symbol("process".into()));
 
         let mut meta = vec![
             PreviewMetaRow::new("Memory", ram_label.clone()),

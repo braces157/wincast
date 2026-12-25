@@ -7,7 +7,7 @@ component ShortcutSummaryRow inherits SettingsRow {
 
     Text {
         text: root.shortcut;
-        font-family: Theme.font_mono;
+        font-family: Theme.font_sans;
         font-size: 11px;
         color: Theme.text_secondary;
         vertical-alignment: center;
@@ -90,6 +90,11 @@ export component SettingsAboutTab inherits VerticalLayout {
                     clicked => { root.reset_frecency(); }
                 }
             }
+        }
+
+        SettingsRow {
+            title: "Icons";
+            subtitle: "Fluent System Icons by Microsoft and Phosphor Icons, both MIT License";
         }
     }
 

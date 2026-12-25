@@ -1,10 +1,14 @@
 import { Theme } from "../theme.slint";
-import { BackArrowIcon, ChevronDownIcon, IconBadge, SearchLensIcon, SettingsIcon } from "icon_badge.slint";
+import {
+    BackArrowIcon, ChevronDownIcon, CloseIcon, Glyph, IconBadge, SearchLensIcon, SettingsIcon,
+} from "icon_badge.slint";
 import { TabKeycap } from "keycap.slint";
 
 export component SearchBar inherits Rectangle {
     in-out property <string> query;
     in property <string> mode_label: "";
+    /// Overrides the icon that is otherwise chosen from the label.
+    in property <string> mode_icon: "";
     in property <string> folder_scope_label: "";
     in property <string> placeholder_text: "Search apps, files, commands, or math…";
     in property <bool> is_loading: false;
@@ -34,15 +38,25 @@ export component SearchBar inherits Rectangle {
         input.select-all();
     }
 
-    private property <string> mode_icon_key: root.mode_label == "Clipboard" ? "clipboard"
+    /// For text Wincast filled in, so typing continues after it.
+    public function focus_at_end() {
+        input.focus();
+        input.set-selection-offsets(1000000, 1000000);
+    }
+
+    private property <string> mode_icon_key: root.mode_icon != "" ? root.mode_icon
+        : root.mode_label == "Clipboard" ? "clipboard"
         : root.mode_label == "Files" ? "files"
         : root.mode_label == "AI Chat" ? "ai"
         : root.mode_label == "Snippets" ? "snippets"
         : root.mode_label == "Quicklinks" ? "quicklinks"
         : root.mode_label == "Window" ? "window"
-        : root.mode_label == "Smart Paste" ? "clipboard"
+        : root.mode_label == "Smart Paste" ? "smart_paste"
         : root.mode_label == "Settings" ? "settings"
         : "script";
+
+    private property <bool> is_waiting: root.is_loading && root.active;
+    private property <bool> is_slow: false;
 
     height: Theme.search_bar_height;
     background: transparent;
@@ -62,9 +76,7 @@ export component SearchBar inherits Rectangle {
             border-radius: Theme.radius_pill;
             background: back_touch.pressed
                 ? Theme.row_pressed_bg
-                : (back_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
-            border-width: 1px;
-            border-color: Theme.divider;
+                : (back_touch.has-hover ? Theme.row_hover_bg : transparent);
             animate background { duration: 90ms; easing: ease-out; }
 
             BackArrowIcon {
@@ -85,8 +97,6 @@ export component SearchBar inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: 7px;
             background: Theme.surface_pill;
-            border-width: 1px;
-            border-color: Theme.divider;
 
             mode_scope_row := HorizontalLayout {
                 padding-left: 5px;
@@ -118,10 +128,7 @@ export component SearchBar inherits Rectangle {
             y: (parent.height - self.height) / 2;
 
             SearchLensIcon {
-                size: 18px;
-                x: 1px;
-                y: 1px;
-                tint: Theme.text_muted;
+                size: 20px;
             }
         }
 
@@ -132,8 +139,6 @@ export component SearchBar inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius_pill;
             background: scope_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg;
-            border-width: 1px;
-            border-color: Theme.badge_border;
             clip: true;
 
             scope_row := HorizontalLayout {
@@ -154,11 +159,9 @@ export component SearchBar inherits Rectangle {
                     overflow: elide;
                 }
 
-                Text {
-                    text: "×";
-                    font-size: 12px;
-                    color: Theme.text_muted;
-                    vertical-alignment: center;
+                CloseIcon {
+                    size: 12px;
+                    y: (parent.height - self.height) / 2;
                 }
             }
 
@@ -209,14 +212,10 @@ export component SearchBar inherits Rectangle {
             border-radius: 12px;
             background: clear_touch.has-hover ? Theme.row_hover_bg : transparent;
 
-            Text {
-                width: 100%;
-                height: 100%;
-                text: "×";
-                font-size: 16px;
-                color: clear_touch.has-hover ? Theme.text_primary : Theme.text_muted;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            CloseIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                tint: clear_touch.has-hover ? Theme.text_primary : Theme.text_muted;
             }
 
             clear_touch := TouchArea {
@@ -238,8 +237,6 @@ export component SearchBar inherits Rectangle {
             background: filter_touch.pressed
                 ? Theme.row_pressed_bg
                 : (filter_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
-            border-width: 1px;
-            border-color: Theme.border_pill;
             animate background { duration: 90ms; easing: ease-out; }
 
             filter_row := HorizontalLayout {
@@ -278,11 +275,8 @@ export component SearchBar inherits Rectangle {
             background: ai_touch.pressed
                 ? Theme.row_pressed_bg
                 : (ai_touch.has-hover ? Theme.row_hover_bg : transparent);
-            border-width: 1px;
-            border-color: ai_touch.has-hover ? Theme.divider : transparent;
 
             animate background { duration: 95ms; easing: ease-out; }
-            animate border-color { duration: 95ms; easing: ease-out; }
 
             ai_row := HorizontalLayout {
                 padding-left: 6px;
@@ -290,13 +284,10 @@ export component SearchBar inherits Rectangle {
                 spacing: 6px;
                 alignment: center;
 
-                Image {
-                    width: 16px;
-                    height: 16px;
+                Glyph {
                     y: (parent.height - self.height) / 2;
-                    source: @image-url("../../assets/icons/ai.svg");
-                    colorize: ai_touch.has-hover ? Theme.accent : Theme.text_secondary;
-                    image-fit: contain;
+                    source: @image-url("../../assets/icons/fluent/sparkle_16_regular.svg");
+                    tint: ai_touch.has-hover ? Theme.accent : Theme.text_secondary;
                 }
 
                 Text {
@@ -328,10 +319,7 @@ export component SearchBar inherits Rectangle {
             background: bar_settings_touch.pressed
                 ? Theme.row_pressed_bg
                 : (bar_settings_touch.has-hover ? Theme.row_hover_bg : transparent);
-            border-width: 1px;
-            border-color: bar_settings_touch.has-hover ? Theme.divider : transparent;
             animate background { duration: 90ms; easing: ease-out; }
-            animate border-color { duration: 90ms; easing: ease-out; }
 
             bar_settings_row := HorizontalLayout {
                 padding-left: 7px;
@@ -370,8 +358,16 @@ export component SearchBar inherits Rectangle {
         background: Theme.divider;
     }
 
+    // Most searches are over before a shimmer could be seen, and every frame of it is a redraw.
+    changed is_waiting => { root.is_slow = false; }
+    Timer {
+        interval: 150ms;
+        running: root.is_waiting && !root.is_slow;
+        triggered => { root.is_slow = true; }
+    }
+
     // Non-shifting animated shimmer ONLY while actively loading (0% idle CPU)
-    if root.is_loading && root.active: Rectangle {
+    if root.is_waiting && root.is_slow: Rectangle {
         x: 0px;
         y: parent.height - 2px;
         width: parent.width;
@@ -384,7 +380,7 @@ export component SearchBar inherits Rectangle {
             y: 0px;
             x: -140px + (parent.width + 140px) * (Math.mod(animation-tick() / 1ms, 900) / 900);
             border-radius: 1px;
-            background: @linear-gradient(90deg, transparent 0%, Theme.accent 50%, Theme.accent_2 100%);
+            background: Theme.accent;
         }
     }
 }

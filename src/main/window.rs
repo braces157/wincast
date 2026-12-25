@@ -74,6 +74,9 @@ pub(super) fn wire_window_events(
         }
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
             host.set_current_dpi((*scale_factor * 96.0).round() as u32);
+            // winit answers by scaling a size that was already meant for this monitor.
+            let host = Arc::clone(&host);
+            let _ = slint::invoke_from_event_loop(move || host.place_on_current_monitor());
         }
         if matches!(event, WindowEvent::Focused(true)) {
             host.mark_focused();

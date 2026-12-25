@@ -6,6 +6,7 @@ pub mod extensions;
 pub mod indexer;
 pub mod inspector;
 pub mod platform;
+pub mod plugins;
 pub mod providers;
 pub mod settings_ui;
 pub mod ui_bridge;
@@ -14,6 +15,9 @@ pub mod ui_bridge;
 mod callbacks;
 #[path = "main/runtime.rs"]
 mod runtime;
+#[cfg(all(test, feature = "software-renderer"))]
+#[path = "main/timing_report.rs"]
+mod timing_report;
 #[cfg(all(test, feature = "software-renderer"))]
 #[path = "main/visual_snapshots.rs"]
 mod visual_snapshots;
@@ -99,6 +103,9 @@ pub(crate) fn with_ui_ctx(
 fn main() -> anyhow::Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let has_flag = |flag: &str| args.iter().any(|a| a == flag);
+    if has_flag(platform::icons::HELPER_FLAG) {
+        return platform::icons::run_icon_helper();
+    }
     if has_flag("--ntfs-service") {
         return crate::indexer::service::run_windows_service_dispatcher();
     }
@@ -130,7 +137,7 @@ fn main() -> anyhow::Result<()> {
     let rt = runtime::build_runtime(storage);
     let ui = Rc::new(RefCell::new(UiState::new()));
 
-    let app = AppWindow::new()?;
+    let app = crate::ui_bridge::create_window()?;
     let initial_settings = rt.settings_snapshot();
     let sys_dark = system_uses_dark_mode();
     apply_settings_to_runtime(&rt, &app, &initial_settings, sys_dark);

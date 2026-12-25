@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::core::storage::Storage;
+use crate::platform::icons::RgbaIcon;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ViewMode {
@@ -53,7 +54,7 @@ impl ViewMode {
             }
             Self::AiChat => "Ask AI anything...",
             Self::Settings => "",
-            Self::Extension { .. } => "Search extension...",
+            Self::Extension { id, .. } => crate::plugins::placeholder(id),
         }
     }
 
@@ -70,7 +71,32 @@ impl ViewMode {
                 | Self::AiChat
                 | Self::KillProcess
                 | Self::SmartPaste
+                | Self::Extension { .. }
         )
+    }
+}
+
+/// The plugins that are switched on, one bit per entry of `plugins::PLUGINS`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginSet(u128);
+
+impl PluginSet {
+    pub const CAPACITY: usize = u128::BITS as usize;
+
+    pub fn insert(&mut self, index: usize) {
+        self.0 |= 1u128 << index;
+    }
+
+    pub fn contains(self, index: usize) -> bool {
+        index < Self::CAPACITY && self.0 & (1u128 << index) != 0
+    }
+
+    pub fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -299,6 +325,12 @@ pub enum PreviewContent {
         image_path: Option<PathBuf>,
         meta: Vec<PreviewMetaRow>,
     },
+    /// An image that exists only in memory.
+    Pixels {
+        image: Arc<RgbaIcon>,
+        text: String,
+        meta: Vec<PreviewMetaRow>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +425,7 @@ pub struct SearchPrefs {
     pub folder_scope: Option<PathBuf>,
     pub favorites: Vec<String>,
     pub aliases: HashMap<String, String>,
+    pub plugins: PluginSet,
 }
 
 impl Default for SearchPrefs {
@@ -408,6 +441,7 @@ impl Default for SearchPrefs {
             folder_scope: None,
             favorites: Vec::new(),
             aliases: HashMap::new(),
+            plugins: PluginSet::default(),
         }
     }
 }

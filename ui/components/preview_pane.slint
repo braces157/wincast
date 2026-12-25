@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, UiMetaRow, UiPreviewChip, UiStatItem } from "../theme.slint";
-import { IconBadge } from "icon_badge.slint";
+import { ArrowRightIcon, IconBadge } from "icon_badge.slint";
 
 export component PreviewPane inherits Rectangle {
     in property <string> preview_title: "";
@@ -31,6 +31,8 @@ export component PreviewPane inherits Rectangle {
     private property <bool> has_hero_icon: !root.preview_has_swatch
         && root.preview_big_value == ""
         && (root.preview_has_icon || root.preview_icon_key != "");
+    // The hero icon and title already identify the item.
+    private property <bool> show_header: !root.has_hero_icon || root.preview_copyable;
     private property <bool> has_any_content: root.preview_has_swatch
         || root.preview_big_value != ""
         || root.has_hero_icon
@@ -41,7 +43,7 @@ export component PreviewPane inherits Rectangle {
         || root.preview_meta.length > 0;
 
     min-width: 240px;
-    background: Theme.surface_pane;
+    background: transparent;
     clip: true;
 
     // Crisp 1px vertical separator from ResultList (terminates cleanly at FooterBar divider)
@@ -57,8 +59,8 @@ export component PreviewPane inherits Rectangle {
         padding-left: 1px;
         spacing: 0px;
 
-        // Compact header with category eyebrow & Copy / Loading accessory
-        Rectangle {
+        // Category label and Copy button
+        if root.show_header: Rectangle {
             height: 36px;
             background: transparent;
 
@@ -71,12 +73,14 @@ export component PreviewPane inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    text: root.preview_eyebrow != ""
+                    text: root.has_hero_icon
+                        ? ""
+                        : root.preview_eyebrow != ""
                         ? root.preview_eyebrow
                         : (root.preview_title != "" ? root.preview_title : "Inspector");
                     font-family: Theme.font_sans;
                     font-size: 11px;
-                    font-weight: 600;
+                    font-weight: 500;
                     color: Theme.text_muted;
                     vertical-alignment: center;
                     overflow: elide;
@@ -90,8 +94,6 @@ export component PreviewPane inherits Rectangle {
                     background: copy_touch.pressed
                         ? Theme.row_pressed_bg
                         : (copy_touch.has-hover ? Theme.row_selected_bg : Theme.badge_bg);
-                    border-width: 1px;
-                    border-color: copy_touch.has-hover ? Theme.border_pill : Theme.badge_border;
                     animate background { duration: 90ms; easing: ease-out; }
 
                     copy_txt := Text {
@@ -112,60 +114,35 @@ export component PreviewPane inherits Rectangle {
                     }
                 }
 
-                if root.preview_loading: Rectangle {
-                    width: 64px;
-                    height: 20px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 6px;
-                    background: Theme.accent_soft_bg;
-                    border-width: 1px;
-                    border-color: Theme.accent_border;
-                    clip: true;
-
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "Loading";
-                        font-family: Theme.font_mono;
-                        font-size: 9.5px;
-                        font-weight: 600;
-                        color: Theme.accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    if root.active: Rectangle {
-                        y: parent.height - 2px;
-                        height: 2px;
-                        width: 24px;
-                        x: -24px + (parent.width + 24px) * (Math.mod(animation-tick() / 1ms, 900) / 900);
-                        background: Theme.accent;
-                    }
-                }
-            }
-
-            Rectangle {
-                x: 0px;
-                y: parent.height - 1px;
-                width: parent.width;
-                height: 1px;
-                background: Theme.divider;
             }
         }
 
         // Scrollable inspector body
         ScrollView {
+            // Slint repaints the strip of a hidden scrollbar each time the content is laid out, so
+            // there is only a bar while it is needed.
+            private property <bool> overflows: self.content-height > self.visible-height;
+            private property <bool> has_bar;
+
             vertical-stretch: 1;
             content-width: self.visible-width;
+            vertical-scrollbar-policy: self.has_bar ? ScrollBarPolicy.as-needed : ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+            init => { self.has_bar = self.overflows; }
+            changed overflows => { self.has_bar = self.overflows; }
 
             VerticalLayout {
-                padding: 14px;
-                spacing: 11px;
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: root.show_header ? 4px : 18px;
+                padding-bottom: 16px;
+                spacing: 16px;
                 alignment: start;
 
                 // 1. Live Color Swatch Hero
                 if root.preview_has_swatch: Rectangle {
-                    height: 104px;
+                    height: 88px;
                     border-radius: Theme.radius_panel;
                     background: root.preview_swatch_color;
                     border-width: 1px;
@@ -178,8 +155,8 @@ export component PreviewPane inherits Rectangle {
 
                     Text {
                         text: root.preview_big_value;
-                        font-family: Theme.font_mono;
-                        font-size: 30px;
+                        font-family: Theme.font_sans;
+                        font-size: 28px;
                         font-weight: 600;
                         color: Theme.text_selected_primary;
                         wrap: word-wrap;
@@ -187,8 +164,8 @@ export component PreviewPane inherits Rectangle {
 
                     if root.preview_subtitle != "": Text {
                         text: root.preview_subtitle;
-                        font-family: Theme.font_mono;
-                        font-size: 12px;
+                        font-family: Theme.font_sans;
+                        font-size: 12.5px;
                         color: Theme.text_secondary;
                         wrap: word-wrap;
                     }
@@ -200,7 +177,9 @@ export component PreviewPane inherits Rectangle {
                     alignment: start;
 
                     IconBadge {
-                        tile_size: 48px;
+                        // A symbol has no margin of its own, so it lines up with the text below.
+                        tile_size: root.preview_has_icon ? 48px : self.symbol_size;
+                        symbol_size: 32px;
                         tile_radius: 12px;
                         icon_key: root.preview_icon_key;
                         has_icon: root.preview_has_icon;
@@ -236,8 +215,6 @@ export component PreviewPane inherits Rectangle {
                 if root.preview_stats.length > 0: VerticalLayout {
                     spacing: 0px;
 
-                    Rectangle { height: 1px; background: Theme.divider; }
-
                     HorizontalLayout {
                         spacing: 0px;
                         alignment: stretch;
@@ -245,19 +222,11 @@ export component PreviewPane inherits Rectangle {
                         for stat[sidx] in root.preview_stats: Rectangle {
                             horizontal-stretch: 1;
                             min-width: 0px;
-                            height: 52px;
+                            height: 38px;
                             background: transparent;
 
-                            if sidx > 0: Rectangle {
-                                x: 0px;
-                                y: 10px;
-                                width: 1px;
-                                height: parent.height - 20px;
-                                background: Theme.divider;
-                            }
-
                             VerticalLayout {
-                                padding-left: sidx > 0 ? 12px : 2px;
+                                padding-left: 0px;
                                 padding-right: 8px;
                                 alignment: center;
                                 spacing: 2px;
@@ -274,15 +243,13 @@ export component PreviewPane inherits Rectangle {
                                 Text {
                                     text: stat.label;
                                     font-family: Theme.font_sans;
-                                    font-size: 10.5px;
+                                    font-size: 11px;
                                     color: Theme.text_muted;
                                     overflow: elide;
                                 }
                             }
                         }
                     }
-
-                    Rectangle { height: 1px; background: Theme.divider; }
                 }
 
                 // 5. Image Preview
@@ -290,8 +257,6 @@ export component PreviewPane inherits Rectangle {
                     height: 176px;
                     border-radius: Theme.radius_panel;
                     background: Theme.preview_media_bg;
-                    border-width: 1px;
-                    border-color: Theme.badge_border;
                     clip: true;
 
                     Image {
@@ -309,8 +274,6 @@ export component PreviewPane inherits Rectangle {
                     height: root.preview_meta.length > 0 ? 196px : 272px;
                     border-radius: Theme.radius_panel;
                     background: Theme.surface_input;
-                    border-width: 1px;
-                    border-color: Theme.divider;
                     clip: true;
 
                     ScrollView {
@@ -341,8 +304,6 @@ export component PreviewPane inherits Rectangle {
                 if root.preview_text != "" && root.preview_is_hero_text && !root.preview_is_code && root.preview_big_value == "" && !root.preview_has_swatch: Rectangle {
                     border-radius: Theme.radius_panel;
                     background: Theme.surface_card;
-                    border-width: 1px;
-                    border-color: Theme.accent_border;
 
                     VerticalLayout {
                         padding-left: 14px;
@@ -364,7 +325,7 @@ export component PreviewPane inherits Rectangle {
                 // 7. Body / Description Text (omitted when Big Metric, Hero Output, or Color Swatch already presents value)
                 if root.preview_text != "" && !root.preview_is_code && !root.preview_is_hero_text && root.preview_big_value == "" && !root.preview_has_swatch: Text {
                     text: root.preview_text;
-                    font-family: root.has_preview_image ? Theme.font_mono : Theme.font_sans;
+                    font-family: Theme.font_sans;
                     font-size: root.has_preview_image ? Theme.font_caption : 12.5px;
                     color: root.has_preview_image ? Theme.text_muted : Theme.text_secondary;
                     horizontal-alignment: root.has_preview_image ? center : left;
@@ -375,27 +336,12 @@ export component PreviewPane inherits Rectangle {
                 if root.preview_meta.length > 0: VerticalLayout {
                     spacing: 0px;
 
-                    Text {
-                        text: "Details";
-                        font-family: Theme.font_sans;
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: Theme.text_muted;
-                    }
-
-                    Rectangle { height: 5px; background: transparent; }
-
                     for row in root.preview_meta: VerticalLayout {
                         spacing: 0px;
 
-                        Rectangle {
-                            height: 1px;
-                            background: Theme.divider;
-                        }
-
                         HorizontalLayout {
-                            padding-top: 6px;
-                            padding-bottom: 6px;
+                            padding-top: 5px;
+                            padding-bottom: 5px;
                             spacing: 10px;
                             alignment: stretch;
 
@@ -403,7 +349,7 @@ export component PreviewPane inherits Rectangle {
                                 width: 76px;
                                 text: row.label;
                                 font-family: Theme.font_sans;
-                                font-size: 11.5px;
+                                font-size: 12px;
                                 color: Theme.text_muted;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -413,8 +359,8 @@ export component PreviewPane inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text: row.value;
-                                font-family: Theme.font_mono;
-                                font-size: 11.5px;
+                                font-family: Theme.font_sans;
+                                font-size: 12px;
                                 color: Theme.text_primary;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -465,7 +411,6 @@ export component PreviewPane inherits Rectangle {
                                 text: chip.label;
                                 font-family: Theme.font_sans;
                                 font-size: 12.5px;
-                                font-weight: 500;
                                 color: chip_touch.has-hover ? Theme.text_selected_primary : Theme.text_primary;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -475,15 +420,11 @@ export component PreviewPane inherits Rectangle {
                                 width: 16px;
                                 background: transparent;
 
-                                Text {
-                                    x: chip_touch.has-hover ? 3px : 1px;
-                                    width: 14px;
-                                    height: 100%;
-                                    text: "→";
-                                    font-family: Theme.font_sans;
-                                    font-size: 12px;
-                                    color: chip_touch.has-hover ? Theme.accent : Theme.text_secondary;
-                                    vertical-alignment: center;
+                                ArrowRightIcon {
+                                    x: chip_touch.has-hover ? 4px : 2px;
+                                    y: (parent.height - self.height) / 2;
+                                    visible: chip_touch.has-hover;
+                                    tint: Theme.accent;
                                     animate x { duration: 100ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
                                 }
                             }
@@ -511,5 +452,14 @@ export component PreviewPane inherits Rectangle {
                 }
             }
         }
+    }
+
+    if root.preview_loading: Text {
+        x: parent.width - self.width - 16px;
+        y: 11px;
+        text: "Loading…";
+        font-family: Theme.font_sans;
+        font-size: 11px;
+        color: Theme.text_muted;
     }
 }

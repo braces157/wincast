@@ -6,10 +6,12 @@ mod providers;
 mod tests;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::app_state::SharedRuntime;
 use crate::core::settings::AppSettings;
 use crate::core::types::{IconSource, PreviewContent, PreviewMetaRow, ResultItem};
+use crate::platform::icons::RgbaIcon;
 use crate::providers::utilities::{parse_color, rgb_to_hsl};
 
 pub use classify::{classify_clipboard_entry, looks_like_code, looks_like_url};
@@ -61,6 +63,7 @@ pub struct InspectorSnapshot {
     pub is_code: bool,
     pub is_hero_text: bool,
     pub image_path: Option<PathBuf>,
+    pub image: Option<Arc<RgbaIcon>>,
     pub icon_key: String,
     pub icon_source: IconSource,
     pub swatch_rgb: Option<(u8, u8, u8)>,
@@ -97,6 +100,7 @@ pub fn build_inspector_for_item(
         "kill_process" => build_process_inspector(item),
         "smart_paste" => build_smart_paste_inspector(item),
         "ai_chat" => build_ai_command_inspector(rt, item),
+        crate::plugins::PROVIDER_ID => build_plugin_inspector(item),
         _ => build_generic_inspector(item),
     }
 }
@@ -115,6 +119,7 @@ fn build_command_inspector(
         "mode:clipboard" => "Clipboard history & swatches".to_string(),
         "mode:window_mgr" => "Snap & arrange active windows".to_string(),
         "mode:kill_process" => "Terminate running processes · Prefix kill".to_string(),
+        "mode:plugins" => format!("{} small built-in tools", crate::plugins::PLUGINS.len()),
         "sys:settings" => "Preferences, hotkeys & themes".to_string(),
         _ => settings
             .aliases
@@ -135,30 +140,19 @@ fn build_command_inspector(
     match item.id.as_str() {
         "mode:files" => {
             let st = rt.file_index.status_summary();
-            snap.stats = vec![
-                (format_count_compact(st.file_count), "Indexed".into()),
-                (
-                    if st.is_ntfs_service {
-                        "NTFS".into()
-                    } else {
-                        "Local".into()
-                    },
-                    "Engine".into(),
-                ),
-                (
-                    if st.is_indexing {
-                        "Scanning".into()
-                    } else {
-                        "Ready".into()
-                    },
-                    "Status".into(),
-                ),
-            ];
+            snap.stats = vec![(
+                format_count_compact(st.file_count),
+                if st.is_indexing {
+                    "Files indexed so far".into()
+                } else {
+                    "Files indexed".into()
+                },
+            )];
             snap.chips_title = "Quick actions".into();
             snap.chips
                 .push(PreviewChip::action("Open Search Files", "run"));
             snap.chips.push(PreviewChip::new(
-                "Prefix shortcut: f <query>",
+                "Search with f <query>",
                 ChipAction::Query("f "),
             ));
         }
@@ -262,12 +256,21 @@ fn build_command_inspector(
                 ChipAction::Snap("wm:next_desktop"),
             ));
         }
+        "mode:plugins" => {
+            let on = crate::plugins::enabled_set(settings).len();
+            snap.meta
+                .push(PreviewMetaRow::new("Turned on", on.to_string()));
+            snap.meta.push(PreviewMetaRow::new("Try", "emoji fire"));
+            snap.chips_title = "Quick actions".into();
+            snap.chips
+                .push(PreviewChip::action("Browse Plugins", "run"));
+        }
         "mode:kill_process" => {
             snap.chips_title = "Quick actions".into();
             snap.chips
                 .push(PreviewChip::action("Open Running Processes", "run"));
             snap.chips.push(PreviewChip::new(
-                "Prefix shortcut: kill <name>",
+                "Search with kill <name>",
                 ChipAction::Query("kill "),
             ));
         }
@@ -318,6 +321,49 @@ fn build_utility_inspector(item: &ResultItem) -> InspectorSnapshot {
     }
 
     build_generic_inspector(item)
+}
+
+fn build_plugin_inspector(item: &ResultItem) -> InspectorSnapshot {
+    const MAX_HERO_CHARS: usize = 160;
+    if item.badge == "Color" {
+        return build_utility_inspector(item);
+    }
+    let mut snap = InspectorSnapshot {
+        subtitle: item.badge.clone(),
+        text: String::new(),
+        ..build_generic_inspector(item)
+    };
+    let text = match &item.preview {
+        PreviewContent::Rich {
+            text,
+            is_code,
+            meta,
+            ..
+        } => {
+            snap.is_code = *is_code;
+            snap.meta = meta.clone();
+            text
+        }
+        PreviewContent::Pixels { image, text, meta } => {
+            snap.image = Some(Arc::clone(image));
+            snap.meta = meta.clone();
+            text
+        }
+        _ => &item.subtitle,
+    };
+    snap.text = text.clone();
+    let is_answer = item
+        .actions
+        .first()
+        .is_some_and(|a| matches!(a.id.as_str(), "copy" | "copy_secret"));
+    snap.copyable = is_answer && !snap.text.is_empty();
+    // Emoji and symbols are pasted, not copied, but are just as much the answer.
+    let is_glyph = item.actions.first().is_some_and(|a| a.id == "use");
+    snap.is_hero_text = (snap.copyable || is_glyph)
+        && !snap.is_code
+        && snap.image.is_none()
+        && snap.text.chars().count() <= MAX_HERO_CHARS;
+    snap
 }
 
 fn build_quicklink_snippet_inspector(item: &ResultItem) -> InspectorSnapshot {

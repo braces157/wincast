@@ -55,6 +55,7 @@ pub fn apply_settings_to_runtime(
         p.disabled_providers = disabled_set;
         p.favorites = settings.favorites.clone();
         p.aliases = settings.aliases.clone();
+        p.plugins = crate::plugins::enabled_set(settings);
     });
 
     {

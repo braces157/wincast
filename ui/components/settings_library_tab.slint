@@ -47,12 +47,10 @@ component LibBtn inherits Rectangle {
     width: max(58px, bt.preferred-width + 18px);
     border-radius: Theme.radius_pill;
     background: root.destructive
-        ? (bta.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        ? (bta.has-hover ? Theme.destructive_selected_bg : Theme.keycap_bg)
         : root.primary
         ? Theme.btn_primary_bg
-        : (bta.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
-    border-width: root.primary ? 0px : 1px;
-    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+        : (bta.has-hover ? Theme.row_pressed_bg : Theme.keycap_bg);
 
     bt := Text {
         width: 100%;
@@ -101,7 +99,7 @@ export component SettingsLibraryTab inherits VerticalLayout {
     }
 
     Text {
-        text: "Quicklinks (type keyword + query in Root Search)";
+        text: "Quicklinks";
         font-family: Theme.font_sans;
         font-size: 11.5px;
         font-weight: 600;
@@ -174,14 +172,12 @@ export component SettingsLibraryTab inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                     border-radius: Theme.radius_keycap;
                     background: Theme.keycap_bg;
-                    border-width: 1px;
-                    border-color: Theme.keycap_border;
 
                     qk_t := Text {
                         width: 100%;
                         height: 100%;
                         text: ql.keyword;
-                        font-family: Theme.font_mono;
+                        font-family: Theme.font_sans;
                         font-size: 10.5px;
                         color: Theme.text_primary;
                         horizontal-alignment: center;
@@ -205,7 +201,7 @@ export component SettingsLibraryTab inherits VerticalLayout {
                     }
                     Text {
                         text: ql.template;
-                        font-family: Theme.font_mono;
+                        font-family: Theme.font_sans;
                         font-size: 10.5px;
                         color: Theme.text_muted;
                         overflow: elide;
@@ -320,14 +316,12 @@ export component SettingsLibraryTab inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                     border-radius: Theme.radius_keycap;
                     background: Theme.keycap_bg;
-                    border-width: 1px;
-                    border-color: Theme.keycap_border;
 
                     sk_t := Text {
                         width: 100%;
                         height: 100%;
                         text: sn.keyword;
-                        font-family: Theme.font_mono;
+                        font-family: Theme.font_sans;
                         font-size: 10.5px;
                         color: Theme.text_primary;
                         horizontal-alignment: center;

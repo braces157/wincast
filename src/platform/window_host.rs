@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -307,7 +307,7 @@ impl WindowHost {
             false
         };
         if changed && self.is_visible() && self.is_logical_open() {
-            self.apply_current_size_on_current_monitor();
+            self.place_on_current_monitor();
         }
     }
 
@@ -402,10 +402,7 @@ impl WindowHost {
 
         let hmon = select_target_monitor(self.monitor_target(), fg, has_real_fg);
         self.active_monitor.store(hmon.0 as isize, Ordering::SeqCst);
-        let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
-        self.current_dpi.store(dpi, Ordering::SeqCst);
-        let (logical_w, logical_h, anchor_h) = self.launcher_geometry();
-        let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
+        let (x, y, w, h) = self.rect_on(hmon);
 
         self.visibility.begin_show(fg_raw == hwnd_raw);
         let needs_cloak = !self.is_visible() || self.visibility.cloaked.load(Ordering::SeqCst);
@@ -414,8 +411,7 @@ impl WindowHost {
             set_window_cloaked(hwnd_raw, true);
         }
         unsafe {
-            let cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            if cur_mon != hmon {
+            if monitor_of(hwnd) != hmon {
                 // Move across monitors first so WM_DPICHANGED settles before final placement.
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
             }
@@ -461,21 +457,29 @@ impl WindowHost {
         }
     }
 
-    fn apply_current_size_on_current_monitor(&self) {
+    pub fn place_on_current_monitor(&self) {
         let hwnd_raw = self.launcher_hwnd();
         if hwnd_raw == 0 {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut c_void);
-        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
-        self.current_dpi.store(dpi, Ordering::SeqCst);
-        let (logical_w, logical_h, anchor_h) = self.launcher_geometry();
-        let (x, y, w, h) = compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h);
+        let (x, y, w, h) = self.rect_on(monitor_of(hwnd));
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+
+    /// Where the launcher belongs on this monitor, in pixels.
+    fn rect_on(&self, hmon: HMONITOR) -> (i32, i32, i32, i32) {
+        let (work_area, dpi) = monitor_work_area_and_dpi(hmon);
+        self.current_dpi.store(dpi, Ordering::SeqCst);
+        let (logical_w, logical_h, anchor_h) = self.launcher_geometry();
+        compute_anchored_rect(work_area, dpi, logical_w, logical_h, anchor_h)
+    }
+}
+
+fn monitor_of(hwnd: HWND) -> HMONITOR {
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
 }
 
 pub fn configure_window(hwnd: isize, dark_mode: bool) {
@@ -511,10 +515,24 @@ pub fn configure_window(hwnd: isize, dark_mode: bool) {
     set_window_cloaked(hwnd, true);
     set_backdrop_mode(hwnd, BackdropMode::Acrylic);
     set_dark_mode(hwnd, dark_mode);
+    apply_tool_window_style(hwnd);
+}
 
+/// Keeps the launcher out of the taskbar and Alt-Tab. winit rewrites both style words
+/// whenever its own visibility flag changes, so this must follow every Slint show or hide.
+pub fn apply_tool_window_style(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd_win = HWND(hwnd as *mut c_void);
+    // SAFETY: Both calls only read or write style bits of our own window and tolerate a
+    // stale handle by failing.
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE);
-        let updated = (ex_style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+        let updated = tool_window_ex_style(ex_style);
+        if updated == ex_style {
+            return;
+        }
         SetWindowLongPtrW(hwnd_win, GWL_EXSTYLE, updated);
         let _ = SetWindowPos(
             hwnd_win,
@@ -526,6 +544,10 @@ pub fn configure_window(hwnd: isize, dark_mode: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+}
+
+fn tool_window_ex_style(ex_style: isize) -> isize {
+    (ex_style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize)
 }
 
 pub fn set_window_cloaked(hwnd: isize, cloaked: bool) {
@@ -625,14 +647,25 @@ pub fn compute_anchored_rect(
     logical_h: i32,
     anchor_logical_h: i32,
 ) -> (i32, i32, i32, i32) {
+    const MARGIN: f64 = 16.0;
     let (left, top, right, bottom) = work_area;
     let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
-    let w = (logical_w as f64 * scale).round() as i32;
-    let h = (logical_h as f64 * scale).round() as i32;
-    let anchor_h = (anchor_logical_h.max(logical_h) as f64 * scale).round() as i32;
-
     let work_w = (right - left).max(0);
     let work_h = (bottom - top).max(0);
+
+    // A portrait monitor can be narrower than the launcher.
+    let margins = (2.0 * MARGIN * scale).round() as i32;
+    let fit = |logical: i32, room: i32| {
+        let wanted = (logical as f64 * scale).round() as i32;
+        if wanted <= room {
+            wanted
+        } else {
+            (room - margins).max(1)
+        }
+    };
+    let w = fit(logical_w, work_w);
+    let h = fit(logical_h, work_h);
+    let anchor_h = fit(anchor_logical_h.max(logical_h), work_h);
 
     let mut x = left + (work_w - w) / 2;
     let mut y = top + (work_h - anchor_h) / 2;
@@ -649,11 +682,7 @@ pub fn compute_anchored_rect(
     (x, y, w, h)
 }
 
-fn select_target_monitor(
-    target: MonitorTarget,
-    fg: HWND,
-    has_real_fg: bool,
-) -> windows::Win32::Graphics::Gdi::HMONITOR {
+fn select_target_monitor(target: MonitorTarget, fg: HWND, has_real_fg: bool) -> HMONITOR {
     match target {
         MonitorTarget::Primary => unsafe {
             MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
@@ -675,9 +704,7 @@ fn select_target_monitor(
     }
 }
 
-fn monitor_work_area_and_dpi(
-    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
-) -> ((i32, i32, i32, i32), u32) {
+fn monitor_work_area_and_dpi(hmon: HMONITOR) -> ((i32, i32, i32, i32), u32) {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -845,6 +872,18 @@ mod tests {
     }
 
     #[test]
+    fn launcher_shrinks_to_a_monitor_that_is_too_small() {
+        // A portrait screen at 125 % with the taskbar on its side.
+        let work = (-1022, 10, -10, 1910);
+        let (x, y, w, h) = compute_centered_rect(work, 120, LauncherSize::Default);
+        assert_eq!((w, h), (1012 - 40, 725));
+        assert_eq!((x, y), (-1022 + 20, 10 + (1900 - 725) / 2));
+
+        let low = compute_centered_rect((0, 0, 1366, 720), 120, LauncherSize::Default);
+        assert_eq!(low, (108, 20, 1150, 680));
+    }
+
+    #[test]
     fn hiding_clears_focus_and_pending_uncloak() {
         let host = WindowHost::new(0);
         host.visibility.begin_show(true);
@@ -890,6 +929,16 @@ mod tests {
         host.set_launcher_geometry(720, 56, 580);
         assert_eq!(host.launcher_geometry(), (720, 56, 580));
         assert_eq!(host.launcher_size(), (720, 56));
+    }
+
+    #[test]
+    fn tool_window_style_replaces_the_taskbar_style_winit_restores() {
+        let app = WS_EX_APPWINDOW.0 as isize;
+        let tool = WS_EX_TOOLWINDOW.0 as isize;
+        let accept_files = 0x10;
+        let restyled = tool_window_ex_style(app | accept_files);
+        assert_eq!(restyled, tool | accept_files);
+        assert_eq!(tool_window_ex_style(restyled), restyled);
     }
 
     #[test]

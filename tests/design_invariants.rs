@@ -391,6 +391,55 @@ fn brand_master_svgs_pass_flat_vector_and_palette_audit() {
     }
 }
 
+/// Symbols are outlines in one color, and none is left behind when its last user goes away.
+#[test]
+fn symbols_are_plain_outlines_and_all_in_use() {
+    let root = repo_root();
+    let read = |path: &Path| fs::read_to_string(path).expect("read source file");
+    let table_path = root.join("src/ui_bridge/symbols.rs");
+    let table = read(&table_path);
+
+    let mut sources = Vec::new();
+    collect_files(&root.join("src"), "rs", &mut sources);
+    collect_files(&root.join("ui"), "slint", &mut sources);
+    let code: String = sources
+        .iter()
+        .filter(|path| **path != table_path)
+        .map(|path| read(path))
+        .collect();
+
+    let mut icons = Vec::new();
+    collect_files(&root.join("assets/icons"), "svg", &mut icons);
+    assert!(icons.len() > 150, "expected the symbols under assets/icons");
+    for icon in icons {
+        let svg = read(&icon);
+        let tags: BTreeSet<&str> = svg
+            .split('<')
+            .skip(1)
+            .filter_map(|tag| tag.split([' ', '>', '/']).find(|name| !name.is_empty()))
+            .collect();
+        assert_eq!(tags, BTreeSet::from(["path", "svg"]), "{}", icon.display());
+
+        let library = icon.parent().and_then(Path::file_name).unwrap();
+        let file = Path::new(library).join(icon.file_stem().unwrap());
+        let file = file.to_string_lossy().replace('\\', "/");
+        assert!(
+            table.contains(&format!("\"{file}\"")) || code.contains(&format!("icons/{file}.svg\"")),
+            "assets/icons/{file}.svg is not used"
+        );
+    }
+
+    let rows = table.lines().filter(|line| {
+        line.starts_with("    \"") && (line.contains("\"fluent/") || line.contains("\"phosphor/"))
+    });
+    for name in rows.map(|row| row.split('"').nth(1).unwrap()) {
+        assert!(
+            code.contains(&format!("\"{name}\"")),
+            "the symbol {name} is not used"
+        );
+    }
+}
+
 #[test]
 fn brand_windows_and_web_assets_exist() {
     let root = repo_root();

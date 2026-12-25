@@ -1,5 +1,5 @@
 import { Theme, UiResultItem } from "../theme.slint";
-import { BrandMark, IconBadge } from "icon_badge.slint";
+import { BrandMark, FavoriteIcon, IconBadge } from "icon_badge.slint";
 
 component FilterPill inherits Rectangle {
     in property <string> label: "";
@@ -12,8 +12,6 @@ component FilterPill inherits Rectangle {
     background: root.active
         ? Theme.row_selected_bg
         : (p_touch.has-hover ? Theme.row_hover_bg : transparent);
-    border-width: 1px;
-    border-color: root.active ? Theme.divider : transparent;
 
     pill_txt := Text {
         width: 100%;
@@ -21,7 +19,7 @@ component FilterPill inherits Rectangle {
         text: root.label;
         font-family: Theme.font_sans;
         font-size: 11.5px;
-        font-weight: root.active ? 600 : 500;
+        font-weight: 500;
         color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -40,6 +38,9 @@ export component ResultList inherits Rectangle {
     in property <string> mode_label: "";
     in property <string> query: "";
     in property <int> clipboard_filter: 0;
+
+    // Section headings already name the kind of each row here.
+    private property <bool> is_home: root.mode_label == "" && root.query == "";
 
     callback select_index(int);
     callback activate_selected();
@@ -263,18 +264,7 @@ export component ResultList inherits Rectangle {
                     height: sel_item.is_calculator ? (Theme.calc_row_height - 6px) : (Theme.row_height - 2px);
                     border-radius: Theme.radius_row;
                     background: Theme.row_selected_bg;
-                    border-width: 1px;
-                    border-color: Theme.row_selected_border;
-                    clip: true;
 
-                    // Delicate top glass edge sheen in dark mode
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: 1px;
-                        background: Theme.dark_mode ? rgba(255, 255, 255, 0.09) : transparent;
-                    }
                 }
 
                 // Result rows layer
@@ -286,11 +276,24 @@ export component ResultList inherits Rectangle {
                         && item.provider_id != "system_commands"
                         && item.provider_id != "window_commands"
                         && root.mode_label != "Clipboard";
-                    property <bool> is_selected: idx == root.selected_index;
                     property <length> row_y: root.calc_item_top(idx);
                     property <length> row_h: sec_h + body_h;
-                    property <bool> in_viewport: !(row_y + row_h < -list.content-y - 120px
+
+                    // Slint repaints everything that reads a value which might have changed. These
+                    // two might change in every row with each step of the selection or of the
+                    // results, so rows read copies that are written only when they really do.
+                    property <bool> selected_now: idx == root.selected_index;
+                    property <bool> near_now: !(row_y + row_h < -list.content-y - 120px
                         || row_y > -list.content-y + list.height + 120px);
+                    property <bool> is_selected;
+                    property <bool> in_viewport;
+
+                    init => {
+                        self.is_selected = self.selected_now;
+                        self.in_viewport = self.near_now;
+                    }
+                    changed selected_now => { self.is_selected = self.selected_now; }
+                    changed near_now => { self.in_viewport = self.near_now; }
 
                     x: 0px;
                     y: row_y;
@@ -312,7 +315,7 @@ export component ResultList inherits Rectangle {
                             text: item.section;
                             font-family: Theme.font_sans;
                             font-size: 11px;
-                            font-weight: 600;
+                            font-weight: 500;
                             color: Theme.text_muted;
                             overflow: elide;
                         }
@@ -327,8 +330,6 @@ export component ResultList inherits Rectangle {
                         background: is_selected
                             ? transparent
                             : (calc_touch.has-hover ? Theme.row_hover_bg : Theme.calc_card_bg);
-                        border-width: is_selected ? 0px : 1px;
-                        border-color: Theme.calc_card_border;
 
                         HorizontalLayout {
                             padding-left: 14px;
@@ -351,33 +352,18 @@ export component ResultList inherits Rectangle {
 
                                 Text {
                                     text: item.subtitle;
-                                    font-family: Theme.font_mono;
-                                    font-size: Theme.font_body;
+                                    font-family: Theme.font_sans;
+                                    font-size: 13.5px;
                                     color: Theme.text_secondary;
                                     overflow: elide;
                                 }
 
-                                Text {
-                                    text: "Enter to copy";
-                                    font-family: Theme.font_sans;
-                                    font-size: 10.5px;
-                                    color: Theme.text_muted;
-                                    overflow: elide;
-                                }
-                            }
-
-                            Text {
-                                text: "→";
-                                font-family: Theme.font_sans;
-                                font-size: 14px;
-                                color: Theme.text_muted;
-                                vertical-alignment: center;
                             }
 
                             Text {
                                 max-width: parent.width * 0.46;
                                 text: item.title;
-                                font-family: Theme.font_mono;
+                                font-family: Theme.font_sans;
                                 font-size: Theme.font_calc;
                                 font-weight: 600;
                                 color: Theme.text_selected_primary;
@@ -390,7 +376,7 @@ export component ResultList inherits Rectangle {
                         calc_touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
-                                if (is_selected) {
+                                if (selected_now) {
                                     root.activate_selected();
                                 } else {
                                     root.selected_index = idx;
@@ -441,7 +427,7 @@ export component ResultList inherits Rectangle {
                                     text: item.title;
                                     font-family: Theme.font_sans;
                                     font-size: Theme.font_title;
-                                    font-weight: is_selected ? 600 : 500;
+                                    font-weight: 500;
                                     color: is_selected ? Theme.text_selected_primary : Theme.text_primary;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -452,28 +438,23 @@ export component ResultList inherits Rectangle {
                                     height: 18px;
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 5px;
-                                    background: Theme.surface_pill;
-                                    border-width: 1px;
-                                    border-color: Theme.divider;
+                                    background: Theme.keycap_bg;
 
                                     alias_txt := Text {
                                         width: 100%;
                                         height: 100%;
                                         text: item.alias;
-                                        font-family: Theme.font_mono;
-                                        font-size: 10px;
-                                        font-weight: 500;
+                                        font-family: Theme.font_sans;
+                                        font-size: 11px;
                                         color: Theme.text_secondary;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
                                 }
 
-                                if item.is_favorite: Text {
-                                    text: "★";
-                                    font-size: 10.5px;
-                                    color: Theme.star_gold;
-                                    vertical-alignment: center;
+                                if item.is_favorite && !root.is_home: FavoriteIcon {
+                                    y: (parent.height - self.height) / 2;
+                                    tint: Theme.text_muted;
                                 }
 
                                 if show_sub: Text {
@@ -488,7 +469,7 @@ export component ResultList inherits Rectangle {
                                 }
                             }
 
-                            if item.badge != "": Text {
+                            if item.badge != "" && !root.is_home: Text {
                                 max-width: 82px;
                                 text: item.badge;
                                 font-family: Theme.font_sans;
@@ -504,7 +485,7 @@ export component ResultList inherits Rectangle {
                         row_touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
-                                if (is_selected) {
+                                if (selected_now) {
                                     root.activate_selected();
                                 } else {
                                     root.selected_index = idx;

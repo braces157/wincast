@@ -1,6 +1,6 @@
 import {
     Theme, UiSettingsState, UiFavoriteItem, UiGlobalHotkeyItem,
-    UiAliasItem, UiQuicklinkItem, UiSnippetItem,
+    UiAliasItem, UiQuicklinkItem, UiSnippetItem, UiPluginRow,
 } from "../theme.slint";
 import { BackArrowIcon } from "icon_badge.slint";
 import { SettingsSidebar } from "settings_sidebar.slint";
@@ -12,6 +12,7 @@ import { SettingsLibraryTab } from "settings_library_tab.slint";
 import { SettingsSearchTab } from "settings_search_tab.slint";
 import { SettingsAiTab } from "settings_ai_tab.slint";
 import { SettingsAboutTab } from "settings_about_tab.slint";
+import { SettingsPluginsTab } from "settings_plugins_tab.slint";
 
 export component SettingsView inherits Rectangle {
     in-out property <int> active_tab: 0;
@@ -30,6 +31,11 @@ export component SettingsView inherits Rectangle {
     in property <string> clipboard_excluded_apps: "";
     in-out property <int> clipboard_retention_days: 30;
     in-out property <int> clipboard_max_image_mb: 250;
+    in property <[UiPluginRow]> plugins;
+    in property <bool> plugins_enabled: true;
+    in property <string> plugins_summary: "";
+    in-out property <int> plugin_group: 0;
+    in-out property <string> plugin_filter: "";
     in property <int> sync_token: 0;
     in property <int> scroll_seq: 0;
     in property <length> scroll_delta: 0px;
@@ -69,6 +75,11 @@ export component SettingsView inherits Rectangle {
     callback open_data_folder();
     callback clear_clipboard();
     callback reset_frecency();
+    callback plugin_toggled(string, bool);
+    callback plugins_master_toggled(bool);
+    callback plugins_set_shown(bool);
+    callback plugins_filter_changed();
+    callback plugin_try(string);
 
     changed active_tab => {
         pane_scroll.content-y = 0px;
@@ -128,9 +139,7 @@ export component SettingsView inherits Rectangle {
                     border-radius: Theme.radius_pill;
                     background: back_touch.pressed
                         ? Theme.row_pressed_bg
-                        : (back_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
-                    border-width: 1px;
-                    border-color: Theme.divider;
+                        : (back_touch.has-hover ? Theme.row_hover_bg : transparent);
                     animate background { duration: 90ms; easing: ease-out; }
 
                     BackArrowIcon {
@@ -284,6 +293,22 @@ export component SettingsView inherits Rectangle {
                                 clear_clipboard => { root.clear_clipboard(); }
                                 reset_frecency => { root.reset_frecency(); }
                             }
+
+                            if root.active_tab == 8: SettingsPluginsTab {
+                                plugins: root.plugins;
+                                all_enabled: root.plugins_enabled;
+                                summary: root.plugins_summary;
+                                group <=> root.plugin_group;
+                                filter <=> root.plugin_filter;
+                                toggled(id, on) => { root.plugin_toggled(id, on); }
+                                master_toggled(on) => { root.plugins_master_toggled(on); }
+                                set_shown(on) => { root.plugins_set_shown(on); }
+                                list_changed => {
+                                    pane_scroll.content-y = 0px;
+                                    root.plugins_filter_changed();
+                                }
+                                try_example(example) => { root.plugin_try(example); }
+                            }
                         }
                     }
 
@@ -325,71 +350,6 @@ export component SettingsView inherits Rectangle {
                             }
                         }
                     }
-                }
-            }
-        }
-
-        Rectangle {
-            height: 34px;
-            background: Theme.surface_subtle;
-
-            Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: 1px;
-                background: Theme.divider;
-            }
-
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 8px;
-                alignment: stretch;
-
-                HorizontalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 6px;
-                    alignment: start;
-
-                    Rectangle {
-                        width: 28px;
-                        height: 18px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: Theme.radius_keycap;
-                        background: Theme.keycap_bg;
-                        border-width: 1px;
-                        border-color: Theme.keycap_border;
-
-                        Text {
-                            width: 100%;
-                            height: 100%;
-                            text: "Esc";
-                            font-family: Theme.font_mono;
-                            font-size: 9.5px;
-                            color: Theme.text_secondary;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    Text {
-                        text: "Back to Launcher";
-                        font-family: Theme.font_sans;
-                        font-size: 11.5px;
-                        color: Theme.text_muted;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Text {
-                    horizontal-stretch: 0;
-                    text: root.state.kb_open_settings + " to toggle";
-                    font-family: Theme.font_mono;
-                    font-size: 10.5px;
-                    color: Theme.text_muted;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
                 }
             }
         }

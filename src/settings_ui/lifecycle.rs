@@ -27,6 +27,8 @@ pub fn open_settings_view(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     win.set_settings_clipboard_retention_days(retention_days);
     win.set_settings_clipboard_max_image_mb(max_image_mb);
     refresh_settings_lists(rt, win);
+    win.set_settings_plugin_filter(SharedString::new());
+    super::plugins::refresh_plugin_list(rt, win);
     win.set_settings_open(true);
     crate::app_state::sync_window_geometry_for_window(rt, win);
     win.invoke_sync_settings_drafts();
@@ -77,6 +79,7 @@ pub fn close_settings_view(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     win.set_pending_alias_item_id(SharedString::new());
     win.set_pending_alias_title(SharedString::new());
     win.set_settings_open(false);
+    win.set_settings_plugins(slint::ModelRc::default());
     crate::app_state::sync_window_geometry_for_window(rt, win);
     rt.host.set_pause_blur_hide(false);
     // Image completions are ignored while Settings covers the inspector.

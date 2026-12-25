@@ -2,6 +2,7 @@ mod general;
 mod hotkeys_library;
 mod lifecycle;
 mod lists;
+mod plugins;
 mod projection;
 mod runtime_apply;
 mod search_ai;
@@ -19,6 +20,7 @@ pub use lifecycle::{
     start_assign_hotkey_for_item, start_set_alias_for_item,
 };
 pub use lists::{refresh_settings_lists, resolve_item_title_and_kind};
+pub(crate) use plugins::toggle_plugin;
 pub use projection::{
     ai_config_from_settings, build_ui_settings_state, default_model_and_endpoint_for_provider,
     provider_index_from_str, provider_str_from_index,
@@ -35,4 +37,5 @@ pub fn wire_settings_callbacks(
     general::wire(app, rt, ui);
     search_ai::wire(app, rt, ui);
     hotkeys_library::wire(app, rt, ui);
+    plugins::wire(app, rt, ui);
 }

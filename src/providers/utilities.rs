@@ -57,10 +57,10 @@ impl UtilitiesProvider {
         keywords: &[&str],
     ) -> ResultItem {
         let (badge, icon) = match kind {
-            CopyKind::Color => ("Color", "theme"),
-            CopyKind::Password => ("Utility", "lock"),
-            CopyKind::Uuid => ("Utility", "snippets"),
-            CopyKind::Timestamp => ("Utility", "calculator"),
+            CopyKind::Color => ("Color", "color"),
+            CopyKind::Password => ("Utility", "password"),
+            CopyKind::Uuid => ("Utility", "id"),
+            CopyKind::Timestamp => ("Utility", "clock"),
         };
         let id = match kind {
             CopyKind::Password => self.remember_password(&title),
@@ -111,7 +111,7 @@ impl Provider for UtilitiesProvider {
                 title: format!("Open {url}"),
                 subtitle: "Open URL directly in default browser".into(),
                 badge: "URL".into(),
-                icon: IconSource::Symbol("quicklinks".into()),
+                icon: IconSource::Symbol("url".into()),
                 score: 18_000,
                 preview: PreviewContent::None,
                 actions: vec![

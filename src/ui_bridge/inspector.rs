@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use slint::{Color, ComponentHandle, Image, ModelRc, SharedString, VecModel, Weak};
+use slint::{Color, ComponentHandle, Image, ModelRc, SharedString, Weak};
 
-use super::start_ai_canvas_stream;
+use super::{model_of, start_ai_canvas_stream};
 use crate::app_state::{
     SharedRuntime, UiState, effective_scale_factor, enter_mode, execute_selected_action,
     handle_outcome, handle_query_changed, physical_icon_px, rgba_to_image, rgba_to_image_sized,
@@ -18,7 +18,7 @@ use crate::providers::window_commands::execute_snap_by_id;
 use crate::{AppWindow, UiMetaRow, UiPreviewChip, UiStatItem};
 
 pub fn resolve_row_swatch(item: &ResultItem) -> (Color, bool) {
-    if item.provider_id == "utilities"
+    if matches!(item.provider_id, "utilities" | crate::plugins::PROVIDER_ID)
         && item.badge == "Color"
         && let Some((r, g, b)) = parse_color(&item.title)
     {
@@ -120,7 +120,9 @@ pub fn apply_inspector_snapshot(
     let preview_gen = rt.icons.next_preview_gen();
     let dpr = effective_scale_factor(rt, win);
     let preview_img_px = physical_icon_px(380.0, dpr);
-    let (img, has_img, img_meta, async_loading) = if let Some(ref path) = snap.image_path {
+    let (img, has_img, img_meta, async_loading) = if let Some(ref image) = snap.image {
+        (rgba_to_image(image), true, None, false)
+    } else if let Some(ref path) = snap.image_path {
         if let Some(hit) = rt.icons.get_cached_png_preview(path, preview_img_px) {
             (rgba_to_image(&hit.icon), true, Some(hit.meta_text), false)
         } else {
@@ -186,11 +188,11 @@ pub fn apply_inspector_snapshot(
             label: SharedString::from(l.as_str()),
         })
         .collect();
-    win.set_preview_stats(ModelRc::new(VecModel::from(stats)));
+    win.set_preview_stats(model_of(win.get_preview_stats(), stats));
 
     win.set_preview_chips_title(SharedString::from(snap.chips_title.as_str()));
     let chips: Vec<_> = snap.chips.iter().map(UiPreviewChip::from).collect();
-    win.set_preview_chips(ModelRc::new(VecModel::from(chips)));
+    win.set_preview_chips(model_of(win.get_preview_chips(), chips));
 
     let meta_rows: Vec<UiMetaRow> = snap
         .meta
@@ -200,7 +202,7 @@ pub fn apply_inspector_snapshot(
             value: SharedString::from(m.value.as_str()),
         })
         .collect();
-    win.set_preview_meta(ModelRc::new(VecModel::from(meta_rows)));
+    win.set_preview_meta(model_of(win.get_preview_meta(), meta_rows));
 }
 
 pub fn handle_clipboard_filter_selected(
@@ -272,10 +274,10 @@ fn resolve_static_icon(
     match src {
         IconSource::None => (Image::default(), false, SharedString::new()),
         IconSource::Symbol(sym) => (Image::default(), false, SharedString::from(sym.as_str())),
-        IconSource::ShellPath(p) => rt.icons.get_cached_arc(p).map_or_else(
+        IconSource::ShellPath(p) => rt.icons.get_cached(p).map_or_else(
             || {
                 let fallback = if item_id.starts_with("file:") {
-                    "files"
+                    "file"
                 } else {
                     "open_window"
                 };

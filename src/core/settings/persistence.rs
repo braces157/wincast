@@ -109,6 +109,8 @@ impl AppSettings {
         }
         field!(favorites);
         field!(aliases);
+        field!(plugins_enabled);
+        field!(plugins);
         settings
     }
 }

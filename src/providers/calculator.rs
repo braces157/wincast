@@ -13,7 +13,9 @@ use crate::core::types::{
 };
 use crate::providers::Provider;
 
-const EVAL_DEADLINE: Duration = Duration::from_millis(15);
+/// Unoptimized builds need several times longer for the same expression.
+const EVAL_DEADLINE: Duration =
+    Duration::from_millis(if cfg!(debug_assertions) { 150 } else { 15 });
 const CURRENCY_TTL_SECS: i64 = 86_400;
 const CURRENCY_CACHE_TTL: Duration = Duration::from_secs(60);
 const CURRENCY_RETRY_BACKOFF: Duration = Duration::from_secs(60);
@@ -455,7 +457,7 @@ mod tests {
     #[test]
     fn huge_exponent_aborts_under_25ms_without_panicking() {
         let start = Instant::now();
-        let out = evaluate_math_bounded("999999^999999", EVAL_DEADLINE);
+        let out = evaluate_math_bounded("999999^999999", Duration::from_millis(15));
         let elapsed = start.elapsed();
         assert!(
             out.is_none(),

@@ -1,8 +1,9 @@
 import {
     Theme, UiResultItem, UiDockItem, UiStatItem, UiPreviewChip, UiAiBlock, UiActionItem,
     UiMetaRow, UiSettingsState, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem,
-    UiSnippetItem,
+    UiSnippetItem, UiPluginRow,
 } from "theme.slint";
+import { Glyph, Symbols } from "components/icon_badge.slint";
 import { SearchBar } from "components/search_bar.slint";
 import { FavoritesDock } from "components/favorites_dock.slint";
 import { ResultList } from "components/result_list.slint";
@@ -15,14 +16,15 @@ import { SettingsView } from "components/settings_view.slint";
 export {
     UiResultItem, UiDockItem, UiStatItem, UiPreviewChip, UiAiBlock, UiActionItem, UiMetaRow,
     UiSettingsState, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem, UiQuicklinkItem,
-    UiSnippetItem,
+    UiSnippetItem, UiPluginRow, Symbols,
 }
 
 export component AppWindow inherits Window {
     title: "Wincast";
     no-frame: true;
     always-on-top: true;
-    background: transparent;
+    // Here rather than on `shell`: Slint clears to this color, so it is not blended in separately.
+    background: Theme.surface_window;
     default-font-family: Theme.font_sans;
 
     in property <length> window_width: 920px;
@@ -42,6 +44,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is_open: false;
     in-out property <string> query;
     in property <string> mode_label: "";
+    in property <string> mode_icon: "";
     in property <string> breadcrumb_text: "";
     in property <string> folder_scope_label: "";
     in property <string> placeholder_text: "Search apps, files, commands, or math…";
@@ -98,6 +101,8 @@ export component AppWindow inherits Window {
 
     in property <string> primary_action_label: "Open";
     in property <string> toast_message: "";
+    // Separate from the text, which stays readable while the message fades out.
+    in property <bool> toast_visible: false;
     in property <bool> toast_is_warning: false;
     in property <string> empty_hint: "Type to search apps, calculate math, or press Ctrl+K for actions";
 
@@ -118,6 +123,11 @@ export component AppWindow inherits Window {
     in property <string> settings_clipboard_excluded_apps: "";
     in-out property <int> settings_clipboard_retention_days: 30;
     in-out property <int> settings_clipboard_max_image_mb: 250;
+    in property <[UiPluginRow]> settings_plugins;
+    in property <bool> settings_plugins_enabled: true;
+    in property <string> settings_plugins_summary: "";
+    in-out property <int> settings_plugin_group: 0;
+    in-out property <string> settings_plugin_filter: "";
 
     private property <bool> is_simple_collapsed: root.simple_mode
         && !root.settings_open
@@ -193,6 +203,11 @@ export component AppWindow inherits Window {
     callback settings_open_data_folder();
     callback settings_clear_clipboard();
     callback settings_reset_frecency();
+    callback settings_plugin_toggled(string, bool);
+    callback settings_plugins_master_toggled(bool);
+    callback settings_plugins_set_shown(bool);
+    callback settings_plugins_filter_changed();
+    callback settings_plugin_try(string);
 
     public function focus_input() {
         search_bar.focus_input();
@@ -200,6 +215,10 @@ export component AppWindow inherits Window {
 
     public function focus_and_select_all() {
         search_bar.focus_and_select_all();
+    }
+
+    public function focus_at_end() {
+        search_bar.focus_at_end();
     }
 
     public function sync_settings_drafts() {
@@ -494,7 +513,7 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             border-radius: 0px;
-            background: Theme.surface_window;
+            background: transparent;
             border-width: 0px;
             clip: true;
 
@@ -506,6 +525,7 @@ export component AppWindow inherits Window {
 
                 search_bar := SearchBar {
                     query <=> root.query;
+                    mode_icon: root.mode_icon;
                     active: root.is_open && !root.settings_open;
                     mode_label: root.mode_label;
                     folder_scope_label: root.folder_scope_label;
@@ -518,7 +538,7 @@ export component AppWindow inherits Window {
                         && root.settings_state.kb_reveal_in_explorer != "Tab";
                     show_file_filter: root.show_file_filter;
                     file_filter_label: root.file_filter_label;
-                    show_bottom_divider: !root.is_simple_collapsed;
+                    show_bottom_divider: !root.is_simple_collapsed && !root.show_dock_now;
                     show_settings_button: root.is_simple_collapsed;
                     settings_shortcut: root.settings_state.kb_open_settings;
                     query_changed(text) => { root.query_changed(text); }
@@ -675,6 +695,16 @@ export component AppWindow inherits Window {
                 open_data_folder => { root.settings_open_data_folder(); }
                 clear_clipboard => { root.settings_clear_clipboard(); }
                 reset_frecency => { root.settings_reset_frecency(); }
+                plugins: root.settings_plugins;
+                plugins_enabled: root.settings_plugins_enabled;
+                plugins_summary: root.settings_plugins_summary;
+                plugin_group <=> root.settings_plugin_group;
+                plugin_filter <=> root.settings_plugin_filter;
+                plugin_toggled(id, on) => { root.settings_plugin_toggled(id, on); }
+                plugins_master_toggled(on) => { root.settings_plugins_master_toggled(on); }
+                plugins_set_shown(on) => { root.settings_plugins_set_shown(on); }
+                plugins_filter_changed => { root.settings_plugins_filter_changed(); }
+                plugin_try(example) => { root.settings_plugin_try(example); }
             }
 
             action_panel := ActionPanel {
@@ -700,13 +730,13 @@ export component AppWindow inherits Window {
 
             Rectangle {
                 visible: self.opacity > 0.01;
-                opacity: root.toast_message != "" ? 1.0 : 0.0;
+                opacity: root.toast_visible ? 1.0 : 0.0;
                 height: 32px;
                 width: min(parent.width - 40px, toast_pill_row.preferred-width + 24px);
                 x: (parent.width - self.width) / 2;
                 y: root.is_simple_collapsed
                     ? (parent.height - self.height) / 2
-                    : parent.height - Theme.footer_bar_height - self.height - (root.toast_message != "" ? 12px : 2px);
+                    : parent.height - Theme.footer_bar_height - self.height - (root.toast_visible ? 12px : 2px);
                 border-radius: 16px;
                 background: root.toast_is_warning ? Theme.warning_bg : Theme.toast_bg;
                 border-width: 1px;
@@ -721,12 +751,17 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     alignment: center;
 
-                    Text {
-                        text: root.toast_is_warning ? "!" : "✓";
-                        font-size: 12px;
-                        font-weight: 700;
-                        color: root.toast_is_warning ? Theme.warning_text : Theme.status_green;
-                        vertical-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+
+                        Glyph {
+                            size: 12px;
+                            source: root.toast_is_warning
+                                ? @image-url("../assets/icons/fluent/important_12_filled.svg")
+                                : @image-url("../assets/icons/fluent/checkmark_12_filled.svg");
+                            tint: root.toast_is_warning ? Theme.warning_text : Theme.status_green;
+                        }
                     }
 
                     Text {
