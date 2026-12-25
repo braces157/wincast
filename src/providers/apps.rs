@@ -6,21 +6,23 @@ use std::time::Duration;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use anyhow::{Result, anyhow};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY};
+use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellLink,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2, IShellLinkW,
+    KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
     SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, Interface, PCWSTR};
+use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR};
 
 use crate::core::types::{
     ActionItem, ExecEnv, ExecOutcome, IconSource, PreviewContent, QueryContext, ResultItem,
@@ -33,6 +35,12 @@ use crate::providers::windows_open::visible_window_identities;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_START_MENU_DEPTH: usize = 16;
+
+/// `System.AppUserModel.HostEnvironment`, which the `windows` crate does not name.
+const PKEY_HOST_ENVIRONMENT: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 14,
+};
 
 #[derive(Debug, Clone)]
 pub enum AppLaunchTarget {
@@ -55,6 +63,7 @@ pub struct AppEntry {
     pub name: String,
     pub subtitle: String,
     pub target: AppLaunchTarget,
+    pub can_run_as_admin: bool,
     pub keywords: Vec<String>,
 }
 
@@ -184,7 +193,7 @@ impl Provider for AppsProvider {
         matches.sort_by_key(|b| std::cmp::Reverse(b.0));
         let mut results = Vec::with_capacity(matches.len().min(limit));
         for (score, entry) in matches.into_iter().take(limit) {
-            let (icon, actions) = entry_icon_and_actions(&entry.target);
+            let (icon, actions) = entry_icon_and_actions(entry);
             results.push(ResultItem {
                 id: entry.id.clone(),
                 provider_id: self.id(),
@@ -234,16 +243,20 @@ impl Provider for AppsProvider {
     }
 }
 
-fn entry_icon_and_actions(target: &AppLaunchTarget) -> (IconSource, Vec<ActionItem>) {
+fn entry_icon_and_actions(entry: &AppEntry) -> (IconSource, Vec<ActionItem>) {
     let mut actions = vec![ActionItem::new("open", "Open Application", "Enter")];
-    if matches!(target, AppLaunchTarget::FilePath(_)) {
-        actions.extend([
-            ActionItem::new("run_admin", "Run as Administrator", "Ctrl+Shift+Enter"),
-            ActionItem::new("reveal", "Reveal in Explorer", "Ctrl+E"),
-        ]);
+    if entry.can_run_as_admin {
+        actions.push(ActionItem::new(
+            "run_admin",
+            "Run as Administrator",
+            "Ctrl+Shift+Enter",
+        ));
+    }
+    if matches!(entry.target, AppLaunchTarget::FilePath(_)) {
+        actions.push(ActionItem::new("reveal", "Reveal in Explorer", "Ctrl+E"));
     }
     actions.push(ActionItem::new("copy_path", "Copy Path", "Ctrl+C"));
-    (IconSource::ShellPath(target.shell_path()), actions)
+    (IconSource::ShellPath(entry.target.shell_path()), actions)
 }
 
 fn scan_all_apps() -> Vec<AppEntry> {
@@ -255,11 +268,7 @@ fn scan_all_apps() -> Vec<AppEntry> {
             walk_start_menu(&root, &mut apps, &mut seen, 0);
         }
     }
-    for uwp in enumerate_apps_folder() {
-        if seen.insert(uwp.name.to_lowercase()) {
-            apps.push(uwp);
-        }
-    }
+    enumerate_apps_folder(&mut apps, &mut seen);
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
@@ -307,6 +316,7 @@ fn walk_start_menu(dir: &Path, out: &mut Vec<AppEntry>, seen: &mut HashSet<Strin
             name: name.to_string(),
             subtitle: String::new(),
             target: AppLaunchTarget::FilePath(path),
+            can_run_as_admin: true,
             keywords: vec![key],
         });
     }
@@ -331,8 +341,7 @@ fn is_skipped_shortcut(name: &str) -> bool {
     SKIP.iter().any(|needle| lower.contains(needle))
 }
 
-fn enumerate_apps_folder() -> Vec<AppEntry> {
-    let mut apps = Vec::new();
+fn enumerate_apps_folder(out: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
     let should_uninit = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let _: windows::core::Result<()> = (|| unsafe {
         let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
@@ -355,12 +364,17 @@ fn enumerate_apps_folder() -> Vec<AppEntry> {
                 let Some(aumid) = shell_display_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
                     continue;
                 };
-                apps.push(AppEntry {
+                let key = name.to_lowercase();
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                out.push(AppEntry {
                     id: format!("app:uwp:{}", blake3::hash(aumid.as_bytes()).to_hex()),
-                    keywords: vec![name.to_lowercase(), aumid.to_lowercase()],
+                    keywords: vec![key, aumid.to_lowercase()],
                     name,
                     subtitle: String::new(),
                     target: AppLaunchTarget::AppsFolderAumid(aumid),
+                    can_run_as_admin: shell_item_can_run_as_admin(&item),
                 });
             }
         }
@@ -369,14 +383,44 @@ fn enumerate_apps_folder() -> Vec<AppEntry> {
     if should_uninit {
         unsafe { CoUninitialize() };
     }
-    apps
 }
 
 unsafe fn shell_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
-    let pwstr = unsafe { item.GetDisplayName(sigdn) }.ok()?;
+    unsafe { take_shell_text(item.GetDisplayName(sigdn).ok()?) }
+}
+
+unsafe fn take_shell_text(pwstr: PWSTR) -> Option<String> {
     let text = unsafe { pwstr.to_string() }.ok();
     unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
     text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+unsafe fn shell_item_can_run_as_admin(item: &IShellItem) -> bool {
+    let Ok(item) = item.cast::<IShellItem2>() else {
+        return false;
+    };
+    let (host, link_target) = unsafe {
+        (
+            item.GetUInt32(&PKEY_HOST_ENVIRONMENT).unwrap_or_default(),
+            item.GetString(&PKEY_Link_TargetParsingPath)
+                .ok()
+                .and_then(|text| take_shell_text(text)),
+        )
+    };
+    can_run_as_admin(host, link_target.as_deref())
+}
+
+/// Follows what Windows offers in its own Start menu. `host` is 0 for classic programs, 1 for
+/// sandboxed Store apps such as Calculator, and 2 for packaged desktop programs such as Terminal.
+fn can_run_as_admin(host: u32, link_target: Option<&str>) -> bool {
+    match host {
+        // The app list also holds shortcuts to web pages, documents and folders.
+        0 => link_target
+            .and_then(|target| Path::new(target).extension()?.to_str())
+            .is_some_and(|ext| ["exe", "msc"].iter().any(|e| ext.eq_ignore_ascii_case(e))),
+        2 => true,
+        _ => false,
+    }
 }
 
 fn launch_target(
@@ -560,5 +604,59 @@ mod tests {
         assert!(!matches_executable(&exe, Some(r"C:\Tools\Editor.exe.old")));
         assert!(!matches_executable(&exe, None));
         assert!(executable_path(Path::new("Editor.url")).is_none());
+    }
+
+    #[test]
+    fn admin_rights_follow_what_windows_offers() {
+        // Packaged desktop programs such as Terminal, then sandboxed Store apps.
+        assert!(can_run_as_admin(2, None));
+        assert!(!can_run_as_admin(1, None));
+        assert!(!can_run_as_admin(3, None));
+
+        for target in [r"C:\Windows\system32\dfrgui.EXE", r"C:\Windows\secpol.msc"] {
+            assert!(can_run_as_admin(0, Some(target)), "{target}");
+        }
+        for target in [
+            "https://nodejs.org/",
+            "steam://rungameid/1449850",
+            r"C:\Tools\manual.pdf",
+            r"C:\xampp\htdocs",
+            "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}",
+        ] {
+            assert!(!can_run_as_admin(0, Some(target)), "{target}");
+        }
+        assert!(!can_run_as_admin(0, None));
+    }
+
+    #[test]
+    fn run_as_admin_is_offered_for_packaged_apps_that_allow_it() {
+        let ids = |target, can_run_as_admin| {
+            let entry = AppEntry {
+                id: "app:test".into(),
+                name: "Test".into(),
+                subtitle: String::new(),
+                target,
+                can_run_as_admin,
+                keywords: vec![],
+            };
+            let (_, actions) = entry_icon_and_actions(&entry);
+            actions.into_iter().map(|a| a.id).collect::<Vec<_>>()
+        };
+        let packaged = |id: &str| AppLaunchTarget::AppsFolderAumid(id.into());
+        assert_eq!(
+            ids(packaged("Terminal!App"), true),
+            ["open", "run_admin", "copy_path"]
+        );
+        assert_eq!(
+            ids(packaged("Calculator!App"), false),
+            ["open", "copy_path"]
+        );
+        assert_eq!(
+            ids(
+                AppLaunchTarget::FilePath(r"C:\Tools\Editor.lnk".into()),
+                true
+            ),
+            ["open", "run_admin", "reveal", "copy_path"]
+        );
     }
 }

@@ -43,6 +43,7 @@ fn app(id: &str) -> AppEntry {
         name: "Example App".into(),
         subtitle: String::new(),
         target: AppLaunchTarget::AppsFolderAumid("Store!Example".into()),
+        can_run_as_admin: false,
         keywords: vec![],
     }
 }
