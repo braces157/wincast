@@ -1,5 +1,9 @@
 //! Windows settings pages, control panels and admin tools as searchable entries.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
 use super::provider::words_match;
 use super::{Ask, Row};
 
@@ -25,7 +29,32 @@ fn pages() -> impl Iterator<Item = Page> {
     })
 }
 
-fn row(page: &Page) -> Row {
+// Probe once, on the first matching tool, rather than hitting disk on every keystroke.
+static TOOLS: LazyLock<HashMap<&'static str, String>> = LazyLock::new(|| {
+    let windows =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let dirs = [windows.join("System32"), windows];
+    pages()
+        .filter(|page| !page.target.contains(':'))
+        .filter_map(|page| {
+            let path = dirs
+                .iter()
+                .map(|dir| dir.join(page.target))
+                .find(|path| path.is_file())?;
+            Some((page.target, path.to_str()?.to_owned()))
+        })
+        .collect()
+});
+
+fn target(page: &Page) -> Option<&'static str> {
+    if page.target.contains(':') {
+        Some(page.target)
+    } else {
+        TOOLS.get(page.target).map(String::as_str)
+    }
+}
+
+fn row(page: &Page) -> Option<Row> {
     let kind = if page.target.starts_with("ms-settings:") {
         "Windows Settings"
     } else if page.target.contains(':') {
@@ -38,27 +67,29 @@ fn row(page: &Page) -> Row {
     } else {
         "tools"
     };
-    Row::open(page.title, kind, page.target)
-        .icon(icon)
-        .badge("Windows")
-        .entry(page.key, page.more)
+    Some(
+        Row::open(page.title, kind, target(page)?)
+            .icon(icon)
+            .badge("Windows")
+            .entry(page.key, page.more),
+    )
 }
 
 pub(super) fn entry(key: &str) -> Option<Row> {
-    pages().find(|page| page.key == key).map(|page| row(&page))
+    row(&pages().find(|page| page.key == key)?)
 }
 
 pub(super) fn rows(ask: &Ask, out: &mut Vec<Row>) {
     out.extend(
         pages()
             .filter(|page| words_match(ask.text, page.title, page.more))
-            .map(|page| {
+            .filter_map(|page| {
                 let kind = if page.target.starts_with("ms-settings:") {
                     "Windows Settings"
                 } else {
                     "Windows tool"
                 };
-                Row::open(page.title, kind, page.target)
+                Some(Row::open(page.title, kind, target(&page)?))
             }),
     );
 }
@@ -73,8 +104,8 @@ pub(super) fn root(ask: &Ask, out: &mut Vec<Row>) {
     out.extend(
         pages()
             .filter(|page| words_match(ask.text, page.title, page.more))
-            .take(MAX_ROWS)
-            .map(|page| row(&page)),
+            .filter_map(|page| row(&page))
+            .take(MAX_ROWS),
     );
 }
 
@@ -90,7 +121,7 @@ mod tests {
         let keys: std::collections::HashSet<_> = all.iter().map(|page| page.key).collect();
         assert_eq!(keys.len(), all.len());
         for page in &all {
-            assert!(entry(page.key).is_some());
+            assert_eq!(entry(page.key).is_some(), target(page).is_some());
             assert!(!page.key.contains(['/', ':', ' ']), "{}", page.key);
             let tool = page.target.rsplit_once('.').is_some_and(|(name, kind)| {
                 matches!(kind, "exe" | "msc" | "cpl") && !name.contains(['\\', '/', ' '])
@@ -100,25 +131,24 @@ mod tests {
     }
 
     #[test]
-    fn tools_exist_on_this_pc() {
-        let system =
-            std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32");
+    fn missing_tools_are_hidden_and_settings_uris_still_work() {
+        let mut page = pages().find(|page| page.key == "restore").unwrap();
+        page.target = "wincast-missing-tool.exe";
+        assert!(row(&page).is_none());
+        let display = entry("display").unwrap();
+        assert_eq!(display.into_payload(), "ms-settings:display");
+    }
+
+    #[test]
+    fn required_tools_exist_on_this_pc() {
         let missing: Vec<_> = pages()
-            .filter(|page| !page.target.contains(':'))
-            .filter(|page| {
-                !system.join(page.target).exists() && !system.join("..").join(page.target).exists()
-            })
+            .filter(|page| target(page).is_none())
             .map(|page| page.target)
             .collect();
-        // Group Policy and Local Security Policy are left out of the Home edition.
-        let pro_only = [
-            "gpedit.msc",
-            "secpol.msc",
-            "lusrmgr.msc",
-            "printmanagement.msc",
-        ];
+        // Home can omit policy editors. The Windows CI image lacks System Restore.
+        let optional = ["gpedit.msc", "secpol.msc", "rstrui.exe"];
         assert!(
-            missing.iter().all(|target| pro_only.contains(target)),
+            missing.iter().all(|target| optional.contains(target)),
             "{missing:?}"
         );
     }
