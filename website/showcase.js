@@ -53,21 +53,19 @@
     {
       name: "Search Files",
       sub: "",
-      icon: "craft-files",
+      icon: "cmd-files",
       type: "Command",
       alias: "f",
       fav: true,
-      crafted: true,
       stats: [{ v: "142k", l: "Indexed" }, { v: "NTFS", l: "Engine" }, { v: "Ready", l: "Status" }],
       meta: [{ k: "Prefix", v: "f <query>" }, { k: "Scope", v: "Local drives" }],
     },
     {
       name: "Clipboard History",
       sub: "",
-      icon: "craft-clipboard",
+      icon: "cmd-clipboard",
       type: "Command",
       fav: true,
-      crafted: true,
       stats: [{ v: "48", l: "Saved" }, { v: "3", l: "Pinned" }, { v: "500", l: "Limit" }],
       meta: [{ k: "Shortcut", v: "Ctrl+Shift+V" }, { k: "Storage", v: "Local SQLite" }],
     },
@@ -182,7 +180,7 @@ Code Signing        $299         $299
       cat: "Text",
       eyebrow: "Code Snippet",
       type: "code",
-      icon: "craft-clipboard",
+      icon: "cmd-clipboard",
       chars: "30",
       code: `<span class="cm"># Reproducible native release build</span>
 <span class="ct">cargo</span> build --release --locked
@@ -194,7 +192,7 @@ Code Signing        $299         $299
       cat: "Links",
       eyebrow: "Copied Link",
       type: "link",
-      icon: "craft-quicklinks",
+      icon: "cmd-quicklinks",
       chars: "34",
       url: "https://github.com/wincast/wincast",
       domain: "github.com",
@@ -214,7 +212,7 @@ Code Signing        $299         $299
       cat: "Text",
       eyebrow: "Clipboard Text",
       type: "text",
-      icon: "craft-clipboard",
+      icon: "cmd-clipboard",
       chars: "118",
       text: "Shipped native Rust build with 128px shell icons, gliding selection pills, and live NTFS drive indexing across all local folders.",
     },
@@ -357,7 +355,7 @@ Code Signing        $299         $299
         <div class="l-search">
           <span class="l-search-ic">${svg("ui-search")}</span>
           <span class="sc-query"><span class="sc-typed"></span><span class="sc-caret"></span></span>
-          <span class="l-quick-ai"><span class="l-quick-ai-ic">${svg("craft-ai")}</span><span>Ask AI</span><kbd class="l-kcap l-kcap-ic">${svg("cmd-tab")}</kbd></span>
+          <span class="l-quick-ai"><span class="l-quick-ai-ic">${svg("cmd-ai")}</span><span>Ask AI</span><kbd class="l-kcap l-kcap-ic">${svg("cmd-tab")}</kbd></span>
         </div>
         <div class="sc-split sc-body-rel">
           <div class="sc-split-list">
@@ -409,12 +407,12 @@ Code Signing        $299         $299
 
     function renderLaunch() {
       listEl.innerHTML = LAUNCH_ROWS.map((r, i) => {
-        const cls = r.crafted ? "l-icon l-icon-craft" : "l-icon l-icon-app";
+        const cls = r.app ? "l-icon l-icon-app" : "l-icon l-icon-cmd";
         return `<li class="l-item${i === selected ? " active" : ""}" data-row="${i}">
           <span class="${cls}">${svg(r.icon)}</span>
           <span class="l-name">${esc(r.name)}</span>
           ${r.alias ? `<kbd class="l-alias">${esc(r.alias)}</kbd>` : ""}
-          ${r.fav ? `<span class="l-fav">★</span>` : ""}
+          ${r.fav ? `<span class="l-fav">${svg("ui-star")}</span>` : ""}
           <span class="l-type">${r.type}</span>
         </li>`;
       }).join("");
@@ -422,7 +420,7 @@ Code Signing        $299         $299
       const cur = LAUNCH_ROWS[selected];
       primaryLbl.textContent = cur.app ? "Open Application" : cur.name;
       apHead.innerHTML = `
-        <span class="${cur.crafted ? "l-icon l-icon-craft" : "l-icon l-icon-app"}">${svg(cur.icon)}</span>
+        <span class="${cur.app ? "l-icon l-icon-app" : "l-icon l-icon-cmd"}">${svg(cur.icon)}</span>
         <div class="sc-ap-head-txt">
           <strong>${esc(cur.name)}</strong>
           <span>${esc(cur.sub || cur.type)}</span>
@@ -500,7 +498,7 @@ Code Signing        $299         $299
       <div class="launcher sc-launcher sc-enter">
         <div class="l-search">
           <span class="sc-back-btn">${svg("ui-chevron-left")}</span>
-          <span class="sc-mode-chip"><span class="sc-mode-ic">${svg("craft-files")}</span>Files</span>
+          <span class="sc-mode-chip"><span class="sc-mode-ic">${svg("cmd-files")}</span>Files</span>
           <span class="sc-query"><span class="sc-typed"></span><span class="sc-caret"></span></span>
           <span class="sc-latency">0.6 ms · NTFS</span>
           <button type="button" class="sc-filter-pill" id="sc-file-filter"><span id="sc-filter-lbl">All</span>${svg("ui-chevron-down")}</button>
@@ -605,7 +603,7 @@ Code Signing        $299         $299
       <div class="launcher sc-launcher sc-enter">
         <div class="l-search">
           <span class="sc-back-btn">${svg("ui-chevron-left")}</span>
-          <span class="sc-mode-chip"><span class="sc-mode-ic">${svg("craft-clipboard")}</span>Clipboard</span>
+          <span class="sc-mode-chip"><span class="sc-mode-ic">${svg("cmd-clipboard")}</span>Clipboard</span>
           <span class="sc-query"><span class="sc-typed"></span><span class="sc-caret"></span></span>
         </div>
         <div class="sc-split">
@@ -647,7 +645,7 @@ Code Signing        $299         $299
       const items = visibleClips();
       selected = Math.min(selected, Math.max(items.length - 1, 0));
       listEl.innerHTML = items.map((c, i) => {
-        let thumb = `<span class="l-icon l-icon-craft">${svg(c.icon || "craft-clipboard")}</span>`;
+        let thumb = `<span class="l-icon l-icon-cmd">${svg(c.icon || "cmd-clipboard")}</span>`;
         if (c.type === "color") thumb = `<span class="sc-swatch" style="background:${c.swatch}"></span>`;
         else if (c.type === "image") thumb = `<span class="sc-img-thumb"></span>`;
         return `<li class="l-item sc-file-row${i === selected ? " active" : ""}" data-ci="${i}">
@@ -775,7 +773,7 @@ Code Signing        $299         $299
 
         <div class="sc-snap-dock">
           <div class="sc-snap-bar">
-            <span class="sc-snap-search"><span class="sc-mode-ic">${svg("craft-window")}</span><span>Layouts</span></span>
+            <span class="sc-snap-search"><span class="sc-mode-ic">${svg("cmd-window")}</span><span>Layouts</span></span>
             <div class="sc-snap-pills" id="sc-snap-pills">
               ${SNAP_LAYOUTS.map(
                 (l, i) => `<button type="button" class="sc-snap-pill${i === 0 ? " active" : ""}" data-si="${i}">
@@ -849,7 +847,7 @@ Code Signing        $299         $299
           <div class="sc-split-list">
             <div class="l-section">Calculator</div>
             <div class="l-calc sc-calc-hero" id="sc-calc-card">
-              <span class="l-icon l-icon-craft l-calc-ic">${svg("craft-calc")}</span>
+              <span class="l-icon l-icon-cmd l-calc-ic">${svg("cmd-calc")}</span>
               <div class="l-calc-left">
                 <span class="l-calc-expr" id="sc-calc-expr">100 usd in vnd</span>
                 <span class="l-calc-hint">Enter to copy</span>
@@ -861,7 +859,7 @@ Code Signing        $299         $299
             <ul class="l-list" id="sc-calc-list">
               ${CALC_PRESETS.map(
                 (c, i) => `<li class="l-item${i === 0 ? " active" : ""}" data-calc="${i}">
-                  <span class="l-icon l-icon-craft">${svg("craft-calc")}</span>
+                  <span class="l-icon l-icon-cmd">${svg("cmd-calc")}</span>
                   <span class="l-name">${esc(c.expr)}</span>
                   <span class="l-type">${c.kind}</span>
                 </li>`
@@ -956,11 +954,11 @@ Code Signing        $299         $299
       <div class="launcher sc-launcher sc-enter">
         <div class="l-search">
           <span class="sc-back-btn">${svg("ui-chevron-left")}</span>
-          <span class="sc-mode-chip"><span class="sc-mode-ic">${svg("craft-ai")}</span>AI Chat</span>
+          <span class="sc-mode-chip"><span class="sc-mode-ic">${svg("cmd-ai")}</span>AI Chat</span>
           <span class="sc-query">Why does Rust say value borrowed here after move?</span>
         </div>
         <div class="sc-ai-panel-head">
-          <span class="sc-ai-badge-ic">${svg("craft-ai")}</span>
+          <span class="sc-ai-badge-ic">${svg("cmd-ai")}</span>
           <strong>Wincast AI</strong>
           <span class="sc-ai-status" id="sc-ai-status">· streaming response…</span>
           <span class="sc-model-pill">claude-sonnet · local</span>

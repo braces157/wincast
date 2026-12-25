@@ -29,9 +29,10 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
 - **Instant zero-flash open:** Keeps the launcher hidden via DWM cloaking until frame 0 is presented, avoiding backdrop flashes on open.
 - **Full Mode & Simple Mode:** Switch between the full fixed-frame canvas (with the `Alt+1–5` Favorites Dock and Live Root Inspector) and **Simple Mode** in *Settings → Appearance*, which opens as a compact Spotlight-style search bar that expands downward as you type.
 - **Visual Appearance & HiDPI Craft:** Pick **Mica**, **Acrylic**, or **Solid** materials, **6 WCAG-verified Accent Presets** (Fluent Sky, Indigo, Orchid, Coral, Emerald, Monochrome), Dark / Light / System themes, Comfortable or Compact density, and HiDPI native app icons with async clipboard thumbnails.
-- **Native File Search & Optional Instant NTFS Service:** Zero-admin parallel walker + live directory watcher out of the box, with an optional elevated `WincastNtfsIndex` Windows service that reads NTFS MFT/USN journals for whole-disk search.
+- **Native File Search & Optional Instant NTFS Service:** The built-in folder scanner and directory watcher work without admin rights. For whole-disk search, the optional elevated `WincastNtfsIndex` service reads the NTFS file table and change journal and saves the index on disk.
 - **Favorites, System-Wide Global Hotkeys & Custom Aliases:** Pin any app or command (`Ctrl+D`), bind a global Windows hotkey to any app, command, or window snap layout (`Ctrl+H`), and assign short instant-launch aliases (`f`, `ai`, `v`).
-- **Fully Customizable Keybinds & 8-Tab Live Settings (`Ctrl+,`):** Rebind any in-app shortcut (including single keys like `Tab`, `F1`–`F12`, `Shift+Enter`, or any `Ctrl`/`Alt` chord) with a click-to-record picker — all persisted in SQLite and applied live without restarting.
+- **96 Built-in Plugins You Can Switch Off:** Emoji, timers, to-dos, QR codes, text from images, a screen color picker, world clock, Wi-Fi passwords, JSON, Base64, hashes, cron and many more. Try `emoji fire` or `timer 10m tea`. See the [plugin list](docs/PLUGINS.md).
+- **Fully Customizable Keybinds & 9-Tab Live Settings (`Ctrl+,`):** Rebind any in-app shortcut (including single keys like `Tab`, `F1`–`F12`, `Shift+Enter`, or any `Ctrl`/`Alt` chord) with a click-to-record picker — all persisted in SQLite and applied live without restarting.
 
 ---
 
@@ -73,7 +74,7 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/root-search-light.png" alt="Root Search (Light Mode)">
-      <br><sub><strong>Root Search (Light)</strong> — Favorites Dock, crafted category tiles &amp; Live Root Inspector</sub>
+      <br><sub><strong>Root Search (Light)</strong> — Favorites Dock, outlined icons &amp; Live Root Inspector</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/settings-appearance-light.png" alt="Settings — Appearance (Light Mode)">
@@ -100,6 +101,7 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
 | **Quicklinks & Snippets** | Built-in Library manager in Settings (`{query}` URL templates + `{date}`, `{time}`, `{clipboard}` snippet tokens) |
 | **Calculator & Utilities** | Instant math, unit & live/offline multi-currency conversions (`fend-core`) with big-metric Inspector hero, direct URL/path opener, HEX/RGB/HSL color converter, UUID v4 & strong password generator, Unix epoch converter |
 | **Full-Canvas Ask AI (`ai ` / `Tab`)** | Streaming AI chat rendered across the full body canvas with structured monospace code blocks, **Ollama**, **OpenAI**, **Anthropic**, **Gemini**, **DeepSeek**, and OpenAI-compatible endpoints, plus Windows Credential Manager API key storage |
+| **Plugins** | 96 small tools for everyday use, text, development, the system and the web, each with its own switch in *Settings → Plugins* and a master switch for all. They load nothing in advance, and use the internet only after `Enter`. Pin a plugin with `Ctrl+D`, or give it a hotkey with `Ctrl+H` ([full list](docs/PLUGINS.md)) |
 | **System & Media Commands** | Play/Pause, Next/Prev Track, Mute Volume, Lock Screen, Sleep, Toggle Windows Dark/Light Mode, Empty Recycle Bin, Task Manager, Copy Local IP, Restart Explorer, Custom Scripts folder |
 
 ---
@@ -176,16 +178,22 @@ Launch flags:
 ### Optional: Instant Whole-Disk NTFS Index Service
 Wincast works immediately without admin privileges using its parallel local indexer and live directory watcher. For instant whole-disk search over millions of files via NTFS MFT + USN Journals, toggle **Enable NTFS Service** inside **Settings → Search & Files** (one-time UAC prompt installs `WincastNtfsIndex`).
 
+- **Between searches**, the service checks the change journal every 10 seconds. It applies changes when you search or when the backlog reaches 2 MiB.
+- **Memory use** rises during scans and searches. Windows can reclaim unused pages of the disk-backed index when the service goes idle.
+- **After a restart**, the service resumes from a valid saved index. Older index formats need a one-time rebuild. The service also rescans weekly, when drives change, or when you request a rebuild. You can keep searching the previous index during a rescan.
+- **Hard links** appear under each name recorded in the NTFS file table.
+
 ---
 
 ## Architecture
 
-Wincast is organized into five clear boundaries:
+Wincast is organized into these boundaries:
 
 - **`src/` shell & UI bridge (`main`, `app_state`, `settings_ui`, `inspector`, `ui_bridge`)** — winit/Slint lifecycle, launcher state machine, live settings sync, inspector snapshots, and Slint bindings.
 - **`src/core/`** — search engine, frecency/favorites/alias ranking, typed settings, and SQLite WAL persistence.
-- **`src/indexer/`** — in-memory file arena, parallel directory walker, live watcher, query engine, and optional NTFS MFT/USN Windows service.
-- **`src/platform/`** — Win32 DWM/Mica/Acrylic window host, global hotkeys & message loop, HiDPI icon extraction, clipboard/paste, monitor management, virtual desktops, and Explorer-delegated launching.
+- **`src/indexer/`** — file arena (in memory or used straight from its file), parallel directory walker, live watcher, query engine, and optional NTFS MFT/USN Windows service.
+- **`src/platform/`** — Win32 DWM/Mica/Acrylic window host, global hotkeys & message loop, HiDPI icon extraction (in a helper process that ends when idle), clipboard/paste, monitor management, virtual desktops, and Explorer-delegated launching.
+- **`src/plugins/`** — the built-in plugins: one static table ([registry.rs](src/plugins/registry.rs)) and one module per topic.
 - **`src/providers/` & `src/extensions/`** — modular search/action providers (Apps, Files, Clipboard, Smart Paste, Kill Process, Window Management, Calculator, Utilities, Quicklinks, System Commands) plus streaming AI chat and script commands.
 - **`ui/` & `assets/`** — Slint UI components, WCAG 2.1 AA theme tokens, and brand vector assets.
 
@@ -196,3 +204,5 @@ Visual tokens and automated WCAG 2.1 AA / brand-SVG invariants are enforced dire
 ## License
 
 Released under the [MIT License](LICENSE).
+
+The icons come from [Fluent System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft and [Phosphor Icons](https://github.com/phosphor-icons/core), both under the MIT License. See [assets/icons](assets/icons/README.md).
