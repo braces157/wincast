@@ -21,7 +21,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-const WATCH_BUF_SIZE: usize = 64 * 1024;
+/// Room for changes that arrive while earlier ones are handled. Builds and installs make
+/// thousands per second, and when they do not fit, the whole disk has to be walked again.
+const WATCH_BUF_SIZE: usize = 256 * 1024;
+/// The most that a network drive accepts.
+const NETWORK_BUF_SIZE: usize = 64 * 1024;
 
 pub struct LiveWatcherGroup {
     stop_event: isize,
@@ -177,6 +181,7 @@ fn watch_root_loop(
     };
 
     let mut buf = vec![0u8; WATCH_BUF_SIZE];
+    let mut is_armed = false;
     let mut overlapped = OVERLAPPED {
         hEvent: io_event,
         ..Default::default()
@@ -201,11 +206,16 @@ fn watch_root_loop(
         if let Err(_) = issue
             && unsafe { GetLastError() } != ERROR_IO_PENDING
         {
+            if !is_armed && buf.len() > NETWORK_BUF_SIZE {
+                buf = vec![0u8; NETWORK_BUF_SIZE];
+                continue;
+            }
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(());
             }
             break;
         }
+        is_armed = true;
         // Signal readiness once the first overlapped ReadDirectoryChangesW is armed in the kernel.
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(());

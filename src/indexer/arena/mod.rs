@@ -1,8 +1,8 @@
-use std::collections::HashMap;
-
+mod column;
 mod compact;
 mod frn;
 mod mutation;
+mod names;
 mod node;
 mod path_filter;
 mod search;
@@ -10,16 +10,17 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use column::Column;
 use frn::FrnStore;
-use node::FileNode;
+use names::{Names, NewNames};
+use node::{FileNode, MAX_NODES};
+pub(crate) use snapshot::remove_unfinished;
+use std::collections::HashMap;
 
 pub const NO_PARENT: u32 = u32::MAX;
-const FLAG_IS_DIR: u8 = 1 << 0;
-const FLAG_ALIVE: u8 = 1 << 1;
-const FLAG_NON_ASCII: u8 = 1 << 2;
 const MAX_NAME_LEN: usize = 1023;
-const MAX_DEPTH: u8 = 63;
-const NAMES_INTERN_SLOTS: usize = 65_536;
+/// Longest chain of folders that is followed, in case a corrupt file links them in a circle.
+const MAX_CHAIN: usize = 96;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileHit {
@@ -37,89 +38,55 @@ pub struct VolumeCursor {
     pub next_usn: i64,
 }
 
+/// Every indexed file and folder.
+///
+/// Names are stored once and sorted, and the entries that share a name sit together. A search
+/// therefore reads each name once, and an entry is found by its folder and name without an index.
+/// The big lists can stay in the file they were saved to, where they take up no memory.
+#[derive(Default)]
 pub struct FileArena {
-    nodes: Vec<FileNode>,
-    names: Vec<u8>,
+    nodes: Column<FileNode>,
+    names: Names,
+    /// Nodes `groups[n]..groups[n + 1]` carry sorted name `n`. Nodes and names beyond the
+    /// groups were added later and are in no particular order.
+    groups: Column<u32>,
+    /// Grouped nodes that have another name now.
+    renamed: Vec<u32>,
+    /// Finds the nodes that no group describes, by a hash of their folder and name.
+    loose: HashMap<u64, u32>,
+    /// Folders that were removed or moved, which still has to be passed on to their contents.
+    changed_dirs: Vec<u32>,
+    /// Present while a whole disk loads, before anything is sorted.
+    loading: Option<NewNames>,
+    in_batch: bool,
     alive_count: usize,
     frn_store: FrnStore,
-    path_index: HashMap<u64, u32>,
-    names_intern: Option<Box<[(u32, u16); NAMES_INTERN_SLOTS]>>,
     pub cursors: Vec<VolumeCursor>,
     pub roots: Vec<String>,
-}
-
-impl Default for FileArena {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// The drives that were there when the disks were read from end to end, also those that
+    /// could not be read. And when that was, in seconds since 1970.
+    pub(crate) drives: String,
+    pub(crate) scanned_at: u64,
 }
 
 impl FileArena {
     pub fn new() -> Self {
-        Self {
-            nodes: Vec::new(),
-            names: Vec::new(),
-            alive_count: 0,
-            frn_store: FrnStore::default(),
-            path_index: HashMap::new(),
-            names_intern: None,
-            cursors: Vec::new(),
-            roots: Vec::new(),
-        }
-    }
-
-    pub fn with_capacity(est_nodes: usize) -> Self {
-        Self {
-            nodes: Vec::with_capacity(est_nodes),
-            names: Vec::with_capacity(est_nodes.saturating_mul(22)),
-            alive_count: 0,
-            frn_store: FrnStore::default(),
-            path_index: HashMap::new(),
-            names_intern: None,
-            cursors: Vec::new(),
-            roots: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn alive_count(&self) -> usize {
         self.alive_count
     }
 
-    pub fn total_slots(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub(crate) fn ntfs_checkpoint(&self) -> (usize, usize, usize) {
-        (self.nodes.len(), self.names.len(), self.alive_count)
-    }
-
-    pub(crate) fn rollback_ntfs_volume(
-        &mut self,
-        volume_id: u8,
-        checkpoint: (usize, usize, usize),
-    ) {
-        let (nodes_len, names_len, alive_count) = checkpoint;
-        self.nodes.truncate(nodes_len);
-        self.names.truncate(names_len);
-        self.alive_count = alive_count;
-        if let Some(intern) = self.names_intern.as_deref_mut() {
-            let cutoff = names_len as u32;
-            for slot in intern.iter_mut() {
-                if slot.0 >= cutoff {
-                    *slot = (0, 0);
-                }
-            }
-        }
-        self.frn_store.clear_volume(volume_id);
+    /// Whether removed or unsorted entries are left to clean up.
+    pub fn needs_compaction(&self) -> bool {
+        self.nodes.len() > self.alive_count || self.loose_count() > 0
     }
 
     #[inline]
     pub(crate) fn get_frn(&self, volume_id: u8, frn: u64) -> Option<u32> {
         let idx = self.frn_store.get(volume_id, frn)?;
-        self.nodes
-            .get(idx as usize)
-            .is_some_and(|n| n.is_alive())
-            .then_some(idx)
+        self.nodes.get(idx as usize)?.is_alive().then_some(idx)
     }
 
     #[inline]
@@ -129,66 +96,59 @@ impl FileArena {
 
     #[inline]
     pub(crate) fn node_depth(&self, idx: u32) -> u8 {
-        self.nodes.get(idx as usize).map(|n| n.depth()).unwrap_or(0)
+        self.nodes.get(idx as usize).map_or(0, |node| node.depth())
     }
 
     pub fn reconstruct_path(&self, idx: u32) -> String {
-        let mut chain = [0u32; 96];
-        let mut chain_len = 0usize;
-        let mut cur = idx;
-        while cur != NO_PARENT && chain_len < chain.len() {
-            let Some(node) = self.nodes.get(cur as usize) else {
-                break;
-            };
-            chain[chain_len] = cur;
-            chain_len += 1;
-            cur = node.parent;
-        }
-        if chain_len == 0 {
-            return String::new();
-        }
-        let total_len: usize = chain[..chain_len]
-            .iter()
-            .filter_map(|&node_idx| self.nodes.get(node_idx as usize))
-            .map(|node| self.node_name(*node).len() + 1)
-            .sum();
-        let mut out = String::with_capacity(total_len);
-        for &node_idx in chain[..chain_len].iter().rev() {
-            let Some(node) = self.nodes.get(node_idx as usize) else {
-                continue;
-            };
-            let part = self.node_name(*node);
-            if !out.is_empty() && !out.ends_with('\\') {
-                out.push('\\');
+        self.path_of(idx, |name, path| self.names.push_real(name, path))
+    }
+
+    fn lower_path(&self, idx: u32) -> String {
+        self.path_of(idx, |name, path| path.push_str(self.names.lower(name)))
+    }
+
+    fn path_of(&self, idx: u32, push: impl Fn(u32, &mut String)) -> String {
+        let chain: Vec<u32> = self.chain(idx).map(|(_, node)| node.name()).collect();
+        let mut path = String::with_capacity(chain.len() * 16);
+        for &name in chain.iter().rev() {
+            if !path.is_empty() && !path.ends_with('\\') {
+                path.push('\\');
             }
-            out.push_str(part);
+            push(name, &mut path);
         }
-        out
+        path
+    }
+
+    /// A node and the folders above it, up to its root.
+    fn chain(&self, idx: u32) -> impl Iterator<Item = (u32, FileNode)> + '_ {
+        let node_at = |idx: u32| Some((idx, *self.nodes.get(idx as usize)?));
+        std::iter::successors(node_at(idx), move |(_, node)| node_at(node.parent)).take(MAX_CHAIN)
     }
 
     #[inline]
-    fn node_name(&self, node: FileNode) -> &str {
-        let start = node.name_off as usize;
-        let end = start.saturating_add(node.name_len() as usize);
-        let bytes = self.names.get(start..end).unwrap_or(&[]);
-        // SAFETY: every name inserted through `intern_name` is a UTF-8 `&str`
-        // (truncated on a char boundary), and `load_snapshot` validates every
-        // node slice with `str::from_utf8` before constructing the arena.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
+    fn sorted_names(&self) -> u32 {
+        self.groups.len().saturating_sub(1) as u32
     }
-}
 
-pub fn hash_path_lower(path: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for ch in path.chars() {
-        let ch = if ch == '/' { '\\' } else { ch };
-        for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            for &b in lc.encode_utf8(&mut buf).as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-        }
+    #[inline]
+    fn grouped_nodes(&self) -> u32 {
+        self.groups.last().copied().unwrap_or(0)
     }
-    h
+
+    /// The nodes that carry the sorted name `name`, except those added later.
+    #[inline]
+    fn group(&self, name: u32) -> impl Iterator<Item = u32> + '_ {
+        let at = name as usize;
+        (self.groups[at]..self.groups[at + 1])
+            .filter(move |&idx| self.nodes[idx as usize].name() == name)
+    }
+
+    /// The nodes that no group describes.
+    fn loose_nodes(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.grouped_nodes()..self.nodes.len() as u32).chain(self.renamed.iter().copied())
+    }
+
+    fn loose_count(&self) -> usize {
+        self.nodes.len() - self.grouped_nodes() as usize + self.renamed.len()
+    }
 }

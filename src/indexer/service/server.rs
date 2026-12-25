@@ -1,11 +1,13 @@
 use super::{
     NTFS_PIPE_NAME,
     codec::{CMD_REBUILD, CMD_SEARCH, CMD_STATUS, decode_search_request, encode_search_response},
-    lifecycle::{ServicePhase, ServiceShared, ntfs_indexer_lifecycle},
+    lifecycle::ServiceShared,
     to_wide_null,
     transport::PipeIo,
 };
+use crate::indexer::ntfs_usn::LocalDisks;
 use anyhow::Result;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -40,13 +42,19 @@ impl Drop for OwnedLocal {
     }
 }
 
-pub(super) fn run_ntfs_pipe_server(stop: Arc<AtomicBool>, stop_event: HANDLE) -> Result<()> {
-    let shared = Arc::new(ServiceShared::default());
+pub(super) fn run_ntfs_pipe_server(
+    stop: Arc<AtomicBool>,
+    stop_event: HANDLE,
+    index_path: Option<PathBuf>,
+) -> Result<()> {
+    let shared = Arc::new(ServiceShared::new(Box::new(LocalDisks), index_path)?);
 
     let indexer_shared = Arc::clone(&shared);
     let indexer_stop = Arc::clone(&stop);
+    let indexer_stop_event = stop_event.0 as isize;
     let indexer_thread = thread::spawn(move || {
-        ntfs_indexer_lifecycle(indexer_shared, indexer_stop);
+        let stop_event = HANDLE(indexer_stop_event as *mut _);
+        indexer_shared.keep_index(&indexer_stop, stop_event);
     });
 
     // SDDL: Authenticated Users get read/write pipe connect; LocalSystem & Admins get full control.
@@ -160,18 +168,10 @@ pub(super) fn handle_pipe_client(
             let Some((query, limit)) = decode_search_request(&req) else {
                 return;
             };
-            let Ok(phase) = shared.phase.read() else {
-                return;
-            };
-            if !matches!(*phase, ServicePhase::Ready(_)) {
+            match shared.search(&query, limit as usize, || io.cancelled()) {
+                Some(hits) => encode_search_response(&hits),
                 // A client may still have cached a previously ready status.
-                vec![0]
-            } else {
-                let Ok(arena) = shared.arena.read() else {
-                    return;
-                };
-                let hits = arena.search(&query, limit as usize, || io.cancelled());
-                encode_search_response(&hits)
+                None => vec![0],
             }
         }
         CMD_REBUILD => {

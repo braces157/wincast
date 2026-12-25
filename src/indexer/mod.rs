@@ -15,13 +15,21 @@ use crate::indexer::service::{
     ServiceStatusInfo, query_service_search, query_service_status, trigger_service_rebuild,
 };
 use crate::indexer::walker::{
-    LiveWatcherGroup, discover_default_roots, walk_roots_parallel_with_excludes,
+    LiveWatcherGroup, WalkPace, discover_default_roots, walk_roots_parallel_with_excludes,
 };
 
 const SERVICE_PROBE_INTERVAL: Duration = Duration::from_secs(15);
-const SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(120);
+const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+/// The saved index only bridges the walk at the next start, so it may be a little old.
+/// Each save writes the whole file.
+const SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(30 * 60);
 const SNAPSHOT_QUIET_PERIOD: Duration = Duration::from_secs(15);
-const IDLE_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+const IDLE_WAIT_INTERVAL: Duration = Duration::from_secs(5);
+/// Missed changes are common while a big build or install runs, so walking again waits for
+/// a quiet moment and may take at most this share of the time.
+const MISSED_CHANGES_QUIET_PERIOD: Duration = Duration::from_secs(10);
+const MIN_REWALK_INTERVAL: Duration = Duration::from_secs(60);
+const REWALK_COST_FACTOR: u32 = 20;
 
 #[derive(Default)]
 struct ServiceCache {
@@ -391,6 +399,8 @@ fn local_indexer_loop(
     let mut last_service_probe: Option<Instant> = None;
     let mut using_service = false;
     let mut seen_wake_generation = 0u64;
+    let mut missed_changes = false;
+    let mut next_rewalk = Instant::now();
 
     if enable_service_probe {
         let fresh = query_service_status();
@@ -400,25 +410,27 @@ fn local_indexer_loop(
     }
 
     // A reachable service can still be scanning or retrying a failed scan.
-    if !using_service && let Ok(mut cached) = FileArena::load_snapshot(&snapshot_path) {
-        if cached.total_slots() > cached.alive_count() {
-            cached.compact();
-        }
-        if let Ok(mut guard) = arena.write() {
-            *guard = cached;
-        }
+    if !using_service
+        && let Ok(cached) = FileArena::load_snapshot(&snapshot_path)
+        && let Ok(mut guard) = arena.write()
+    {
+        *guard = cached;
     }
 
     while !stop.load(Ordering::Relaxed) {
-        let overflow_requested = watcher
-            .as_ref()
-            .map(|w| w.take_rescan_requested())
-            .unwrap_or(false);
-        let rebuild_now = rebuild_requested.swap(false, Ordering::SeqCst) || overflow_requested;
+        if let Some(watcher) = &watcher {
+            missed_changes |= watcher.take_rescan_requested();
+        }
+        let rewalk_now = missed_changes
+            && Instant::now() >= next_rewalk
+            && watcher
+                .as_ref()
+                .is_none_or(|w| w.last_activity().elapsed() >= MISSED_CHANGES_QUIET_PERIOD);
+        let rebuild_now = rebuild_requested.swap(false, Ordering::SeqCst) || rewalk_now;
 
         if enable_service_probe {
             let probe_due = last_service_probe
-                .map(|probed_at| probed_at.elapsed() >= SERVICE_PROBE_INTERVAL)
+                .map(|probed_at| probed_at.elapsed() >= IDLE_PROBE_INTERVAL)
                 .unwrap_or(true)
                 || rebuild_now
                 || using_service
@@ -477,8 +489,23 @@ fn local_indexer_loop(
                 })
                 .unwrap_or_else(|_| (discover_default_roots(), Vec::new()));
             indexing.store(true, Ordering::SeqCst);
-            let fresh =
-                walk_roots_parallel_with_excludes(&roots, &extra_excludes, &stop, &progress_count);
+            missed_changes = false;
+            let started = Instant::now();
+            let has_index = arena.read().is_ok_and(|arena| arena.alive_count() > 0);
+            let pace = if has_index {
+                WalkPace::Background
+            } else {
+                WalkPace::Full
+            };
+            let fresh = walk_roots_parallel_with_excludes(
+                &roots,
+                &extra_excludes,
+                &stop,
+                &progress_count,
+                pace,
+            );
+            let pause = (started.elapsed() * REWALK_COST_FACTOR).max(MIN_REWALK_INTERVAL);
+            next_rewalk = Instant::now() + pause;
             if !stop.load(Ordering::Relaxed) {
                 let saved_fresh = fresh.save_snapshot(&snapshot_path).is_ok();
                 watcher = Some(publish_with_watchers(
@@ -514,7 +541,12 @@ fn local_indexer_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        wait_for_wake(wake.as_ref(), &mut seen_wake_generation, IDLE_WAIT_INTERVAL);
+        // The service does all the work, and a search that it does not answer wakes this up.
+        let wait = match using_service {
+            true => IDLE_PROBE_INTERVAL,
+            false => IDLE_WAIT_INTERVAL,
+        };
+        wait_for_wake(wake.as_ref(), &mut seen_wake_generation, wait);
     }
 
     if let Some(w) = watcher.take() {
@@ -554,11 +586,11 @@ fn update_service_cache(cache: &Mutex<ServiceCache>, status: Option<ServiceStatu
 fn save_snapshot_now(arena: &Arc<RwLock<FileArena>>, path: &Path, dirty: &AtomicBool) -> bool {
     let needs_compact = arena
         .read()
-        .map(|guard| guard.total_slots() > guard.alive_count())
+        .map(|guard| guard.needs_compaction())
         .unwrap_or(false);
     if needs_compact
         && let Ok(mut guard) = arena.write()
-        && guard.total_slots() > guard.alive_count()
+        && guard.needs_compaction()
     {
         guard.compact();
     }
@@ -653,7 +685,7 @@ mod tests {
         {
             let mut arena = manager.arena.write().unwrap();
             let root = arena.add_root(r"C:\", 0, None);
-            arena.add_child(root, "cached.txt", false, 0, None, true);
+            arena.add_child(root, "cached.txt", false, 0, None);
         }
         let status = ServiceStatusInfo {
             ready: false,

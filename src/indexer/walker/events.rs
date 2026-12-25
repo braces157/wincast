@@ -33,41 +33,30 @@ pub(in crate::indexer) fn apply_watch_events(
     let mut pending_old: Option<String> = None;
     let mut changed = false;
 
-    for event in prepared {
-        match event {
-            PreparedWatchEvent::Added { full, is_dir } => {
-                if guard.upsert_by_path(&full, is_dir, volume_id).is_some() {
-                    changed = true;
+    guard.batch(|arena| {
+        for event in prepared {
+            changed |= match event {
+                PreparedWatchEvent::Added { full, is_dir } => {
+                    arena.upsert_by_path(&full, is_dir, volume_id)
                 }
-            }
-            PreparedWatchEvent::Removed { full } => {
-                if guard.remove_by_path(&full) {
-                    changed = true;
+                PreparedWatchEvent::Removed { full } => arena.remove_by_path(&full),
+                PreparedWatchEvent::RenamedOld { full } => {
+                    pending_old = Some(full);
+                    false
                 }
-            }
-            PreparedWatchEvent::RenamedOld { full } => {
-                pending_old = Some(full);
-            }
-            PreparedWatchEvent::RenamedNew { full, is_dir } => match (pending_old.take(), is_dir) {
-                (Some(old), Some(is_dir)) => {
-                    if guard.rename_by_path_changed(&old, &full, is_dir, volume_id) {
-                        changed = true;
+                PreparedWatchEvent::RenamedNew { full, is_dir } => {
+                    match (pending_old.take(), is_dir) {
+                        (Some(old), Some(is_dir)) => {
+                            arena.rename_by_path(&old, &full, is_dir, volume_id)
+                        }
+                        (Some(old), None) => arena.remove_by_path(&old),
+                        (None, Some(is_dir)) => arena.upsert_by_path(&full, is_dir, volume_id),
+                        (None, None) => false,
                     }
                 }
-                (Some(old), None) => {
-                    if guard.remove_by_path(&old) {
-                        changed = true;
-                    }
-                }
-                (None, Some(is_dir)) => {
-                    if guard.upsert_by_path(&full, is_dir, volume_id).is_some() {
-                        changed = true;
-                    }
-                }
-                (None, None) => {}
-            },
+            };
         }
-    }
+    });
     if changed {
         if let Ok(mut activity) = last_activity.lock() {
             *activity = Instant::now();

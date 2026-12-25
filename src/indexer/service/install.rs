@@ -1,19 +1,24 @@
 use super::{NTFS_SERVICE_DISPLAY, NTFS_SERVICE_NAME, to_wide_null};
+use crate::indexer::arena::remove_unfinished;
 use anyhow::{Context, Result, bail};
+use std::io;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-    SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_ACTION,
+    SC_ACTION_NONE, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    StartServiceW,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::PCWSTR;
 
 const LEGACY_SERVICE_NAME: &str = "TinycastNtfsIndex";
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct OwnedScHandle(SC_HANDLE);
 
@@ -70,10 +75,15 @@ pub fn installed_service_exe_path() -> PathBuf {
     base.join("Wincast").join("wincast-ntfs-service.exe")
 }
 
+/// Next to the program, where only administrators can put a file.
+pub(super) fn installed_index_path() -> PathBuf {
+    installed_service_exe_path().with_file_name("wincast-ntfs-index.bin")
+}
+
 fn stop_service_and_wait(svc: SC_HANDLE) {
     let mut status = SERVICE_STATUS::default();
     let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
         if unsafe { QueryServiceStatus(svc, &mut status) }.is_ok()
             && status.dwCurrentState == SERVICE_STOPPED
@@ -82,6 +92,47 @@ fn stop_service_and_wait(svc: SC_HANDLE) {
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Replaces or removes the program of a service that was stopped. The file is still in use until
+/// the process has ended, which takes a moment longer.
+pub(super) fn once_free(mut change: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        match change() {
+            Err(err) if err.kind() != io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Lets Windows start the service again if it crashes, but not over and over on the same day.
+fn restart_after_crash(svc: SC_HANDLE) {
+    let action = |kind, seconds: u32| SC_ACTION {
+        Type: kind,
+        Delay: seconds * 1_000,
+    };
+    let mut actions = [
+        action(SC_ACTION_RESTART, 5),
+        action(SC_ACTION_RESTART, 60),
+        action(SC_ACTION_NONE, 0),
+    ];
+    let settings = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 24 * 60 * 60,
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: `settings` and the actions it points to are valid during the call.
+    let _ = unsafe {
+        ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(std::ptr::from_ref(&settings).cast()),
+        )
+    };
 }
 
 pub fn install_and_start_service() -> Result<()> {
@@ -101,6 +152,17 @@ pub fn install_and_start_service() -> Result<()> {
         let _ = unsafe { DeleteService(legacy.raw()) };
     }
 
+    // The old service goes on until the new program is there.
+    let new_exe = (src_exe != dest_exe).then(|| dest_exe.with_extension("new"));
+    if let Some(new_exe) = &new_exe {
+        if let Some(parent) = dest_exe.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        std::fs::copy(&src_exe, new_exe)
+            .with_context(|| format!("copy {} to {}", src_exe.display(), new_exe.display()))?;
+    }
+
     let svc_name = to_wide_null(NTFS_SERVICE_NAME);
     let existing =
         unsafe { OpenServiceW(scm.raw(), PCWSTR(svc_name.as_ptr()), SERVICE_ALL_ACCESS) }
@@ -109,13 +171,14 @@ pub fn install_and_start_service() -> Result<()> {
     if let Some(svc) = &existing {
         stop_service_and_wait(svc.raw());
     }
-
-    if let Some(parent) = dest_exe.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    if src_exe != dest_exe {
-        std::fs::copy(&src_exe, &dest_exe)
-            .with_context(|| format!("copy {} to {}", src_exe.display(), dest_exe.display()))?;
+    if let Some(new_exe) = &new_exe
+        && let Err(err) = once_free(|| std::fs::rename(new_exe, &dest_exe))
+    {
+        let _ = std::fs::remove_file(new_exe);
+        if let Some(svc) = &existing {
+            let _ = unsafe { StartServiceW(svc.raw(), None) };
+        }
+        return Err(err).with_context(|| format!("replace {}", dest_exe.display()));
     }
 
     let bin_w = to_wide_null(&format!("\"{}\" --ntfs-service", dest_exe.display()));
@@ -162,6 +225,7 @@ pub fn install_and_start_service() -> Result<()> {
         ),
     };
 
+    restart_after_crash(svc.raw());
     let _ = unsafe { StartServiceW(svc.raw(), None) };
     Ok(())
 }
@@ -179,8 +243,11 @@ pub fn uninstall_service() -> Result<()> {
         stop_service_and_wait(svc.raw());
         let _ = unsafe { DeleteService(svc.raw()) };
     }
+    let index = installed_index_path();
+    remove_unfinished(&index);
+    let _ = std::fs::remove_file(index);
     let dest = installed_service_exe_path();
-    let _ = std::fs::remove_file(&dest);
+    let _ = once_free(|| std::fs::remove_file(&dest));
     if let Some(dir) = dest.parent() {
         let _ = std::fs::remove_dir(dir);
     }

@@ -1,129 +1,78 @@
-use super::{FLAG_ALIVE, FLAG_IS_DIR, FLAG_NON_ASCII, MAX_DEPTH};
+use super::column::Plain;
 
-const NAME_LEN_MASK: u32 = 0x3FF;
-const EXT_HASH_SHIFT: u32 = 10;
-const EXT_HASH_MASK: u32 = 0xFFF;
-const DEPTH_SHIFT: u32 = 22;
-const DEPTH_MASK: u32 = 0x3F;
-const META_IS_DIR: u32 = 1 << 28;
-const META_ALIVE: u32 = 1 << 29;
-const META_NON_ASCII: u32 = 1 << 30;
+const NAME_BITS: u32 = 25;
+const NAME_MASK: u32 = (1 << NAME_BITS) - 1;
+const DEPTH_MASK: u32 = 0x1F;
+const IS_DIR: u32 = 1 << 30;
+const ALIVE: u32 = 1 << 31;
 
+/// Names have 25-bit ids, and there are never more names than nodes.
+pub(super) const MAX_NODES: usize = 1 << NAME_BITS;
+
+/// One file or folder. A big disk has millions, so it is packed into eight bytes.
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 pub(super) struct FileNode {
     pub(super) parent: u32,
-    pub(super) name_off: u32,
-    pub(super) meta: u32,
+    packed: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<FileNode>() == 12);
+const _: () = assert!(size_of::<FileNode>() == 8);
+
+// SAFETY: Two numbers without padding. Every value of `packed` can be taken apart.
+unsafe impl Plain for FileNode {}
 
 impl FileNode {
-    #[inline]
-    pub(super) fn new(
-        parent: u32,
-        name_off: u32,
-        name_len: u16,
-        ext_hash: u16,
-        flags: u8,
-        depth: u8,
-    ) -> Self {
-        let meta = (u32::from(name_len) & NAME_LEN_MASK)
-            | ((u32::from(ext_hash) & EXT_HASH_MASK) << EXT_HASH_SHIFT)
-            | (u32::from(depth.min(MAX_DEPTH)) << DEPTH_SHIFT)
-            | (if (flags & FLAG_IS_DIR) != 0 {
-                META_IS_DIR
-            } else {
-                0
-            })
-            | (if (flags & FLAG_ALIVE) != 0 {
-                META_ALIVE
-            } else {
-                0
-            })
-            | (if (flags & FLAG_NON_ASCII) != 0 {
-                META_NON_ASCII
-            } else {
-                0
-            });
-        Self {
+    pub(super) fn new(parent: u32, name: u32, is_dir: bool, depth: u8) -> Self {
+        let mut node = Self {
             parent,
-            name_off,
-            meta,
-        }
+            packed: ALIVE,
+        };
+        node.set_name(name);
+        node.set_dir(is_dir);
+        node.set_depth(depth);
+        node
     }
 
     #[inline]
-    pub(super) fn name_len(self) -> u16 {
-        (self.meta & NAME_LEN_MASK) as u16
+    pub(super) fn name(self) -> u32 {
+        self.packed & NAME_MASK
     }
 
     #[inline]
-    pub(super) fn set_name_len(&mut self, len: u16) {
-        self.meta = (self.meta & !NAME_LEN_MASK) | (u32::from(len) & NAME_LEN_MASK);
+    pub(super) fn set_name(&mut self, name: u32) {
+        self.packed = (self.packed & !NAME_MASK) | (name & NAME_MASK);
     }
 
-    #[inline]
-    pub(super) fn ext_hash(self) -> u16 {
-        ((self.meta >> EXT_HASH_SHIFT) & EXT_HASH_MASK) as u16
-    }
-
-    #[inline]
-    pub(super) fn set_ext_hash(&mut self, ext_hash: u16) {
-        self.meta = (self.meta & !(EXT_HASH_MASK << EXT_HASH_SHIFT))
-            | ((u32::from(ext_hash) & EXT_HASH_MASK) << EXT_HASH_SHIFT);
-    }
-
+    /// Folders between this node and its root, up to 31.
     #[inline]
     pub(super) fn depth(self) -> u8 {
-        ((self.meta >> DEPTH_SHIFT) & DEPTH_MASK) as u8
+        ((self.packed >> NAME_BITS) & DEPTH_MASK) as u8
     }
 
     #[inline]
     pub(super) fn set_depth(&mut self, depth: u8) {
-        self.meta = (self.meta & !(DEPTH_MASK << DEPTH_SHIFT))
-            | (u32::from(depth.min(MAX_DEPTH)) << DEPTH_SHIFT);
+        let depth = u32::from(depth).min(DEPTH_MASK);
+        self.packed = (self.packed & !(DEPTH_MASK << NAME_BITS)) | (depth << NAME_BITS);
     }
 
     #[inline]
     pub(super) fn is_dir(self) -> bool {
-        (self.meta & META_IS_DIR) != 0
+        self.packed & IS_DIR != 0
     }
 
     #[inline]
     pub(super) fn set_dir(&mut self, is_dir: bool) {
-        if is_dir {
-            self.meta |= META_IS_DIR;
-        } else {
-            self.meta &= !META_IS_DIR;
-        }
+        self.packed = (self.packed & !IS_DIR) | if is_dir { IS_DIR } else { 0 };
     }
 
     #[inline]
     pub(super) fn is_alive(self) -> bool {
-        (self.meta & META_ALIVE) != 0
+        self.packed & ALIVE != 0
     }
 
     #[inline]
-    pub(super) fn set_alive(&mut self, alive: bool) {
-        if alive {
-            self.meta |= META_ALIVE;
-        } else {
-            self.meta &= !META_ALIVE;
-        }
-    }
-
-    #[inline]
-    pub(super) fn is_ascii(self) -> bool {
-        (self.meta & META_NON_ASCII) == 0
-    }
-
-    #[inline]
-    pub(super) fn set_non_ascii(&mut self, non_ascii: bool) {
-        if non_ascii {
-            self.meta |= META_NON_ASCII;
-        } else {
-            self.meta &= !META_NON_ASCII;
-        }
+    pub(super) fn kill(&mut self) {
+        self.packed &= !ALIVE;
     }
 }

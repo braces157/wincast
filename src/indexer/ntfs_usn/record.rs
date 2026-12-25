@@ -1,97 +1,125 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, ensure};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsnRecord {
-    pub frn: u64,
-    pub parent_frn: u64,
-    pub usn: i64,
-    pub reason: u32,
-    pub attributes: u32,
-    pub name: String,
+/// What Windows writes about a file, both in the list of all files and in the journal.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Record<'b> {
+    pub(super) frn: u64,
+    pub(super) parent_frn: u64,
+    pub(super) reason: u32,
+    pub(super) attributes: u32,
+    pub(super) raw_name: &'b [u8],
 }
 
-impl UsnRecord {
-    pub fn is_dir(&self) -> bool {
-        (self.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+const HEADER: usize = 60;
+
+impl Record<'_> {
+    pub(super) fn is_dir(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    }
+
+    pub(super) fn name_into(&self, name: &mut String) {
+        decode_utf16le_into(self.raw_name, name);
+    }
+
+    /// Writes the record down the way Windows does.
+    pub(super) fn write_to(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        let len = (HEADER + self.raw_name.len()).next_multiple_of(8);
+        out.resize(start + len, 0);
+        let mut put = |at: usize, bytes: &[u8]| {
+            out[start + at..start + at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0, &(len as u32).to_le_bytes());
+        put(4, &2u16.to_le_bytes());
+        put(8, &self.frn.to_le_bytes());
+        put(16, &self.parent_frn.to_le_bytes());
+        put(40, &self.reason.to_le_bytes());
+        put(52, &self.attributes.to_le_bytes());
+        put(56, &(self.raw_name.len() as u16).to_le_bytes());
+        put(58, &(HEADER as u16).to_le_bytes());
+        put(HEADER, self.raw_name);
     }
 }
 
-pub fn for_each_usn_record_v2(buf: &[u8], f: impl FnMut(u64, u64, i64, u32, u32, &[u8])) {
-    let _ = visit_usn_records(buf, f);
+/// Takes apart what Windows returned: where to go on, and the records.
+pub(super) fn split_answer(answer: &[u8]) -> Result<(u64, &[u8])> {
+    let (next, records) = answer
+        .split_first_chunk()
+        .context("the answer is too short")?;
+    Ok((u64::from_le_bytes(*next), records))
 }
 
-pub(super) fn visit_usn_records(
-    mut buf: &[u8],
-    mut f: impl FnMut(u64, u64, i64, u32, u32, &[u8]),
-) -> Result<()> {
-    const HEADER: usize = 60;
+/// When the first change in the journal's answer happened, in steps of 100 ns since 1601.
+pub(super) fn time_of_first(records: &[u8]) -> Option<u64> {
+    u64_at(records, 32)
+}
+
+pub(super) fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
+pub(super) fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    bytes_at(bytes, at).map(u16::from_le_bytes)
+}
+
+pub(super) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes_at(bytes, at).map(u32::from_le_bytes)
+}
+
+pub(super) fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes_at(bytes, at).map(u64::from_le_bytes)
+}
+
+pub(super) fn visit_records(mut buf: &[u8], mut visit: impl FnMut(Record)) -> Result<()> {
     while !buf.is_empty() {
         let header = buf.get(..HEADER).context("truncated USN v2 header")?;
         let len = u32::from_le_bytes(header[..4].try_into()?) as usize;
         let major = u16::from_le_bytes(header[4..6].try_into()?);
-        if major != 2 || len < HEADER || len > buf.len() || !len.is_multiple_of(8) {
-            return Err(anyhow!("invalid USN v2 record"));
-        }
+        ensure!(
+            major == 2 && (HEADER..=buf.len()).contains(&len) && len.is_multiple_of(8),
+            "invalid USN v2 record"
+        );
         let (record, rest) = buf.split_at(len);
         let name_len = u16::from_le_bytes(header[56..58].try_into()?) as usize;
         let offset = u16::from_le_bytes(header[58..60].try_into()?) as usize;
-        if offset < HEADER
-            || !offset.is_multiple_of(2)
-            || !name_len.is_multiple_of(2)
-            || name_len == 0
-        {
-            return Err(anyhow!("invalid USN filename range"));
-        }
-        let name = record
-            .get(offset..offset + name_len)
-            .context("truncated USN filename")?;
-        f(
-            u64::from_le_bytes(header[8..16].try_into()?),
-            u64::from_le_bytes(header[16..24].try_into()?),
-            i64::from_le_bytes(header[24..32].try_into()?),
-            u32::from_le_bytes(header[40..44].try_into()?),
-            u32::from_le_bytes(header[52..56].try_into()?),
-            name,
+        ensure!(
+            offset >= HEADER
+                && offset.is_multiple_of(2)
+                && name_len > 0
+                && name_len.is_multiple_of(2),
+            "invalid USN filename range"
         );
+        visit(Record {
+            frn: u64::from_le_bytes(header[8..16].try_into()?),
+            parent_frn: u64::from_le_bytes(header[16..24].try_into()?),
+            reason: u32::from_le_bytes(header[40..44].try_into()?),
+            attributes: u32::from_le_bytes(header[52..56].try_into()?),
+            raw_name: record
+                .get(offset..offset + name_len)
+                .context("truncated USN filename")?,
+        });
         buf = rest;
     }
     Ok(())
 }
 
-pub(super) fn decode_utf16le_into(raw_bytes: &[u8], out: &mut String) {
+pub(super) fn decode_utf16le_into(raw: &[u8], out: &mut String) {
     out.clear();
-    let units = raw_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c));
-    for decoded in char::decode_utf16(units) {
-        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    let units = raw.as_chunks::<2>().0;
+    // Nearly all names are plain ASCII.
+    let mut ascii = [0; 256];
+    let mut all_bits = 0;
+    for (byte, unit) in ascii.iter_mut().zip(units) {
+        *byte = unit[0];
+        all_bits |= u16::from_le_bytes(*unit);
     }
-}
-
-pub(super) fn decode_utf16le(raw_bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(raw_bytes.len() / 2);
-    decode_utf16le_into(raw_bytes, &mut out);
-    out
-}
-
-pub fn parse_usn_records_v2(buf: &[u8]) -> Vec<UsnRecord> {
-    let mut out = Vec::new();
-    if visit_usn_records(buf, |frn, parent_frn, usn, reason, attributes, raw_name| {
-        out.push(UsnRecord {
-            frn,
-            parent_frn,
-            usn,
-            reason,
-            attributes,
-            name: decode_utf16le(raw_name),
-        });
-    })
-    .is_err()
+    if all_bits < 0x80
+        && let Some(Ok(name)) = ascii.get(..units.len()).map(std::str::from_utf8)
     {
-        return Vec::new();
+        out.push_str(name);
+        return;
     }
-    out
+    let units = units.iter().map(|unit| u16::from_le_bytes(*unit));
+    out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
 }

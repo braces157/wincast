@@ -209,8 +209,8 @@ fn index_constraints_apply_before_the_candidate_limit() {
     let parsed = ParsedQuery::parse(&query);
     assert!(parsed.matches_path(r"c:\my docs\src\main.rs"));
     assert!(!parsed.matches_path(r"c:\my docs old\main.rs"));
-    assert!(parsed.extensions.iter().any(|(_, ext)| ext == "rs"));
-    assert!(!parsed.extensions.iter().any(|(_, ext)| ext == "jpg"));
+    assert!(parsed.extensions.iter().any(|ext| ext == "rs"));
+    assert!(!parsed.extensions.iter().any(|ext| ext == "jpg"));
     let explicit = index_query("ext:ts main", None, FileFilter::Code);
     assert_eq!(explicit, "ext:ts main");
     let folders = index_query("main", None, FileFilter::Folders);
@@ -222,14 +222,14 @@ fn scoped_code_match_survives_more_than_1500_higher_ranked_hits() {
     use crate::indexer::arena::FileArena;
     let mut arena = FileArena::new();
     let root = arena.add_root(r"C:\Projects", 1, None);
-    let inside = arena.add_child(root, "Work tree", true, 1, None, false);
-    let other = arena.add_child(root, "Work tree backup", true, 1, None, false);
+    let inside = arena.add_child(root, "Work tree", true, 1, None);
+    let other = arena.add_child(root, "Work tree backup", true, 1, None);
     for i in 0..1600 {
-        arena.add_child(other, &format!("engine{i}.rs"), false, 1, None, false);
-        arena.add_child(inside, &format!("engine{i}.txt"), false, 1, None, false);
+        arena.add_child(other, &format!("engine{i}.rs"), false, 1, None);
+        arena.add_child(inside, &format!("engine{i}.txt"), false, 1, None);
     }
     let name = "different_engine_implementation.rs";
-    arena.add_child(inside, name, false, 1, None, false);
+    arena.add_child(inside, name, false, 1, None);
     assert!(
         !arena
             .search("engine", 1500, || false)

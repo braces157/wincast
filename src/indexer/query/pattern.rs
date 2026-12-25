@@ -1,5 +1,3 @@
-use super::contains_ascii_ci;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchPattern {
     Substring(String),
@@ -31,23 +29,23 @@ impl MatchPattern {
         }
     }
 
-    /// Zero-allocation match for an ASCII haystack against an already-lowercased pattern.
-    pub fn matches_ascii_ci(&self, haystack_ascii: &str) -> bool {
-        match self {
-            Self::Substring(needle) => {
-                contains_ascii_ci(haystack_ascii.as_bytes(), needle.as_bytes())
-            }
-            Self::Wildcard(parts, starts_star, ends_star) => {
-                wildcard_match_ascii_ci(haystack_ascii.as_bytes(), parts, *starts_star, *ends_star)
-            }
-        }
-    }
-
     pub fn as_literal(&self) -> Option<&str> {
         match self {
             Self::Substring(s) => Some(s.as_str()),
             Self::Wildcard(..) => None,
         }
+    }
+
+    /// The pieces of text that are in everything this matches.
+    pub(crate) fn literal_parts(&self) -> impl Iterator<Item = &str> {
+        let parts = match self {
+            Self::Substring(text) => std::slice::from_ref(text),
+            Self::Wildcard(parts, ..) => parts,
+        };
+        let is_wildcard = matches!(self, Self::Wildcard(..));
+        parts
+            .iter()
+            .flat_map(move |part| part.split(move |c| is_wildcard && c == '?'))
     }
 }
 
@@ -113,63 +111,4 @@ fn find_qmark_substring<'a>(text: &'a str, pat: &str) -> Option<&'a str> {
         }
     }
     None
-}
-
-fn wildcard_match_ascii_ci(
-    text: &[u8],
-    parts: &[String],
-    starts_star: bool,
-    ends_star: bool,
-) -> bool {
-    if parts.is_empty() {
-        return true;
-    }
-    let mut rest = text;
-    for (idx, part) in parts.iter().enumerate() {
-        let pat = part.as_bytes();
-        let first = idx == 0;
-        let last = idx + 1 == parts.len();
-        if first && !starts_star {
-            if pat.len() > rest.len()
-                || !rest[..pat.len()]
-                    .iter()
-                    .zip(pat.iter())
-                    .all(|(&t, &p)| p == b'?' || t.to_ascii_lowercase() == p)
-            {
-                return false;
-            }
-            rest = &rest[pat.len()..];
-        } else if last && !ends_star {
-            if pat.len() > rest.len() {
-                return false;
-            }
-            let tail = &rest[rest.len() - pat.len()..];
-            return tail
-                .iter()
-                .zip(pat.iter())
-                .all(|(&t, &p)| p == b'?' || t.to_ascii_lowercase() == p);
-        } else {
-            let mut found = None;
-            if pat.len() <= rest.len() {
-                for start in 0..=(rest.len() - pat.len()) {
-                    if rest[start..start + pat.len()]
-                        .iter()
-                        .zip(pat.iter())
-                        .all(|(&t, &p)| p == b'?' || t.to_ascii_lowercase() == p)
-                    {
-                        found = Some(&rest[start + pat.len()..]);
-                        break;
-                    }
-                }
-            }
-            let Some(after) = found else {
-                return false;
-            };
-            rest = after;
-        }
-    }
-    if !ends_star && parts.len() == 1 && !starts_star {
-        return rest.is_empty();
-    }
-    true
 }

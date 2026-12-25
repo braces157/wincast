@@ -12,7 +12,7 @@ pub use events::parse_notify_buffer;
 pub use policy::{
     discover_default_roots, should_skip_walk_entry, should_skip_walk_entry_with_excludes,
 };
-pub use scan::{walk_roots_parallel, walk_roots_parallel_with_excludes};
+pub use scan::{WalkPace, walk_roots_parallel, walk_roots_parallel_with_excludes};
 pub use watch::LiveWatcherGroup;
 
 fn join_child_path(parent: &str, name: &str) -> String {
