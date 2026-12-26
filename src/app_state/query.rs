@@ -9,11 +9,11 @@ use crate::core::settings::AppSettings;
 use crate::core::types::{ActionItem, ResultItem, ViewMode};
 use crate::inspector::build_inspector_for_item;
 use crate::ui_bridge::{
-    apply_inspector_snapshot, clear_inspector_ui, refresh_favorites_dock, resolve_row_swatch,
-    sync_action_target_header,
+    apply_inspector_snapshot, clear_inspector_ui, model_of, refresh_favorites_dock,
+    resolve_row_swatch, sync_action_target_header,
 };
 use crate::{AppWindow, UiActionItem, UiResultItem};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,6 +60,11 @@ pub fn submit_query(
     }
 }
 
+pub(super) fn show_mode_label(win: &AppWindow, mode: &ViewMode) {
+    win.set_mode_label(SharedString::from(mode.label()));
+    win.set_mode_icon(SharedString::from(crate::plugins::mode_icon(mode)));
+}
+
 fn breadcrumb(mode: &ViewMode, empty: bool, count: usize) -> SharedString {
     let (one, many) = match mode {
         ViewMode::AiChat => return SharedString::new(),
@@ -88,6 +93,9 @@ fn section_for_row(resp: &QueryResponse, idx: usize, item: &ResultItem) -> &'sta
                 _ => "Results",
             };
         }
+    }
+    if item.provider_id == crate::plugins::PROVIDER_ID {
+        return crate::plugins::list_heading(&item.id);
     }
     section_for_provider(item.provider_id, &item.badge)
 }
@@ -158,6 +166,24 @@ fn project_rows(
     (rows, icon_jobs)
 }
 
+/// Touches only the rows that differ. Replacing the whole model makes Slint rebuild and redraw
+/// every row, also the ones that stay as they were.
+fn show_rows(model: &VecModel<UiResultItem>, rows: Vec<UiResultItem>) {
+    let shown = model.row_count();
+    for idx in (rows.len()..shown).rev() {
+        model.remove(idx);
+    }
+    let mut rows = rows.into_iter();
+    for (idx, row) in rows.by_ref().take(shown).enumerate() {
+        if model.row_data(idx).as_ref() != Some(&row) {
+            model.set_row_data(idx, row);
+        }
+    }
+    if rows.len() > 0 {
+        model.extend(rows);
+    }
+}
+
 pub fn apply_query_response(
     rt: &Arc<SharedRuntime>,
     ui: &Rc<RefCell<UiState>>,
@@ -180,13 +206,14 @@ pub fn apply_query_response(
         && win.get_query().is_empty()
     {
         clear_results(ui, &win);
-        win.set_mode_label(SharedString::from(resp.mode.label()));
+        show_mode_label(&win, &resp.mode);
         win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
         win.set_is_split_mode(false);
         win.set_show_file_filter(false);
         sync_window_geometry_with_settings(rt, &win, &settings);
         return;
     }
+    rt.icons.forget_waiting();
     let (rows, pending) = project_rows(rt, &settings, &resp, effective_scale_factor(rt, &win));
     let result_count = rows.len();
     let model = {
@@ -196,11 +223,11 @@ pub fn apply_query_response(
         st.selected_index = 0;
         st.result_model.clone()
     };
-    model.set_vec(rows);
+    show_rows(&model, rows);
     win.set_results(ModelRc::from(model));
     win.set_selected_index(0);
     win.set_is_loading(false);
-    win.set_mode_label(SharedString::from(resp.mode.label()));
+    show_mode_label(&win, &resp.mode);
     win.set_placeholder_text(SharedString::from(resp.mode.placeholder()));
     win.set_is_split_mode(resp.mode.is_split_mode());
     win.set_show_file_filter(matches!(resp.mode, ViewMode::Files));
@@ -217,10 +244,13 @@ pub fn apply_query_response(
 }
 
 fn supports_pin_and_hotkey(item: &ResultItem) -> bool {
-    matches!(
-        item.provider_id,
-        "apps" | "system_commands" | "window_commands" | "quicklinks"
-    ) && !matches!(item.id.as_str(), "ql:manage" | "snip:manage")
+    match item.provider_id {
+        "apps" | "system_commands" | "window_commands" | "quicklinks" => {
+            !matches!(item.id.as_str(), "ql:manage" | "snip:manage")
+        }
+        crate::plugins::PROVIDER_ID => item.id.starts_with(crate::plugins::STABLE_PREFIX),
+        _ => false,
+    }
 }
 
 pub fn sync_selection_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
@@ -390,5 +420,5 @@ fn set_actions_model(win: &AppWindow, actions: &[ActionItem], filter: &str) {
             destructive: a.destructive,
         })
         .collect();
-    win.set_actions(ModelRc::new(VecModel::from(rows)));
+    win.set_actions(model_of(win.get_actions(), rows));
 }

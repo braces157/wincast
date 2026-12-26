@@ -67,7 +67,7 @@ pub fn enter_mode(
     win.set_query(SharedString::from(initial_query.as_str()));
     sync_mode_chrome(rt, ui, win);
     submit_query(rt, ui, win, initial_query);
-    win.invoke_focus_input();
+    win.invoke_focus_at_end();
 }
 
 pub fn reset_to_root_state(
@@ -105,7 +105,7 @@ pub(super) fn sync_mode_chrome(
 ) {
     let mode = ui.borrow().mode.clone();
     let prefs = rt.engine.prefs();
-    win.set_mode_label(SharedString::from(mode.label()));
+    super::query::show_mode_label(win, &mode);
     win.set_placeholder_text(SharedString::from(mode.placeholder()));
     win.set_is_split_mode(mode.is_split_mode());
     win.set_show_file_filter(matches!(mode, ViewMode::Files));

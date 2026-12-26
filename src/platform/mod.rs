@@ -2,6 +2,7 @@ pub mod credentials;
 pub mod icons;
 pub mod launch;
 pub mod message_loop;
+pub mod notice;
 pub mod paste;
 pub mod startup;
 pub mod virtual_desktop;

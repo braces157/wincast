@@ -51,8 +51,8 @@ export component SettingsGeneralTab inherits VerticalLayout {
                     background: root.recording_keybind == "launcher_hotkey"
                         ? Theme.accent_soft_bg
                         : (custom_hk_ta.has-hover ? Theme.row_selected_bg : Theme.surface_input);
-                    border-width: 1px;
-                    border-color: root.recording_keybind == "launcher_hotkey" ? Theme.accent : Theme.divider;
+                    border-width: root.recording_keybind == "launcher_hotkey" ? 1px : 0px;
+                    border-color: Theme.accent;
 
                     custom_hk_txt := Text {
                         width: 100%;
@@ -60,7 +60,7 @@ export component SettingsGeneralTab inherits VerticalLayout {
                         text: root.recording_keybind == "launcher_hotkey"
                             ? "Press keys…"
                             : (root.state.hotkey_label != "" ? root.state.hotkey_label : "Record Custom");
-                        font-family: root.recording_keybind == "launcher_hotkey" ? Theme.font_sans : Theme.font_mono;
+                        font-family: Theme.font_sans;
                         font-size: 11px;
                         font-weight: 500;
                         color: root.recording_keybind == "launcher_hotkey" ? Theme.accent : Theme.text_primary;

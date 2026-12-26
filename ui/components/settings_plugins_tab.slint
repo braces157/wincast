@@ -1,0 +1,195 @@
+import { Theme, UiPluginRow } from "../theme.slint";
+import { IconBadge } from "icon_badge.slint";
+import {
+    SettingsButton, SettingsCard, SettingsHeading, SettingsInput,
+    SettingsRow, SettingsSegments, SettingsToggle, SegmentedChip,
+} from "settings_controls.slint";
+
+component PluginRow inherits Rectangle {
+    in property <UiPluginRow> plugin;
+    callback toggled(bool);
+    callback try_example();
+
+    height: 50px;
+    border-radius: Theme.radius_row;
+    background: Theme.surface_card;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 12px;
+        spacing: 11px;
+        alignment: stretch;
+
+        IconBadge {
+            y: (parent.height - self.height) / 2;
+            tile_size: 28px;
+            tile_radius: 7px;
+            icon_key: root.plugin.icon_key;
+            opacity: root.plugin.enabled ? 1.0 : 0.5;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.plugin.name;
+                font-family: Theme.font_sans;
+                font-size: 12.5px;
+                font-weight: 500;
+                color: root.plugin.enabled ? Theme.text_primary : Theme.text_muted;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.plugin.about;
+                font-family: Theme.font_sans;
+                font-size: 11px;
+                color: Theme.text_muted;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: min(196px, example_txt.preferred-width + 16px);
+            height: 22px;
+            border-radius: Theme.radius_keycap;
+            background: example_touch.pressed
+                ? Theme.row_pressed_bg
+                : (example_touch.has-hover ? Theme.row_selected_bg : Theme.keycap_bg);
+
+            example_txt := Text {
+                x: 8px;
+                width: parent.width - 16px;
+                height: 100%;
+                text: root.plugin.example;
+                font-family: Theme.font_mono;
+                font-size: 10.5px;
+                color: root.plugin.enabled ? Theme.text_secondary : Theme.text_muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            example_touch := TouchArea {
+                enabled: root.plugin.enabled;
+                mouse-cursor: pointer;
+                clicked => { root.try_example(); }
+            }
+        }
+
+        SettingsToggle {
+            y: (parent.height - self.height) / 2;
+            checked: root.plugin.enabled;
+            toggled(on) => { root.toggled(on); }
+        }
+    }
+}
+
+export component SettingsPluginsTab inherits VerticalLayout {
+    in property <[UiPluginRow]> plugins;
+    in property <bool> all_enabled: true;
+    in property <string> summary: "";
+    in-out property <int> group: 0;
+    in-out property <string> filter: "";
+
+    callback toggled(string, bool);
+    callback master_toggled(bool);
+    callback set_shown(bool);
+    callback list_changed();
+    callback try_example(string);
+
+    padding: 0px;
+    spacing: 12px;
+    alignment: start;
+
+    changed filter => { root.list_changed(); }
+    changed group => { root.list_changed(); }
+
+    SettingsHeading { text: "Plugins"; }
+
+    SettingsCard {
+        SettingsRow {
+            title: "Use Plugins";
+            subtitle: "Type a plugin's word in the search box to use it. Plugins run only when called, so unused ones cost nothing.";
+            show_divider: false;
+
+            SettingsToggle {
+                checked: root.all_enabled;
+                toggled(on) => { root.master_toggled(on); }
+            }
+        }
+    }
+
+    SettingsInput {
+        text <=> root.filter;
+        placeholder: "Search plugins…";
+    }
+
+    SettingsSegments {
+        SegmentedChip { label: "All"; active: root.group == 0; clicked => { root.group = 0; } }
+        SegmentedChip { label: "Everyday"; active: root.group == 1; clicked => { root.group = 1; } }
+        SegmentedChip { label: "Text"; active: root.group == 2; clicked => { root.group = 2; } }
+        SegmentedChip { label: "Developer"; active: root.group == 3; clicked => { root.group = 3; } }
+        SegmentedChip { label: "System"; active: root.group == 4; clicked => { root.group = 4; } }
+        SegmentedChip { label: "Web"; active: root.group == 5; clicked => { root.group = 5; } }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: stretch;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.summary;
+            font-family: Theme.font_sans;
+            font-size: 11.5px;
+            color: Theme.text_muted;
+            vertical-alignment: center;
+        }
+
+        SettingsButton {
+            label: "Turn On Listed";
+            clicked => { root.set_shown(true); }
+        }
+
+        SettingsButton {
+            label: "Turn Off Listed";
+            clicked => { root.set_shown(false); }
+        }
+    }
+
+    if root.plugins.length == 0: Text {
+        text: "No plugin matches \"" + root.filter + "\".";
+        font-family: Theme.font_sans;
+        font-size: 12px;
+        color: Theme.text_muted;
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        for row in root.plugins: VerticalLayout {
+            spacing: 6px;
+
+            if row.heading != "": Text {
+                height: 24px;
+                text: row.heading;
+                font-family: Theme.font_sans;
+                font-size: 11.5px;
+                font-weight: 600;
+                color: Theme.text_secondary;
+                vertical-alignment: bottom;
+            }
+
+            PluginRow {
+                plugin: row;
+                toggled(on) => { root.toggled(row.id, on); }
+                try_example => { root.try_example(row.example); }
+            }
+        }
+    }
+}

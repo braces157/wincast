@@ -1,4 +1,6 @@
-use super::{NTFS_SERVICE_NAME, server::run_ntfs_pipe_server, to_wide_null};
+use super::{
+    NTFS_SERVICE_NAME, install::installed_index_path, server::run_ntfs_pipe_server, to_wide_null,
+};
 use anyhow::{Context, Result};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +37,7 @@ pub fn run_windows_service_dispatcher() -> Result<()> {
 pub fn run_foreground_ntfs_server() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
-    let res = run_ntfs_pipe_server(stop, stop_event);
+    let res = run_ntfs_pipe_server(stop, stop_event, None);
     let _ = unsafe { CloseHandle(stop_event) };
     res
 }
@@ -61,7 +63,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     report_service_state(status_handle, SERVICE_START_PENDING, 0, 3000);
     report_service_state(status_handle, SERVICE_RUNNING, 0, 0);
 
-    let _ = run_ntfs_pipe_server(stop, stop_event);
+    let _ = run_ntfs_pipe_server(stop, stop_event, Some(installed_index_path()));
 
     report_service_state(status_handle, SERVICE_STOPPED, 0, 0);
     let _ = unsafe { CloseHandle(stop_event) };

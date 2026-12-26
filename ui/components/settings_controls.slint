@@ -2,6 +2,7 @@ import { Theme } from "../theme.slint";
 
 export component SettingsToggle inherits Rectangle {
     in property <bool> checked: false;
+    in property <bool> disabled: false;
     callback toggled(bool);
 
     width: 36px;
@@ -21,7 +22,8 @@ export component SettingsToggle inherits Rectangle {
     }
 
     TouchArea {
-        mouse-cursor: pointer;
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
         clicked => {
             root.toggled(!root.checked);
         }
@@ -38,14 +40,12 @@ export component SettingsButton inherits Rectangle {
     width: btn_txt.preferred-width + 22px;
     border-radius: Theme.radius_pill;
     background: root.destructive
-        ? (btn_touch.pressed || btn_touch.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        ? (btn_touch.pressed || btn_touch.has-hover ? Theme.destructive_selected_bg : Theme.keycap_bg)
         : root.primary
         ? Theme.btn_primary_bg
         : (btn_touch.pressed
             ? Theme.row_pressed_bg
-            : (btn_touch.has-hover ? Theme.row_selected_bg : Theme.surface_pill));
-    border-width: root.primary ? 0px : 1px;
-    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+            : (btn_touch.has-hover ? Theme.row_pressed_bg : Theme.keycap_bg));
     animate background { duration: 90ms; easing: ease-out; }
 
     btn_txt := Text {
@@ -152,7 +152,7 @@ export component SegmentedChip inherits Rectangle {
         text: root.label;
         font-family: Theme.font_sans;
         font-size: 11px;
-        font-weight: root.active ? 600 : 400;
+        font-weight: root.active ? 500 : 400;
         color: root.active ? Theme.text_selected_primary : Theme.text_secondary;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -169,6 +169,9 @@ export component SettingsRow inherits Rectangle {
     in property <string> title: "";
     in property <string> subtitle: "";
     in property <bool> show_divider: true;
+    in property <bool> disabled: false;
+
+    opacity: root.disabled ? 0.46 : 1.0;
 
     VerticalLayout {
         spacing: 0px;
@@ -179,8 +182,8 @@ export component SettingsRow inherits Rectangle {
         }
 
         HorizontalLayout {
-            padding-top: 9px;
-            padding-bottom: 9px;
+            padding-top: 8px;
+            padding-bottom: 8px;
             padding-left: 12px;
             padding-right: 12px;
             spacing: 12px;
@@ -227,8 +230,6 @@ export component SettingsRow inherits Rectangle {
 export component SettingsCardFrame inherits Rectangle {
     border-radius: Theme.radius_row;
     background: Theme.surface_card;
-    border-width: 1px;
-    border-color: Theme.divider;
     clip: true;
 
     VerticalLayout {

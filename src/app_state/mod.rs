@@ -16,12 +16,12 @@ use crate::extensions::host::ExtensionHost;
 use crate::indexer::FileIndexManager;
 use crate::platform::icons::IconLoader;
 use crate::platform::message_loop::MessageLoopHandle;
-use crate::platform::window_host::WindowHost;
+use crate::platform::window_host::{WindowHost, apply_tool_window_style};
 use crate::providers::apps::AppsProvider;
 use crate::providers::windows_open::OpenWindowsProvider;
 use crate::{AppWindow, UiResultItem};
 use slint::{ComponentHandle, Image, SharedString, Timer, TimerMode, VecModel, Weak};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -119,29 +119,32 @@ impl SharedRuntime {
     }
 }
 
-static LAST_WS_TRIM_SECS: AtomicU64 = AtomicU64::new(0);
-
-fn trim_working_set_throttled() {
-    const WS_TRIM_INTERVAL_SECS: u64 = 30;
-    let now = crate::core::now_epoch_secs().max(0) as u64;
-    let last = LAST_WS_TRIM_SECS.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < WS_TRIM_INTERVAL_SECS {
-        return;
+/// Gives idle memory back to Windows once the launcher has stayed hidden for a while. People often
+/// reopen it right after hiding it, and the pages would then only have to be fetched again.
+pub fn release_memory_when_idle(win: &AppWindow) {
+    const IDLE: Duration = Duration::from_secs(10);
+    thread_local! {
+        static HIDES: Cell<u32> = const { Cell::new(0) };
     }
-    if LAST_WS_TRIM_SECS
-        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    // SAFETY: Compacting the process heap and emptying our own working set after the
-    // launcher is hidden releases idle UI pages back to Windows. Failures are harmless.
-    unsafe {
-        if let Ok(heap) = GetProcessHeap() {
-            let _ = HeapCompact(heap, HEAP_NONE);
+    let hide = HIDES.get().wrapping_add(1);
+    HIDES.set(hide);
+    let win = win.as_weak();
+    Timer::single_shot(IDLE, move || {
+        let still_hidden = win.upgrade().is_some_and(|win| !win.get_is_open());
+        if !still_hidden || HIDES.get() != hide {
+            return;
         }
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
-    }
+        crate::with_ui_ctx(|rt, _, _| rt.icons.release_previews());
+        crate::ui_bridge::release_symbols();
+        // SAFETY: Compacting the process heap and emptying our own working set only hands
+        // unused pages back. Failures are harmless.
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                let _ = HeapCompact(heap, HEAP_NONE);
+            }
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    });
 }
 
 pub fn hide_immediately(rt: &Arc<SharedRuntime>, win: &AppWindow) {
@@ -157,8 +160,13 @@ pub fn hide_immediately(rt: &Arc<SharedRuntime>, win: &AppWindow) {
     win.set_has_preview_image(false);
     win.set_preview_loading(false);
     rt.host.hide_launcher();
+    // Slint must know too. Its redraw timer retries at the monitor refresh rate until a
+    // paint arrives, and Windows never paints a window hidden behind Slint's back.
+    let _ = win.hide();
+    apply_tool_window_style(rt.host.launcher_hwnd());
     let _ = rt.ext_host.reap_idle();
-    trim_working_set_throttled();
+    crate::plugins::release_caches();
+    release_memory_when_idle(win);
 }
 
 pub fn hide_and_release_ui(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &AppWindow) {
@@ -229,7 +237,10 @@ pub fn wake_launcher(rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiState>>, win: &A
     } else {
         sync_window_geometry_for_window(rt, win);
     }
+    // Win32 first: it records the window to paste back into before ours takes the foreground.
     rt.host.show_launcher();
+    let _ = win.show();
+    apply_tool_window_style(rt.host.launcher_hwnd());
     win.window().request_redraw();
     let host = Arc::clone(&rt.host);
     Timer::single_shot(Duration::from_millis(250), move || {
@@ -257,13 +268,13 @@ pub fn show_toast(
 ) {
     win.set_toast_message(SharedString::from(msg));
     win.set_toast_is_warning(warning);
+    win.set_toast_visible(true);
     let w_weak = win_weak.clone();
     ui.borrow()
         .toast_timer
         .start(TimerMode::SingleShot, Duration::from_secs(3), move || {
             if let Some(w) = w_weak.upgrade() {
-                w.set_toast_message(SharedString::new());
-                w.set_toast_is_warning(false);
+                w.set_toast_visible(false);
             }
         });
 }

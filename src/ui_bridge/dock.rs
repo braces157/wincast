@@ -2,8 +2,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use slint::{Image, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{Image, Model, SharedString, Weak};
 
+use super::model_of;
 use crate::app_state::{
     SharedRuntime, UiState, effective_scale_factor, handle_outcome, physical_icon_px,
     rgba_to_image_sized, show_toast, submit_query,
@@ -34,7 +35,7 @@ pub fn refresh_favorites_dock(
 
     for (idx, c) in candidates.into_iter().enumerate() {
         let (icon, has_icon, icon_key) = match &c.icon_source {
-            IconSource::ShellPath(p) => rt.icons.get_cached_arc(p).map_or_else(
+            IconSource::ShellPath(p) => rt.icons.get_cached(p).map_or_else(
                 || {
                     icon_jobs.push((idx, p.clone(), c.id.clone()));
                     (Image::default(), false, "open_window".to_string())
@@ -57,7 +58,7 @@ pub fn refresh_favorites_dock(
     }
 
     ui.borrow_mut().dock_targets = targets;
-    win.set_dock_items(ModelRc::new(VecModel::from(rows)));
+    win.set_dock_items(model_of(win.get_dock_items(), rows));
 
     for (dock_idx, key, expected_id) in icon_jobs {
         let w_weak = win_weak.clone();

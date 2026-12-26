@@ -147,6 +147,31 @@ fn assert_fixed_size(win: &AppWindow, host: &WindowHost, stage: &str) {
     );
 }
 
+const SETTINGS_TABS: [(i32, &str); 8] = [
+    (0, "general"),
+    (2, "hotkeys"),
+    (3, "shortcuts"),
+    (4, "library"),
+    (5, "search"),
+    (6, "ai"),
+    (7, "about"),
+    (8, "plugins"),
+];
+
+/// Main-search queries that show plugin rows, details and pictures. None of them reads
+/// personal data from this PC.
+const PLUGIN_SCENES: [(&str, &str); 9] = [
+    ("browse", ""),
+    ("emoji", "emoji heart"),
+    ("time", "time 5pm london in tokyo"),
+    ("qr", "qr https://github.com/braces157/wincast"),
+    ("color", "color tomato"),
+    ("calendar", "cal february 2027"),
+    ("cron", "cron 0 9 * * 1-5"),
+    ("case", "case hello big world"),
+    ("windows-settings", "bluetooth"),
+];
+
 #[test]
 #[ignore]
 fn render_visual_verification_snapshots() {
@@ -229,6 +254,7 @@ fn render_visual_verification_snapshots() {
     let providers: Vec<Arc<dyn Provider>> = vec![
         Arc::new(CalculatorProvider::new(Arc::clone(&storage))),
         Arc::new(UtilitiesProvider::new()),
+        Arc::new(crate::plugins::PluginsProvider::new(Arc::clone(&storage))),
         apps.clone(),
         open_windows.clone(),
         Arc::new(WindowCommandsProvider::new()),
@@ -262,7 +288,7 @@ fn render_visual_verification_snapshots() {
         worker: Mutex::new(None),
     });
     let ui = Rc::new(RefCell::new(UiState::new()));
-    let app = AppWindow::new().expect("create AppWindow");
+    let app = crate::ui_bridge::create_window().expect("create AppWindow");
     sw.set_size(PhysicalSize::new(1840, 1160));
     sw.dispatch_event(SlintWindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
 
@@ -353,6 +379,32 @@ fn render_visual_verification_snapshots() {
     );
     app.set_action_panel_open(false);
 
+    for dark in [true, false] {
+        app.set_dark_mode(dark);
+        let (theme, backdrop) = if dark {
+            ("dark", DARK_BG)
+        } else {
+            ("light", LIGHT_BG)
+        };
+        for (name, query) in PLUGIN_SCENES {
+            let browse = name == "browse";
+            let mode = if browse {
+                crate::plugins::browse_mode()
+            } else {
+                ViewMode::Root
+            };
+            app.set_mode_label(mode.label().into());
+            ui.borrow_mut().mode = mode;
+            app.set_query(SharedString::from(query));
+            run_sync_query(&rt, &ui, &app, query);
+            assert_fixed_size(&app, &rt.host, name);
+            let path = out_dir.join(format!("plugin-{name}-{theme}.png"));
+            render_shot(&sw, &clock_ms, &path, backdrop);
+        }
+    }
+    app.set_dark_mode(true);
+    app.set_mode_label(SharedString::new());
+
     open_settings_view(&rt, &app);
     app.set_settings_tab(1);
     assert_fixed_size(&app, &rt.host, "settings_appearance_dark");
@@ -362,6 +414,15 @@ fn render_visual_verification_snapshots() {
         &out_dir.join("settings-appearance-dark.png"),
         DARK_BG,
     );
+    for (tab, name) in SETTINGS_TABS {
+        app.set_settings_tab(tab);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join(format!("settings-{name}-dark.png")),
+            DARK_BG,
+        );
+    }
 
     {
         let mut s = rt.settings.write().unwrap_or_else(|e| e.into_inner());
@@ -379,6 +440,15 @@ fn render_visual_verification_snapshots() {
         &out_dir.join("settings-appearance-light.png"),
         LIGHT_BG,
     );
+    for (tab, name) in SETTINGS_TABS {
+        app.set_settings_tab(tab);
+        render_shot(
+            &sw,
+            &clock_ms,
+            &out_dir.join(format!("settings-{name}-light.png")),
+            LIGHT_BG,
+        );
+    }
 
     close_settings_view(&rt, &app);
     ui.borrow_mut().mode = ViewMode::Root;
@@ -403,7 +473,7 @@ fn render_visual_verification_snapshots() {
     app.set_query(SharedString::new());
     run_sync_query(&rt, &ui, &app, "");
 
-    let app_icon_256 = synthetic_curved_app_icon_256();
+    let app_icon_256 = Arc::new(synthetic_curved_app_icon_256());
     let row_px = crate::app_state::physical_icon_px(28.0, 1.75);
     let hero_px = crate::app_state::physical_icon_px(48.0, 1.75);
     assert_eq!((row_px, hero_px), (49, 84));

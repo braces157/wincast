@@ -1,59 +1,90 @@
-use super::{FileArena, FileNode, MAX_NAME_LEN, NO_PARENT};
+use super::names::{IN_USE, NewNames, UNUSED};
+use super::{FileArena, FileNode, NO_PARENT};
 use std::collections::HashMap;
 
 impl FileArena {
-    pub(super) fn compacted_storage(&self) -> (Vec<FileNode>, Vec<u8>, Vec<u32>) {
-        let old_len = self.nodes.len();
-        let mut old_to_new = vec![NO_PARENT; old_len];
-        let mut nodes = Vec::with_capacity(self.alive_count);
-        let mut names_capacity = 0usize;
-        for (old_idx, &node) in self.nodes.iter().enumerate() {
-            if node.is_alive() {
-                old_to_new[old_idx] = nodes.len() as u32;
-                nodes.push(node);
-                names_capacity += node.name_len() as usize;
-            }
+    /// Starts loading a whole disk. Nothing can be looked up by name until `finish_loading`.
+    pub fn begin_loading(&mut self) {
+        let old = std::mem::take(&mut self.names);
+        let mut names = NewNames::default();
+        for at in 0..self.nodes.len() {
+            let name = names.add(&old.real(self.nodes[at].name()));
+            self.nodes.edit(at).set_name(name);
         }
-        let mut names = Vec::with_capacity(names_capacity);
-        for node in &mut nodes {
-            let name_start = node.name_off as usize;
-            let name_end = name_start.saturating_add(node.name_len() as usize);
-            let name_slice = self.names.get(name_start..name_end).unwrap_or(&[]);
-            node.name_off = names.len() as u32;
-            let name_len = name_slice.len().min(MAX_NAME_LEN) as u16;
-            node.set_name_len(name_len);
-            names.extend_from_slice(&name_slice[..name_len as usize]);
-            if node.parent != NO_PARENT {
-                node.parent = old_to_new
-                    .get(node.parent as usize)
-                    .copied()
-                    .unwrap_or(NO_PARENT);
-            }
-        }
-        (nodes, names, old_to_new)
+        self.groups = Vec::new().into();
+        self.renamed = Vec::new();
+        self.loose = HashMap::new();
+        self.loading = Some(names);
     }
 
+    pub fn finish_loading(&mut self) {
+        let Some(names) = self.loading.take() else {
+            return;
+        };
+        self.update_contents();
+        let mut new_ids = self.names_in_use(names.len());
+        self.names = names.into_sorted(&mut new_ids);
+        self.regroup(&new_ids);
+    }
+
+    /// Drops removed entries and sorts the rest by name.
     pub fn compact(&mut self) {
-        self.names_intern = None;
-        let had_path_index = !self.path_index.is_empty();
-        let (nodes, names, old_to_new) = self.compacted_storage();
-        self.nodes = nodes;
+        self.update_contents();
+        let mut new_ids = self.names_in_use(self.names.len());
+        let names = self.names.sorted_again(self.sorted_names(), &mut new_ids);
         self.names = names;
-        self.alive_count = self.nodes.len();
-        if !self.frn_store.is_empty() {
-            self.frn_store.remap(&old_to_new);
+        self.regroup(&new_ids);
+    }
+
+    fn names_in_use(&self, count: usize) -> Vec<u32> {
+        let mut ids = vec![UNUSED; count];
+        for node in self.nodes.iter().filter(|node| node.is_alive()) {
+            ids[node.name() as usize] = IN_USE;
         }
-        if had_path_index {
-            self.path_index = HashMap::with_capacity(self.alive_count);
-            self.rebuild_path_index();
-        } else {
-            self.path_index = HashMap::new();
+        ids
+    }
+
+    /// Puts the entries in the order of their names, which are sorted already.
+    fn regroup(&mut self, new_names: &[u32]) {
+        let alive = |node: &FileNode| node.is_alive();
+        let mut groups = vec![0u32; self.names.len() + 1];
+        for node in self.nodes.iter().copied().filter(alive) {
+            groups[new_names[node.name() as usize] as usize + 1] += 1;
         }
-        self.recompute_depths();
-        self.nodes.shrink_to_fit();
-        self.names.shrink_to_fit();
-        self.frn_store.shrink_to_fit();
-        self.path_index.shrink_to_fit();
+        for name in 1..groups.len() {
+            groups[name] += groups[name - 1];
+        }
+
+        let mut next = groups.clone();
+        let mut new_nodes = vec![NO_PARENT; self.nodes.len()];
+        for (node, new) in self.nodes.iter().zip(&mut new_nodes) {
+            if node.is_alive() {
+                let slot = &mut next[new_names[node.name() as usize] as usize];
+                *new = *slot;
+                *slot += 1;
+            }
+        }
+        drop(next);
+
+        let mut nodes = vec![FileNode::new(NO_PARENT, 0, false, 0); self.alive_count];
+        for (mut node, &new) in self.nodes.iter().copied().zip(&new_nodes) {
+            if new != NO_PARENT {
+                node.set_name(new_names[node.name() as usize]);
+                if node.parent != NO_PARENT {
+                    node.parent = new_nodes[node.parent as usize];
+                }
+                nodes[new as usize] = node;
+            }
+        }
+        // Files are found by folder and name. Only folders need their number kept.
+        self.frn_store.sort(|idx| {
+            let new = *new_nodes.get(idx as usize)?;
+            (new != NO_PARENT && nodes[new as usize].is_dir()).then_some(new)
+        });
+        self.nodes = nodes.into();
+        self.groups = groups.into();
+        self.renamed = Vec::new();
+        self.loose = HashMap::new();
         self.roots.shrink_to_fit();
         self.cursors.shrink_to_fit();
     }

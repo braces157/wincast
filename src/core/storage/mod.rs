@@ -1,5 +1,6 @@
 mod clipboard;
 mod library;
+mod plugin_entries;
 mod retention;
 mod schema;
 #[cfg(test)]
@@ -10,6 +11,7 @@ pub use crate::core::{
     decay_score, expand_quicklink, expand_snippet, now_epoch_secs, url_encode_component,
 };
 use anyhow::Result;
+pub use plugin_entries::PluginEntry;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 
@@ -18,7 +20,10 @@ pub const CLIPBOARD_MAX_UNPINNED: usize = 500;
 // Execution IDs can carry arbitrary user text. Keep this policy shared by
 // ranking and every write path, including direct storage callers.
 pub(super) fn frecency_identity(id: &str) -> Option<&str> {
-    if id.starts_with("util:copy:") || id.starts_with("util:secret:") {
+    if id.starts_with("util:copy:")
+        || id.starts_with("util:secret:")
+        || id.starts_with(crate::plugins::EPHEMERAL_PREFIX)
+    {
         return None;
     }
     if id.starts_with("ai:ask:") {

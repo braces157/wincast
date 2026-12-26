@@ -343,9 +343,9 @@ fn entry_to_result(
             ("pin", "Pinned")
         } else {
             match kind {
-                ClipboardFilter::Colors => ("theme", "Color"),
+                ClipboardFilter::Colors => ("color", "Color"),
                 ClipboardFilter::Links => ("quicklinks", "Link"),
-                _ => ("clipboard", "Text"),
+                _ => ("text", "Text"),
             }
         };
         (

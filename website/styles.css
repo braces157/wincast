@@ -167,13 +167,15 @@ kbd {
 .hero-title {
   font-size: clamp(3rem, 7.6vw, 7.25rem);
   line-height: 1;
-  letter-spacing: -0.05em;
-  font-weight: 800;
+  letter-spacing: -0.04em;
+  font-family: "Archivo", var(--font);
+  font-weight: 500;
 }
 .hero-title .line { display: block; white-space: nowrap; }
 
 .hk { display: inline-flex; gap: 0.14em; vertical-align: 0.1em; margin-right: 0.04em; }
 .cap {
+  font-family: var(--font);
   font-size: 0.42em;
   height: 1.9em;
   min-width: 2.6em;
@@ -600,9 +602,10 @@ kbd {
   display: grid;
   place-items: center;
   transition: transform 115ms cubic-bezier(0.16, 1, 0.3, 1);
+  color: #E4E6EC;
 }
-.l-dock-ic svg { width: 34px; height: 34px; }
-.l-dock-btn:hover .l-dock-ic { transform: translateY(-2px); }
+.l-dock-ic svg { width: 24px; height: 24px; }
+.l-dock-btn:hover .l-dock-ic { transform: translateY(-2px); color: #FFFFFF; }
 .l-dock-btn:active .l-dock-ic { transform: translateY(1px); }
 .l-dock-pin-box {
   position: relative;
@@ -701,6 +704,8 @@ kbd {
 .li-hero { display: flex; align-items: center; gap: 11px; }
 .li-hero-ic { width: 38px; height: 38px; flex: none; display: grid; place-items: center; }
 .li-hero-ic svg { width: 38px; height: 38px; }
+.li-hero-cmd { width: 28px; color: #E4E6EC; }
+.li-hero-cmd svg { width: 28px; height: 28px; }
 .li-hero-txt { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .li-hero-txt strong { font-size: 0.92rem; font-weight: 600; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .li-hero-txt span { font-size: 0.72rem; color: #8D91A0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -830,10 +835,9 @@ kbd {
   display: grid;
   place-items: center;
 }
-.l-icon-craft svg { width: 24px; height: 24px; }
 .l-icon-app svg { width: 21px; height: 21px; }
-.l-icon-cmd { color: #A8A8B2; }
-.l-icon-cmd svg { width: 16px; height: 16px; }
+.l-icon-cmd { color: #E4E6EC; }
+.l-icon-cmd svg { width: 20px; height: 20px; }
 .l-item.active .l-icon-cmd { color: #FFFFFF; }
 .l-swatch {
   width: 20px;
@@ -880,10 +884,11 @@ kbd {
   min-width: 0;
 }
 .l-fav {
-  font-size: 0.68rem;
+  display: grid;
   color: #F5C451;
   flex: none;
 }
+.l-fav svg { width: 12px; height: 12px; }
 .l-type {
   margin-left: auto;
   color: #8D91A0;
@@ -909,7 +914,7 @@ kbd {
 }
 .l-list-pane .l-calc { background: transparent; border-color: transparent; }
 .l-calc-ic { width: 28px; height: 28px; }
-.l-calc-ic svg { width: 28px; height: 28px; }
+.l-calc-ic svg { width: 24px; height: 24px; }
 .l-calc-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .l-calc-expr { font-family: var(--mono); font-size: 0.78rem; color: #B0B4C0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .l-calc-hint { font-size: 0.68rem; color: #8D91A0; }
@@ -1573,7 +1578,7 @@ kbd {
   color: #F0F0F2;
   flex: none;
 }
-.sc-snap-search svg { width: 14px; height: 14px; color: var(--accent); }
+.sc-snap-search svg { width: 16px; height: 16px; }
 .sc-snap-pills { display: flex; gap: 4px; flex-wrap: wrap; }
 .sc-snap-pill {
   display: inline-flex;
@@ -1822,8 +1827,8 @@ kbd {
 }
 .set-nav-btn { cursor: pointer; transition: background-color 95ms ease-out, color 95ms ease-out; }
 .set-nav-btn:hover { background: rgba(255, 255, 255, 0.048); color: #F2F3F7; }
-.sn-ic { width: 15px; height: 15px; flex: none; display: grid; place-items: center; color: #8A8A94; }
-.sn-ic svg { width: 14px; height: 14px; }
+.sn-ic { width: 16px; height: 16px; flex: none; display: grid; place-items: center; color: #8A8A94; }
+.sn-ic svg { width: 16px; height: 16px; }
 .sn-brand { width: 15px; height: 15px; flex: none; }
 .set-nav .on { background: rgba(255, 255, 255, 0.085); color: #FFFFFF; font-weight: 600; }
 .set-nav .on::before {
@@ -2162,7 +2167,8 @@ kbd {
   .desk-launcher { width: 92%; top: 4%; }
   .l-dock { padding: 5px 8px; gap: 2px; }
   .l-dock-btn { height: 54px; font-size: 0.65rem; }
-  .l-dock-ic, .l-dock-ic svg { width: 26px; height: 26px; }
+  .l-dock-ic { width: 26px; height: 26px; }
+  .l-dock-ic svg { width: 20px; height: 20px; }
   .l-dock-pin-box { width: 24px; height: 24px; margin: 1px 0; }
   .l-dock:not([hidden]) + .l-split-body { height: 280px; }
   .launcher-hero .l-item:nth-child(n+6) { display: none; }

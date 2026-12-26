@@ -1,13 +1,19 @@
-use super::{KindFilter, MatchPattern, ParsedQuery, QueryTerm, hash_ext};
+use super::{KindFilter, MatchPattern, ParsedQuery, QueryTerm};
+
+/// Nobody types this much, but any program can ask the service. The rest is left out, so that a
+/// single search cannot keep it busy for long.
+const MAX_BYTES: usize = 4_096;
+const MAX_WORDS: usize = 64;
 
 impl ParsedQuery {
     pub fn parse(input: &str) -> Self {
+        let input = &input[..input.floor_char_boundary(MAX_BYTES)];
         let mut kind = KindFilter::Any;
         let mut extensions = Vec::new();
         let mut terms = Vec::new();
         let mut needs_path = false;
 
-        for raw_tok in split_query_tokens(input) {
+        for raw_tok in split_query_tokens(input).into_iter().take(MAX_WORDS) {
             if raw_tok.is_empty() {
                 continue;
             }
@@ -29,7 +35,7 @@ impl ParsedQuery {
                 for piece in ext_arg.split([';', ',']) {
                     let clean = piece.trim().trim_start_matches('.');
                     if !clean.is_empty() {
-                        extensions.push((hash_ext(clean), clean.to_string()));
+                        extensions.push(clean.to_string());
                     }
                 }
                 continue;
@@ -107,6 +113,17 @@ impl ParsedQuery {
 
     pub fn has_positive_name_terms(&self) -> bool {
         self.terms.iter().any(|t| !t.negated && !t.match_path)
+    }
+
+    /// The plain words, to look for names that nearly contain them.
+    pub(crate) fn fuzzy_text(&self) -> String {
+        let words: Vec<&str> = self
+            .terms
+            .iter()
+            .filter(|term| !term.negated && !term.match_path)
+            .filter_map(|term| term.pattern.as_literal())
+            .collect();
+        words.join(" ")
     }
 }
 fn normalize_slashes(s: &str) -> String {

@@ -81,6 +81,7 @@ impl SearchEngine {
             folder_scope,
             favorites,
             aliases,
+            plugins,
         );
     }
 
@@ -245,6 +246,13 @@ impl SearchEngine {
         action_id: &str,
         env: &ExecEnv,
     ) -> Result<ExecOutcome> {
+        // Global hotkeys and stale search results can outlive a plugin setting change.
+        if provider_id == crate::plugins::PROVIDER_ID && action_id != "plugin_settings" {
+            let enabled = self.prefs.read().unwrap_or_else(|e| e.into_inner()).plugins;
+            if !crate::plugins::item_index(item_id).is_some_and(|i| enabled.contains(i)) {
+                anyhow::bail!("This plugin is disabled or unavailable");
+            }
+        }
         let provider = self
             .providers
             .iter()

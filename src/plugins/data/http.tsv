@@ -1,0 +1,69 @@
+100	Continue	Keep sending the request body
+101	Switching Protocols	The server agrees to upgrade, for example to WebSocket
+102	Processing	Still working on it; no response yet
+103	Early Hints	Links the browser can preload before the final response
+200	OK	The request succeeded
+201	Created	A new resource was created; see the Location header
+202	Accepted	Queued for later processing
+203	Non-Authoritative Information	A proxy changed the original response
+204	No Content	Success with an empty body
+205	Reset Content	Success; clear the form or view
+206	Partial Content	The requested byte range follows
+207	Multi-Status	Several results in one body (WebDAV)
+208	Already Reported	Members were listed earlier (WebDAV)
+226	IM Used	The body is a delta against an earlier version
+300	Multiple Choices	Several representations are available
+301	Moved Permanently	Use the new URL from now on; may change POST to GET
+302	Found	Temporarily at another URL; may change POST to GET
+303	See Other	Fetch the result with GET at another URL
+304	Not Modified	Use the cached copy
+307	Temporary Redirect	Repeat the same method at another URL this time
+308	Permanent Redirect	Repeat the same method at the new URL from now on
+400	Bad Request	The server cannot parse or accept the request
+401	Unauthorized	Sign in first; credentials are missing or wrong
+402	Payment Required	Reserved; some APIs use it for billing limits
+403	Forbidden	Signed in or not, access is refused
+404	Not Found	Nothing exists at this URL
+405	Method Not Allowed	The URL exists but not for this method; see Allow
+406	Not Acceptable	No representation matches the Accept headers
+407	Proxy Authentication Required	The proxy needs credentials
+408	Request Timeout	The client took too long to send the request
+409	Conflict	The request clashes with the current state
+410	Gone	Removed on purpose and not coming back
+411	Length Required	Send a Content-Length header
+412	Precondition Failed	An If-Match or If-Unmodified-Since check failed
+413	Content Too Large	The request body exceeds the limit
+414	URI Too Long	The URL exceeds the limit
+415	Unsupported Media Type	The Content-Type is not accepted here
+416	Range Not Satisfiable	The requested byte range does not exist
+417	Expectation Failed	The Expect header cannot be met
+418	I'm a Teapot	An April Fools' joke from RFC 2324
+421	Misdirected Request	This server does not answer for that host
+422	Unprocessable Content	Well-formed, but the values are invalid
+423	Locked	The resource is locked (WebDAV)
+424	Failed Dependency	An earlier step in the batch failed (WebDAV)
+425	Too Early	The server will not risk a replayed request
+426	Upgrade Required	Switch to the protocol in the Upgrade header
+428	Precondition Required	Send a conditional request to avoid lost updates
+429	Too Many Requests	Rate limited; wait for the Retry-After time
+431	Request Header Fields Too Large	Often caused by oversized cookies
+451	Unavailable For Legal Reasons	Blocked by a legal demand
+499	Client Closed Request	nginx: the client left before the reply
+500	Internal Server Error	The server hit an unhandled error
+501	Not Implemented	The server does not support this method
+502	Bad Gateway	The upstream server sent an invalid reply
+503	Service Unavailable	Overloaded or down for maintenance
+504	Gateway Timeout	The upstream server did not reply in time
+505	HTTP Version Not Supported	The server refuses this HTTP version
+506	Variant Also Negotiates	Content negotiation loops on the server
+507	Insufficient Storage	The server cannot store the result (WebDAV)
+508	Loop Detected	Infinite loop while processing (WebDAV)
+510	Not Extended	The request needs further extensions
+511	Network Authentication Required	Sign in to the network, as on public Wi-Fi
+520	Web Server Returned an Unknown Error	Cloudflare: empty or odd reply from the origin
+521	Web Server Is Down	Cloudflare: the origin refused the connection
+522	Connection Timed Out	Cloudflare: the origin did not answer
+523	Origin Is Unreachable	Cloudflare: no route to the origin
+524	A Timeout Occurred	Cloudflare: connected, but no reply in time
+525	SSL Handshake Failed	Cloudflare: TLS with the origin failed
+526	Invalid SSL Certificate	Cloudflare: the origin certificate is not valid

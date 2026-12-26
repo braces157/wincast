@@ -14,6 +14,7 @@ use crate::indexer::FileIndexManager;
 use crate::platform::icons::IconLoader;
 use crate::platform::startup::is_launch_at_startup_enabled;
 use crate::platform::window_host::WindowHost;
+use crate::plugins::PluginsProvider;
 use crate::providers::Provider;
 use crate::providers::apps::AppsProvider;
 use crate::providers::calculator::CalculatorProvider;
@@ -56,6 +57,7 @@ pub(super) fn build_runtime(storage: Storage) -> Arc<SharedRuntime> {
     let providers: Vec<Arc<dyn Provider>> = vec![
         Arc::new(CalculatorProvider::new(Arc::clone(&storage))),
         Arc::new(UtilitiesProvider::new()),
+        Arc::new(PluginsProvider::new(Arc::clone(&storage))),
         apps.clone(),
         open_windows.clone(),
         Arc::new(WindowCommandsProvider::new()),
@@ -67,7 +69,8 @@ pub(super) fn build_runtime(storage: Storage) -> Arc<SharedRuntime> {
             SystemCommandsProvider::new(Some(apps.refresh_handle()), Some(rebuild_files_cb))
                 .with_ntfs_status(ntfs_status_cb),
         ),
-        Arc::new(ScriptCommandsProvider::new(Vec::new())),
+        // The folder that "Open Scripts Folder" opens.
+        Arc::new(ScriptCommandsProvider::new(vec![data_dir.join("scripts")])),
         Arc::new(SmartPasteProvider::new(Arc::clone(&ai_config))),
         Arc::new(AiChatProvider::new_shared(Arc::clone(&ai_config))),
     ];

@@ -1,135 +1,55 @@
 use super::NO_PARENT;
+use super::column::Column;
 use std::collections::HashMap;
 
-/// Parallel arrays keep bulk entries at 12 bytes each.
-/// Live updates shadow the sorted entries. NO_PARENT marks a deletion.
+/// Finds the folders of one volume by the number that the file system gave them.
+///
+/// Two sorted lists need 12 bytes for each folder. Later changes shadow them, and `NO_PARENT`
+/// marks a folder that is gone.
 #[derive(Default)]
-struct VolumeFrnTable {
-    sorted_frns: Vec<u64>,
-    sorted_idxs: Vec<u32>,
-    delta: HashMap<u64, u32>,
+pub(super) struct VolumeFrnTable {
+    pub(super) frns: Column<u64>,
+    pub(super) nodes: Column<u32>,
+    pub(super) changes: HashMap<u64, u32>,
 }
 
 impl VolumeFrnTable {
     #[inline]
     fn get(&self, frn: u64) -> Option<u32> {
-        if let Some(&idx) = self.delta.get(&frn) {
-            return (idx != NO_PARENT).then_some(idx);
-        }
-        let pos = self.sorted_frns.binary_search(&frn).ok()?;
-        let idx = self.sorted_idxs[pos];
-        (idx != NO_PARENT).then_some(idx)
-    }
-
-    #[inline]
-    fn push_bulk(&mut self, frn: u64, idx: u32) {
-        self.sorted_frns.push(frn);
-        self.sorted_idxs.push(idx);
-    }
-
-    #[inline]
-    fn remove(&mut self, frn: u64) -> Option<u32> {
-        let previous = if let Ok(pos) = self.sorted_frns.binary_search(&frn) {
-            self.delta
-                .insert(frn, NO_PARENT)
-                .unwrap_or(self.sorted_idxs[pos])
-        } else {
-            self.delta.remove(&frn)?
+        let node = match self.changes.get(&frn) {
+            Some(&node) => node,
+            None => self.nodes[self.frns.binary_search(&frn).ok()?],
         };
-        (previous != NO_PARENT).then_some(previous)
+        (node != NO_PARENT).then_some(node)
     }
 
-    fn finalize_sorted(&mut self) {
-        if self.is_empty() {
-            self.shrink_to_fit();
-            return;
-        }
-        let total = self.sorted_frns.len() + self.delta.len();
-        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(total);
-        for (&frn, &idx) in self.sorted_frns.iter().zip(self.sorted_idxs.iter()) {
-            if idx != NO_PARENT && !self.delta.contains_key(&frn) {
-                pairs.push((frn, idx));
+    /// Both lists with the changes sorted in, and each node replaced by its new number.
+    /// `None` drops the folder.
+    pub(super) fn sorted(&self, new_node: impl Fn(u32) -> Option<u32>) -> (Vec<u64>, Vec<u32>) {
+        let unchanged = self.frns.iter().zip(&*self.nodes);
+        let unchanged = unchanged.filter(|(frn, _)| !self.changes.contains_key(frn));
+        let mut pairs = Vec::with_capacity(self.frns.len() + self.changes.len());
+        for (&frn, &node) in unchanged.chain(&self.changes) {
+            if node != NO_PARENT {
+                pairs.extend(new_node(node).map(|node| (frn, node)));
             }
         }
-        for (frn, idx) in self.delta.drain() {
-            if idx != NO_PARENT {
-                pairs.push((frn, idx));
+        // The last one counts if a number appeared twice while loading.
+        pairs.sort_by_key(|&(frn, _)| frn);
+        pairs.dedup_by(|later, kept| {
+            let is_same = later.0 == kept.0;
+            if is_same {
+                kept.1 = later.1;
             }
-        }
-        pairs.sort_unstable_by_key(|&(frn, _)| frn);
-        // Keep the latest entry if duplicate FRNs appeared during bulk insert.
-        let mut write = 0usize;
-        for read in 0..pairs.len() {
-            if write > 0 && pairs[write - 1].0 == pairs[read].0 {
-                pairs[write - 1].1 = pairs[read].1;
-            } else {
-                pairs[write] = pairs[read];
-                write += 1;
-            }
-        }
-        pairs.truncate(write);
-
-        self.replace_sorted(pairs);
-    }
-
-    fn remap(&mut self, old_to_new: &[u32]) {
-        let mut pairs: Vec<(u64, u32)> =
-            Vec::with_capacity(self.sorted_frns.len() + self.delta.len());
-        for (&frn, &old_idx) in self.sorted_frns.iter().zip(self.sorted_idxs.iter()) {
-            if self.delta.contains_key(&frn) {
-                continue;
-            }
-            if let Some(&new_idx) = old_to_new.get(old_idx as usize)
-                && new_idx != NO_PARENT
-            {
-                pairs.push((frn, new_idx));
-            }
-        }
-        for (frn, old_idx) in self.delta.drain() {
-            if old_idx != NO_PARENT
-                && let Some(&new_idx) = old_to_new.get(old_idx as usize)
-                && new_idx != NO_PARENT
-            {
-                pairs.push((frn, new_idx));
-            }
-        }
-        pairs.sort_unstable_by_key(|&(frn, _)| frn);
-        self.replace_sorted(pairs);
-    }
-
-    fn replace_sorted(&mut self, pairs: Vec<(u64, u32)>) {
-        self.sorted_frns = Vec::with_capacity(pairs.len());
-        self.sorted_idxs = Vec::with_capacity(pairs.len());
-        for (frn, idx) in pairs {
-            self.push_bulk(frn, idx);
-        }
-        self.delta = HashMap::new();
-    }
-
-    fn remove_matching_idx(&mut self, target_idx: u32) {
-        self.delta.retain(|frn, idx| {
-            if *idx != target_idx {
-                return true;
-            }
-            *idx = NO_PARENT;
-            self.sorted_frns.binary_search(frn).is_ok()
+            is_same
         });
-    }
-
-    fn is_empty(&self) -> bool {
-        self.sorted_frns.is_empty() && self.delta.is_empty()
-    }
-
-    fn shrink_to_fit(&mut self) {
-        self.sorted_frns.shrink_to_fit();
-        self.sorted_idxs.shrink_to_fit();
-        self.delta.shrink_to_fit();
+        pairs.into_iter().unzip()
     }
 }
 
 #[derive(Default)]
 pub(super) struct FrnStore {
-    volumes: Vec<VolumeFrnTable>,
+    pub(super) volumes: Vec<VolumeFrnTable>,
 }
 
 impl FrnStore {
@@ -138,64 +58,42 @@ impl FrnStore {
         self.volumes.get(volume_id as usize)?.get(frn)
     }
 
-    #[inline]
-    fn ensure_vol(&mut self, volume_id: u8) -> &mut VolumeFrnTable {
-        let idx = volume_id as usize;
-        if self.volumes.len() <= idx {
-            self.volumes.resize_with(idx + 1, VolumeFrnTable::default);
+    fn volume(&mut self, volume_id: u8) -> &mut VolumeFrnTable {
+        let at = volume_id as usize;
+        if self.volumes.len() <= at {
+            self.volumes.resize_with(at + 1, VolumeFrnTable::default);
         }
-        &mut self.volumes[idx]
+        &mut self.volumes[at]
     }
 
-    #[inline]
-    pub(super) fn push_bulk(&mut self, volume_id: u8, frn: u64, idx: u32) {
-        self.ensure_vol(volume_id).push_bulk(frn, idx);
+    /// Adds a folder while its disk loads. It is found once everything is sorted.
+    pub(super) fn push_bulk(&mut self, volume_id: u8, frn: u64, node: u32) {
+        let volume = self.volume(volume_id);
+        volume.frns.push(frn);
+        volume.nodes.push(node);
     }
 
-    #[inline]
-    pub(super) fn insert(&mut self, volume_id: u8, frn: u64, idx: u32) {
-        self.ensure_vol(volume_id).delta.insert(frn, idx);
+    pub(super) fn insert(&mut self, volume_id: u8, frn: u64, node: u32) {
+        self.volume(volume_id).changes.insert(frn, node);
     }
 
-    #[inline]
-    pub(super) fn remove(&mut self, volume_id: u8, frn: u64) -> Option<u32> {
-        self.volumes.get_mut(volume_id as usize)?.remove(frn)
+    pub(super) fn remove(&mut self, volume_id: u8, frn: u64) {
+        let volume = self.volume(volume_id);
+        match volume.frns.binary_search(&frn) {
+            Ok(_) => volume.changes.insert(frn, NO_PARENT),
+            Err(_) => volume.changes.remove(&frn),
+        };
     }
 
-    pub(super) fn finalize_sorted(&mut self) {
-        for v in &mut self.volumes {
-            v.finalize_sorted();
+    /// Sorts in the changes and replaces each node by its new number.
+    pub(super) fn sort(&mut self, new_node: impl Fn(u32) -> Option<u32>) {
+        for volume in &mut self.volumes {
+            let (frns, nodes) = volume.sorted(&new_node);
+            *volume = VolumeFrnTable {
+                frns: frns.into(),
+                nodes: nodes.into(),
+                changes: HashMap::new(),
+            };
         }
-        self.volumes.shrink_to_fit();
-    }
-
-    pub(super) fn remap(&mut self, old_to_new: &[u32]) {
-        for v in &mut self.volumes {
-            v.remap(old_to_new);
-        }
-        self.volumes.shrink_to_fit();
-    }
-
-    pub(super) fn remove_matching_idx_all(&mut self, idx: u32) {
-        for v in &mut self.volumes {
-            v.remove_matching_idx(idx);
-        }
-    }
-
-    pub(super) fn clear_volume(&mut self, volume_id: u8) {
-        if let Some(table) = self.volumes.get_mut(volume_id as usize) {
-            *table = VolumeFrnTable::default();
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.volumes.iter().all(VolumeFrnTable::is_empty)
-    }
-
-    pub(super) fn shrink_to_fit(&mut self) {
-        for v in &mut self.volumes {
-            v.shrink_to_fit();
-        }
-        self.volumes.shrink_to_fit();
     }
 }

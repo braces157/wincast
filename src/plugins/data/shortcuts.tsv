@@ -1,0 +1,81 @@
+Win+A	Open quick settings	volume wifi brightness
+Win+B	Focus the taskbar corner	tray notification
+Win+C	Open Copilot, on PCs that have it	ai assistant
+Win+D	Show or hide the desktop	minimize
+Win+E	Open File Explorer	files folder
+Win+F	Open Feedback Hub	report bug
+Win+G	Open Xbox Game Bar	record screen capture
+Win+H	Voice typing	dictation speech
+Win+I	Open Settings	preferences
+Win+K	Cast to a wireless display	connect screen
+Win+L	Lock the PC	sign out
+Win+M	Minimize all windows	hide
+Win+Shift+M	Restore minimized windows	undo
+Win+N	Open notifications and calendar	date
+Win+O	Lock screen rotation	orientation
+Win+P	Choose a projection mode	second monitor duplicate extend
+Win+Q	Open search	find
+Win+R	Open the Run dialog	command
+Win+S	Open search	find
+Win+T	Cycle through taskbar apps	focus
+Win+U	Open accessibility settings	ease
+Win+V	Open Windows clipboard history	paste
+Win+W	Open widgets	news weather
+Win+X	Open the quick link menu	power user admin
+Win+Z	Open snap layouts	window arrange
+Win+.	Open the emoji panel	symbols gif
+Win+,	Peek at the desktop	preview
+Win+Space	Switch keyboard layout	language input
+Win+Tab	Open Task View	virtual desktops
+Win+Home	Minimize all but the active window	focus
+Win+Pause	Open About this PC	system info
+Win+PrtScn	Save a full screenshot to Pictures	capture
+Win+Shift+S	Capture part of the screen	screenshot snip
+Win+Shift+R	Record part of the screen	video snip
+Win+Shift+T	Copy text from the screen	ocr extract
+Win+Up	Maximize the window	size
+Win+Down	Restore or minimize the window	size
+Win+Left	Snap the window to the left	half
+Win+Right	Snap the window to the right	half
+Win+Shift+Up	Stretch the window to full height	size
+Win+Shift+Left	Move the window to the left monitor	display
+Win+Shift+Right	Move the window to the right monitor	display
+Win+Ctrl+D	Add a virtual desktop	new
+Win+Ctrl+Left	Go to the desktop on the left	switch virtual
+Win+Ctrl+Right	Go to the desktop on the right	switch virtual
+Win+Ctrl+F4	Close the virtual desktop	remove
+Win+Ctrl+C	Toggle color filters	grayscale accessibility
+Win+Ctrl+Enter	Toggle Narrator	screen reader
+Win+Ctrl+V	Open the sound output page	audio device volume
+Win+Ctrl+Shift+B	Restart the graphics driver	black screen frozen
+Win+Plus	Zoom in with Magnifier	enlarge
+Win+Minus	Zoom out with Magnifier	shrink
+Win+Esc	Close Magnifier	exit
+Win+1	Open the first taskbar app	pinned 2 3 4 5
+Win+Alt+R	Start or stop recording the active window	game bar video
+Win+Alt+PrtScn	Screenshot the active window with Game Bar	capture
+Win+Alt+K	Mute or unmute the microphone in calls	mic
+Alt+Tab	Switch between windows	apps
+Alt+F4	Close the active window	quit exit
+Alt+Enter	Show the properties of the selected item	details
+Alt+Space	Open the window menu	move size
+Alt+Up	Go to the parent folder in File Explorer	back
+Alt+PrtScn	Copy a screenshot of the active window	capture
+Ctrl+Shift+Esc	Open Task Manager	kill process
+Ctrl+Alt+Del	Open the security screen	lock sign out
+Ctrl+Shift+N	Create a folder in File Explorer	new
+Ctrl+L	Focus the address bar	url path
+Ctrl+Shift+T	Reopen the last closed browser tab	restore
+Ctrl+Shift+V	Paste without formatting in many apps	plain text
+Ctrl+Z	Undo	revert
+Ctrl+Y	Redo	repeat
+Ctrl+Left	Move back one word	cursor
+Ctrl+Backspace	Delete the previous word	erase
+Ctrl+Home	Go to the top	start document
+Ctrl+End	Go to the bottom	end document
+F2	Rename the selected item	file
+F5	Refresh	reload
+F11	Toggle full screen	browser
+Shift+Delete	Delete without the Recycle Bin	permanent
+Shift+F10	Open the context menu	right click
+Ctrl+Shift+Enter	Run as administrator from Start or Run	elevated

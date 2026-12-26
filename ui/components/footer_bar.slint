@@ -17,7 +17,7 @@ export component FooterBar inherits Rectangle {
     callback open_settings();
 
     height: Theme.footer_bar_height;
-    background: Theme.surface_footer;
+    background: transparent;
 
     // Top 1px hairline so PreviewPane's vertical divider terminates cleanly
     Rectangle {
@@ -43,7 +43,7 @@ export component FooterBar inherits Rectangle {
             alignment: start;
 
             BrandMark {
-                size: 20px;
+                size: 18px;
                 y: (parent.height - self.height) / 2;
             }
 
@@ -51,9 +51,8 @@ export component FooterBar inherits Rectangle {
                 horizontal-stretch: 0;
                 text: root.mode_label != "" ? root.mode_label : "Wincast";
                 font-family: Theme.font_sans;
-                font-size: 12.5px;
-                font-weight: 600;
-                color: Theme.text_secondary;
+                font-size: 12px;
+                color: Theme.text_muted;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -66,13 +65,6 @@ export component FooterBar inherits Rectangle {
                 color: Theme.text_muted;
                 vertical-alignment: center;
                 overflow: elide;
-            }
-
-            Rectangle {
-                width: 1px;
-                height: 14px;
-                y: (parent.height - self.height) / 2;
-                background: Theme.divider;
             }
 
             // Settings gear button with hover Ctrl+, hint
@@ -161,13 +153,6 @@ export component FooterBar inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => { root.activate_selected(); }
                     }
-                }
-
-                if root.show_actions_button: Rectangle {
-                    width: 1px;
-                    height: 16px;
-                    y: (parent.height - self.height) / 2;
-                    background: Theme.divider;
                 }
 
                 if root.show_actions_button: Rectangle {

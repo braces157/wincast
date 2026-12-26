@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use windows::Win32::Storage::FileSystem::{FILE_ACTION_ADDED, FILE_ACTION_REMOVED};
 
 use super::*;
+use crate::indexer::arena::FileArena;
 
 #[test]
 fn parses_file_notify_information_chain() {
@@ -52,6 +53,52 @@ fn walks_real_temp_directory_tree_fast() {
 }
 
 #[test]
+fn roots_inside_other_roots_are_walked_once() {
+    let outer = std::env::temp_dir().join(format!("wincast_walk_in_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outer);
+    // A root may sit in a folder that is skipped otherwise.
+    let inner = outer.join("plain\\inner");
+    let hidden = outer.join("node_modules\\wanted");
+    std::fs::create_dir_all(inner.join("deep")).unwrap();
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(outer.join("top.txt"), "").unwrap();
+    std::fs::write(inner.join("deep\\once.txt"), "").unwrap();
+    std::fs::write(hidden.join("found.txt"), "").unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let prog = Arc::new(AtomicUsize::new(0));
+    let roots = [outer.clone(), inner.clone(), hidden.clone(), inner.clone()];
+    let mut arena = walk_roots_parallel(&roots, &stop, &prog);
+    let path_of = |arena: &FileArena, name: &str| {
+        let hits = arena.search(name, 10, || false);
+        assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+        hits[0].path.clone()
+    };
+    for (name, path) in [
+        ("top.txt", outer.join("top.txt")),
+        ("once.txt", inner.join("deep\\once.txt")),
+        ("found.txt", hidden.join("found.txt")),
+    ] {
+        assert_eq!(path_of(&arena, name), path.to_string_lossy());
+    }
+    // Both roots report a change inside the inner one.
+    let added = inner.join("deep\\new.txt");
+    for _ in 0..2 {
+        assert!(arena.upsert_by_path(&added.to_string_lossy(), false, 0));
+    }
+    assert_eq!(path_of(&arena, "new.txt"), added.to_string_lossy());
+    std::fs::remove_dir_all(&outer).unwrap();
+}
+
+#[test]
+fn stopping_a_walk_ends_it_at_once() {
+    let stop = Arc::new(AtomicBool::new(true));
+    let prog = Arc::new(AtomicUsize::new(0));
+    let arena = walk_roots_parallel(&[std::env::temp_dir()], &stop, &prog);
+    assert!(arena.alive_count() <= 1);
+}
+
+#[test]
 fn custom_extra_excludes_skip_matching_directories() {
     let root = std::env::temp_dir().join(format!("wincast_walk_ex_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -63,8 +110,13 @@ fn custom_extra_excludes_skip_matching_directories() {
     let stop = Arc::new(AtomicBool::new(false));
     let prog = Arc::new(AtomicUsize::new(0));
     let excludes = vec!["Vendor_Cache".to_string()];
-    let arena =
-        walk_roots_parallel_with_excludes(std::slice::from_ref(&root), &excludes, &stop, &prog);
+    let arena = walk_roots_parallel_with_excludes(
+        std::slice::from_ref(&root),
+        &excludes,
+        &stop,
+        &prog,
+        WalkPace::Background,
+    );
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(arena.search("ok.txt", 10, || false).len(), 1);

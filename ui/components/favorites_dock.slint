@@ -1,5 +1,5 @@
 import { Theme, UiDockItem } from "../theme.slint";
-import { IconBadge } from "icon_badge.slint";
+import { Glyph, IconBadge } from "icon_badge.slint";
 
 export component FavoritesDock inherits Rectangle {
     in property <[UiDockItem]> items;
@@ -8,11 +8,11 @@ export component FavoritesDock inherits Rectangle {
     callback reorder_dock_item(int, int);
     callback customize_favorites();
 
-    private property <length> pad_x: 16px;
+    private property <length> pad_x: 10px;
     private property <length> pad_y: 6px;
-    private property <length> gap: 8px;
+    private property <length> gap: 4px;
     private property <int> slot_count: root.items.length + 1;
-    private property <length> slot_w: max(1px, (root.width - root.pad_x * 2 - root.gap * root.items.length) / root.slot_count);
+    private property <length> slot_w: min(84px, (root.width - root.pad_x * 2 - root.gap * root.items.length) / root.slot_count);
     private property <length> slot_stride: root.slot_w + root.gap;
     private property <length> tile_h: max(1px, root.height - root.pad_y * 2);
 
@@ -74,19 +74,16 @@ export component FavoritesDock inherits Rectangle {
             background: (!root.is_dragging && dock_touch.pressed)
                 ? Theme.row_pressed_bg
                 : ((!root.is_dragging && dock_touch.has-hover) ? Theme.row_hover_bg : transparent);
-            border-width: 1px;
-            border-color: (!root.is_dragging && dock_touch.has-hover) ? Theme.divider : transparent;
 
             animate x { duration: 130ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
             animate background { duration: 100ms; easing: ease-out; }
-            animate border-color { duration: 100ms; easing: ease-out; }
 
-            // Bare mono shortcut hint fades in cleanly on hover with generous clearance
+            // The shortcut shows on hover, in the corner that the icon leaves free
             if item.slot_hint != "": Text {
-                x: parent.width - self.preferred-width - 9px;
-                y: 5px;
+                x: parent.width - self.preferred-width - 4px;
+                y: 3px;
                 text: item.slot_hint;
-                font-family: Theme.font_mono;
+                font-family: Theme.font_sans;
                 font-size: 9.5px;
                 font-weight: 500;
                 color: Theme.text_muted;
@@ -127,7 +124,6 @@ export component FavoritesDock inherits Rectangle {
                     text: item.title;
                     font-family: Theme.font_sans;
                     font-size: 11.5px;
-                    font-weight: 500;
                     color: (!root.is_dragging && dock_touch.has-hover) ? Theme.text_selected_primary : Theme.text_secondary;
                     horizontal-alignment: center;
                     overflow: elide;
@@ -181,7 +177,7 @@ export component FavoritesDock inherits Rectangle {
         }
     }
 
-    // Restrained optical-matched ghost Pin tile (34x34 matches 54/64 crafted SVG footprint)
+    // Opens the list of favorites
     Rectangle {
         x: root.pad_x + root.items.length * root.slot_stride;
         y: root.pad_y;
@@ -191,8 +187,6 @@ export component FavoritesDock inherits Rectangle {
         background: add_touch.pressed
             ? Theme.row_pressed_bg
             : (add_touch.has-hover ? Theme.row_hover_bg : transparent);
-        border-width: 1px;
-        border-color: add_touch.has-hover ? Theme.divider : transparent;
 
         animate background { duration: 100ms; easing: ease-out; }
 
@@ -210,36 +204,13 @@ export component FavoritesDock inherits Rectangle {
                 height: 40px;
                 background: transparent;
 
-                Rectangle {
+                Glyph {
+                    size: 28px;
                     x: (parent.width - self.width) / 2;
-                    y: add_touch.pressed ? 4px : (add_touch.has-hover ? 1px : 3px);
-                    width: 34px;
-                    height: 34px;
-                    border-radius: 9px;
-                    background: add_touch.has-hover ? Theme.surface_card : Theme.surface_subtle;
-                    border-width: 1px;
-                    border-color: add_touch.has-hover ? Theme.border_pill : Theme.divider;
+                    y: add_touch.pressed ? 7px : (add_touch.has-hover ? 4px : 6px);
+                    source: @image-url("../../assets/icons/fluent/add_20_regular.svg");
+                    tint: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
                     animate y { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-                    animate background { duration: 100ms; easing: ease-out; }
-
-                    // Crisp vector plus sign (zero thin font aliasing)
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 12px;
-                        height: 1.5px;
-                        border-radius: 0.75px;
-                        background: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
-                    }
-
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 1.5px;
-                        height: 12px;
-                        border-radius: 0.75px;
-                        background: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
-                    }
                 }
             }
 
@@ -315,9 +286,9 @@ export component FavoritesDock inherits Rectangle {
     }
 
     Rectangle {
-        x: 16px;
+        x: 0px;
         y: parent.height - 1px;
-        width: parent.width - 32px;
+        width: parent.width;
         height: 1px;
         background: Theme.divider;
     }

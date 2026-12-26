@@ -13,7 +13,7 @@ pub use keybinds::{Keybinds, format_keybind_display, normalize_keybind};
 pub use persistence::{LEGACY_LIVE_CURRENCY_KEY, SETTINGS_KEY};
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_NOREPEAT, VK_SPACE};
 
 fn default_true() -> bool {
@@ -74,6 +74,11 @@ pub struct AppSettings {
 
     pub favorites: Vec<String>,
     pub aliases: HashMap<String, String>,
+
+    /// Switches every plugin off at once without forgetting the individual choices.
+    pub plugins_enabled: bool,
+    /// Only the plugins the user switched; the rest follow their built-in default.
+    pub plugins: BTreeMap<String, bool>,
 }
 
 impl Default for AppSettings {
@@ -116,6 +121,8 @@ impl Default for AppSettings {
             keybinds: Keybinds::default(),
             favorites: Vec::new(),
             aliases: HashMap::new(),
+            plugins_enabled: true,
+            plugins: BTreeMap::new(),
         }
     }
 }

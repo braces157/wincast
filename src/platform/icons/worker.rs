@@ -2,29 +2,28 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-
-use crate::platform::launch::ComApartmentGuard;
+use std::time::Duration;
 
 use super::cache::{ByteBudgetedLru, NegativeCache, normalize_icon_cache_key};
 use super::disk::{disk_cache_path, load_png_file, save_png_file};
-use super::shell::extract_shell_icon;
-use super::{PNG_THUMB_PREFIX, PreviewBitmap, RgbaIcon, prune_disk_cache, resample_rgba_lanczos3};
+use super::helper::ShellIcons;
+use super::shell::shrink_shell_icon;
+use super::{PNG_THUMB_PREFIX, PreviewBitmap, RgbaIcon, prune_disk_cache};
 
 const CACHE_CAPACITY: usize = 256;
 const PREVIEW_CACHE_CAPACITY: usize = 16;
 const ICON_CACHE_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 const PREVIEW_CACHE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
-const SHELL_ICON_DOWNSCALE_THRESHOLD_PX: u32 = 96;
-const SHELL_ICON_CACHED_MAX_PX: u32 = 64;
 const PNG_THUMB_MAX_PX: u32 = 128;
 const ICON_PENDING_CAP: usize = 128;
 const DISK_CACHE_MAX_FILES: usize = 256;
 const DISK_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const HELPER_IDLE: Duration = Duration::from_secs(15);
 
 struct IconRequest {
     key: String,
     cache_key: String,
-    on_ready: Box<dyn FnOnce(Option<RgbaIcon>) + Send>,
+    on_ready: IconCallback,
 }
 
 struct PreviewRequest {
@@ -34,7 +33,7 @@ struct PreviewRequest {
     on_ready: Box<dyn FnOnce(u64, Option<PreviewBitmap>) + Send>,
 }
 
-type IconCallback = Box<dyn FnOnce(Option<RgbaIcon>) + Send>;
+pub type IconCallback = Box<dyn FnOnce(Option<Arc<RgbaIcon>>) + Send>;
 
 #[derive(Default)]
 struct IconQueueState {
@@ -49,11 +48,8 @@ impl IconQueueState {
             self.followers.entry(cache_key).or_default().push(on_ready);
             return false;
         }
-        if self.pending.len() == ICON_PENDING_CAP
-            && let Some(dropped) = self.pending.pop_front()
-        {
-            self.in_flight.remove(&dropped.cache_key);
-            self.followers.remove(&dropped.cache_key);
+        if self.pending.len() == ICON_PENDING_CAP {
+            self.forget_oldest(1);
         }
         self.in_flight.insert(cache_key.clone());
         self.pending.push_back(IconRequest {
@@ -62,6 +58,13 @@ impl IconQueueState {
             on_ready,
         });
         true
+    }
+
+    fn forget_oldest(&mut self, count: usize) {
+        for dropped in self.pending.drain(..count) {
+            self.in_flight.remove(&dropped.cache_key);
+            self.followers.remove(&dropped.cache_key);
+        }
     }
 }
 
@@ -125,16 +128,12 @@ impl IconLoader {
         (loader, notify_rx, preview_rx)
     }
 
-    pub fn get_cached(&self, key: &str) -> Option<RgbaIcon> {
-        self.get_cached_arc(key).map(|icon| (*icon).clone())
-    }
-
-    pub fn get_cached_arc(&self, key: &str) -> Option<Arc<RgbaIcon>> {
+    pub fn get_cached(&self, key: &str) -> Option<Arc<RgbaIcon>> {
         let cache_key = normalize_icon_cache_key(key);
         self.cache.lock().ok()?.get(&cache_key)
     }
 
-    pub fn request(&self, key: String, on_ready: Box<dyn FnOnce(Option<RgbaIcon>) + Send>) {
+    pub fn request(&self, key: String, on_ready: IconCallback) {
         let cache_key = normalize_icon_cache_key(&key);
         if let Some(hit) = self
             .cache
@@ -142,7 +141,7 @@ impl IconLoader {
             .ok()
             .and_then(|mut cache| cache.get(&cache_key))
         {
-            on_ready(Some((*hit).clone()));
+            on_ready(Some(hit));
             return;
         }
 
@@ -166,18 +165,30 @@ impl IconLoader {
         }
     }
 
-    pub fn get_cached_png_thumb(&self, path: &Path) -> Option<RgbaIcon> {
+    /// Drops what was asked for but not started. New results replace the rows it was meant for,
+    /// and those ask again for the icons they need.
+    pub fn forget_waiting(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            let waiting = queue.pending.len();
+            queue.forget_oldest(waiting);
+        }
+    }
+
+    pub fn get_cached_png_thumb(&self, path: &Path) -> Option<Arc<RgbaIcon>> {
         let key = format!("{PNG_THUMB_PREFIX}{}", path.display());
         self.get_cached(&key)
     }
 
-    pub fn request_png_thumb(
-        &self,
-        path: PathBuf,
-        on_ready: Box<dyn FnOnce(Option<RgbaIcon>) + Send>,
-    ) {
+    pub fn request_png_thumb(&self, path: PathBuf, on_ready: IconCallback) {
         let key = format!("{PNG_THUMB_PREFIX}{}", path.display());
         self.request(key, on_ready);
+    }
+
+    /// Previews are large and quick to load again, unlike icons.
+    pub fn release_previews(&self) {
+        if let Ok(mut cache) = self.preview_cache.lock() {
+            cache.clear();
+        }
     }
 
     pub fn next_preview_gen(&self) -> u64 {
@@ -223,14 +234,23 @@ fn icon_worker_loop(
 ) {
     prune_disk_cache(&cache_dir, DISK_CACHE_MAX_FILES, DISK_CACHE_MAX_BYTES);
 
-    let apartment = ComApartmentGuard::init_sta()
-        .inspect_err(|err| {
-            eprintln!("Shell icon extraction unavailable: {err}");
-        })
-        .ok();
+    let mut shell = ShellIcons::new();
     let mut negative_cache = NegativeCache::new();
 
-    while notify_rx.recv().is_ok() {
+    loop {
+        let next = if shell.has_helper() {
+            notify_rx.recv_timeout(HELPER_IDLE)
+        } else {
+            notify_rx.recv().map_err(Into::into)
+        };
+        match next {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                shell.rest();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
         let request = {
             let mut guard = match queue.lock() {
                 Ok(guard) => guard,
@@ -243,7 +263,7 @@ fn icon_worker_loop(
         };
 
         let icon = process_icon_request(
-            apartment.as_ref(),
+            &mut shell,
             &cache_dir,
             &cache,
             &mut negative_cache,
@@ -270,15 +290,15 @@ fn icon_worker_loop(
 }
 
 fn process_icon_request(
-    apartment: Option<&ComApartmentGuard>,
+    shell: &mut ShellIcons,
     cache_dir: &Path,
     cache: &Arc<Mutex<ByteBudgetedLru<Arc<RgbaIcon>>>>,
     negative_cache: &mut NegativeCache,
     key: &str,
     cache_key: &str,
-) -> Option<RgbaIcon> {
+) -> Option<Arc<RgbaIcon>> {
     if let Some(hit) = cache.lock().ok().and_then(|mut guard| guard.get(cache_key)) {
-        return Some((*hit).clone());
+        return Some(hit);
     }
     if negative_cache.contains(cache_key) {
         return None;
@@ -309,34 +329,20 @@ fn process_icon_request(
                 },
             )
         } else {
-            apartment.and_then(|_| extract_shell_icon(key)).map(|icon| {
-                let (icon, _) = shrink_shell_icon(icon);
-                let _ = save_png_file(&disk_path, &icon);
-                icon
+            shell.fetch(key).inspect(|icon| {
+                let _ = save_png_file(&disk_path, icon);
             })
         };
     }
 
-    if let Some(ref icon) = loaded {
-        let arc = Arc::new(icon.clone());
-        if let Ok(mut guard) = cache.lock() {
-            guard.put(cache_key.to_string(), arc);
-        }
-    } else {
+    let Some(icon) = loaded.map(Arc::new) else {
         negative_cache.record(cache_key.to_string());
+        return None;
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.put(cache_key.to_string(), Arc::clone(&icon));
     }
-    loaded
-}
-
-fn shrink_shell_icon(icon: RgbaIcon) -> (RgbaIcon, bool) {
-    if icon.width.max(icon.height) > SHELL_ICON_DOWNSCALE_THRESHOLD_PX {
-        (
-            resample_rgba_lanczos3(&icon, SHELL_ICON_CACHED_MAX_PX, false),
-            true,
-        )
-    } else {
-        (icon, false)
-    }
+    Some(icon)
 }
 
 fn preview_worker_loop(
@@ -438,5 +444,9 @@ mod tests {
         assert_eq!(queue.in_flight.len(), 128);
         assert!(!queue.in_flight.contains("ext:.txt"));
         assert!(!queue.followers.contains_key("ext:.txt"));
+        queue.forget_oldest(127);
+        assert_eq!(queue.in_flight.len(), 1);
+        assert!(add(&mut queue, "1.exe"));
+        assert!(!add(&mut queue, "128.exe"));
     }
 }

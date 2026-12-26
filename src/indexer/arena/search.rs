@@ -1,85 +1,145 @@
-use super::{FileArena, FileHit, path_filter::PathFilterCache};
-use crate::indexer::query::{
-    ParsedQuery, contains_ascii_ci, is_word_boundary_match_ascii_ci, starts_with_ascii_ci,
-};
+use super::names::letters_in;
+use super::{FileArena, FileHit, path_filter::PathTest};
+use crate::indexer::query::ParsedQuery;
+use memchr::memmem::Finder;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) const PARALLEL_SEARCH_THRESHOLD: usize = 65_536;
-const EARLY_BOUND_PLAIN_MAX: i64 = 13_400;
-const EARLY_BOUND_WORD_MAX: i64 = 19_400;
+/// How much is read before asking whether the search was cancelled.
+const BLOCK: u32 = 16_384;
 
-thread_local! {
-    static ARENA_MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
+/// The best matches so far. Equal scores are ordered by node, so results never flicker.
+#[derive(Clone)]
+struct Best {
+    limit: usize,
+    heap: BinaryHeap<Reverse<(i64, Reverse<u32>)>>,
 }
 
+impl Best {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::with_capacity(limit.min(256)),
+        }
+    }
+
+    /// A lower score cannot get in any more.
+    #[inline]
+    fn floor(&self) -> i64 {
+        match self.heap.peek() {
+            Some(Reverse((score, _))) if self.heap.len() == self.limit => *score,
+            _ => i64::MIN,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, score: i64, idx: u32) {
+        let entry = Reverse((score, Reverse(idx)));
+        if self.heap.len() < self.limit {
+            self.heap.push(entry);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && entry < *worst
+        {
+            *worst = entry;
+        }
+    }
+
+    fn into_sorted(self) -> Vec<(i64, u32)> {
+        // `Reverse` sorts the best first.
+        let ranked = self.heap.into_sorted_vec();
+        ranked
+            .into_iter()
+            .map(|Reverse((score, Reverse(idx)))| (score, idx))
+            .collect()
+    }
+}
+
+/// A quick way to skip most names, before a `NameTest` looks at the rest.
 #[derive(Clone, Copy)]
-struct EarlyLiteral<'a> {
-    lit: &'a str,
-    b0_lo: u8,
-    b0_hi: u8,
+enum Filter<'q> {
+    Nothing,
+    /// Text that must be in the name.
+    Text(&'q Finder<'q>),
+    /// Letters that must be in the name, as in `letters_in`.
+    Letters(u32),
 }
 
-fn early_literal(parsed: &ParsedQuery) -> Option<EarlyLiteral<'_>> {
-    if parsed.needs_path || parsed.terms.len() != 1 {
-        return None;
+/// Scores one name. The entries that carry it are looked at only when this returns a score.
+trait NameTest {
+    fn score(&mut self, arena: &FileArena, name: u32) -> Option<i64>;
+    /// What the entry itself adds, or `None` when it is not wanted.
+    fn place(&mut self, arena: &FileArena, idx: u32) -> Option<i64>;
+    /// The most `place` can add.
+    const MAX_PLACE: i64;
+}
+
+struct WordTest<'s> {
+    parsed: &'s ParsedQuery,
+    paths: Option<&'s PathTest<'s>>,
+}
+
+impl NameTest for WordTest<'_> {
+    const MAX_PLACE: i64 = ParsedQuery::MAX_PLACE_SCORE;
+
+    #[inline]
+    fn score(&mut self, arena: &FileArena, name: u32) -> Option<i64> {
+        let name = arena.names.lower(name);
+        self.parsed
+            .matches_lower(name)
+            .then(|| self.parsed.name_score_lower(name))
     }
-    let term = &parsed.terms[0];
-    if term.negated || term.match_path {
-        return None;
-    }
-    let lit = term.pattern.as_literal()?;
-    if lit.is_empty() || !lit.is_ascii() {
-        return None;
-    }
-    let b0_lo = lit.as_bytes()[0];
-    let b0_hi = b0_lo.to_ascii_uppercase();
-    Some(EarlyLiteral { lit, b0_lo, b0_hi })
-}
 
-struct SearchCtx<'p, 'c> {
-    parsed: &'p ParsedQuery,
-    cap: usize,
-    path_cache: Option<&'c PathFilterCache<'p>>,
-    early: Option<EarlyLiteral<'p>>,
-}
-
-pub(super) fn search_thread_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 6)
-}
-
-#[inline]
-fn push_candidate(heap: &mut BinaryHeap<Reverse<(i64, u32)>>, cap: usize, score: i64, idx: u32) {
-    if heap.len() < cap {
-        heap.push(Reverse((score, idx)));
-    } else if let Some(Reverse((min_score, _))) = heap.peek().copied()
-        && score > min_score
-    {
-        heap.pop();
-        heap.push(Reverse((score, idx)));
-    }
-}
-
-#[inline]
-fn is_ascii_subsequence_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    let mut ni = 0usize;
-    for &b in haystack {
-        if ni == needle.len() {
-            return true;
+    #[inline]
+    fn place(&mut self, arena: &FileArena, idx: u32) -> Option<i64> {
+        let node = arena.nodes[idx as usize];
+        if !node.is_alive() || !self.parsed.accepts_kind(node.is_dir()) {
+            return None;
         }
-        if b.eq_ignore_ascii_case(&needle[ni]) {
-            ni += 1;
+        if self.paths.is_some_and(|paths| !paths.accepts(arena, idx)) {
+            return None;
         }
+        Some(self.parsed.place_score(node.is_dir(), node.depth()))
     }
-    ni == needle.len()
+}
+
+struct FuzzyTest<'s> {
+    parsed: &'s ParsedQuery,
+    pattern: &'s Pattern,
+    /// Words whose letters must all appear in order. Rejects most names cheaply.
+    letters: Option<&'s [&'s str]>,
+    matcher: Matcher,
+    utf32: Vec<char>,
+}
+
+impl NameTest for FuzzyTest<'_> {
+    const MAX_PLACE: i64 = 0;
+
+    #[inline]
+    fn score(&mut self, arena: &FileArena, name: u32) -> Option<i64> {
+        let name = arena.names.lower(name);
+        let has_letters = self.letters.is_none_or(|words| {
+            words
+                .iter()
+                .all(|word| has_letters_in_order(name.as_bytes(), word.as_bytes()))
+        });
+        // An `e` also fits an `é`.
+        if (!has_letters && name.is_ascii()) || !self.parsed.accepts_fuzzy(name) {
+            return None;
+        }
+        let haystack = Utf32Str::new(name, &mut self.utf32);
+        let score = self.pattern.score(haystack, &mut self.matcher)?;
+        Some(i64::from(score) * 10)
+    }
+
+    #[inline]
+    fn place(&mut self, arena: &FileArena, idx: u32) -> Option<i64> {
+        let node = arena.nodes[idx as usize];
+        let is_wanted = node.is_alive() && self.parsed.accepts_kind(node.is_dir());
+        is_wanted.then(|| i64::from(node.depth()) * -100)
+    }
 }
 
 impl FileArena {
@@ -88,116 +148,19 @@ impl FileArena {
         F: Fn() -> bool,
     {
         let parsed = ParsedQuery::parse(raw_query);
-        if parsed.is_empty() || limit == 0 || self.nodes.is_empty() {
+        let is_ready = self.loading.is_none() && !self.nodes.is_empty();
+        if parsed.is_empty() || limit == 0 || !is_ready || is_cancelled() {
             return Vec::new();
         }
-        if is_cancelled() {
-            return Vec::new();
-        }
-
-        let cap = limit.saturating_mul(4).max(128);
-        let path_cache = if parsed.needs_path {
-            let cancel = || is_cancelled();
-            match self.build_path_filter(&parsed, &cancel) {
-                Some(cache) => Some(cache),
-                None => return Vec::new(),
-            }
-        } else {
-            None
-        };
-        let early = early_literal(&parsed);
-        let ctx = SearchCtx {
-            parsed: &parsed,
-            cap,
-            path_cache: path_cache.as_ref(),
-            early,
-        };
-        let mut candidates: BinaryHeap<Reverse<(i64, u32)>> =
-            BinaryHeap::with_capacity(cap.min(256));
-
-        if self.nodes.len() >= PARALLEL_SEARCH_THRESHOLD {
-            let num_threads = search_thread_count();
-            let len = self.nodes.len();
-            let chunk_len = len.div_ceil(num_threads).max(1);
-            let ranges: Vec<Range<usize>> = (0..len)
-                .step_by(chunk_len)
-                .map(|start| start..(start + chunk_len).min(len))
-                .collect();
-            let stop = AtomicBool::new(false);
-            let (main_heap, worker_heaps) = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(ranges.len().saturating_sub(1));
-                for range in ranges.iter().skip(1) {
-                    let ctx_ref = &ctx;
-                    let stop_ref = &stop;
-                    let range = range.clone();
-                    handles.push(scope.spawn(move || {
-                        let mut heap = BinaryHeap::with_capacity(cap.min(256));
-                        let cancel = || stop_ref.load(Ordering::Relaxed);
-                        self.search_scan_range(ctx_ref, range, &cancel, &mut heap);
-                        heap
-                    }));
-                }
-                let mut main_heap = BinaryHeap::with_capacity(cap.min(256));
-                let main_cancel = || {
-                    if is_cancelled() {
-                        stop.store(true, Ordering::Relaxed);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                self.search_scan_range(&ctx, ranges[0].clone(), &main_cancel, &mut main_heap);
-                while handles.iter().any(|handle| !handle.is_finished()) {
-                    if is_cancelled() {
-                        stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    std::thread::yield_now();
-                }
-                let worker_heaps: Vec<_> = handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok())
-                    .collect();
-                (main_heap, worker_heaps)
-            });
-            if stop.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            for Reverse(item) in main_heap
-                .into_iter()
-                .chain(worker_heaps.into_iter().flatten())
-            {
-                push_candidate(&mut candidates, cap, item.0, item.1);
-            }
-        } else {
-            let cancel = || is_cancelled();
-            self.search_scan_range(&ctx, 0..self.nodes.len(), &cancel, &mut candidates);
-        }
-
-        if candidates.is_empty()
-            && parsed.has_positive_name_terms()
-            && !parsed.needs_path
-            && !is_cancelled()
-        {
-            self.fuzzy_fallback_search(&parsed, limit, &is_cancelled, &mut candidates);
-        }
-
-        let mut candidates: Vec<(i64, u32)> =
-            candidates.into_iter().map(|Reverse(item)| item).collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        candidates.truncate(limit);
-
-        candidates
+        let ranked = self.rank(&parsed, limit, &is_cancelled).unwrap_or_default();
+        ranked
             .into_iter()
+            .take(limit)
             .filter_map(|(score, idx)| {
-                let node = *self.nodes.get(idx as usize)?;
+                let node = self.nodes[idx as usize];
                 let path = self.reconstruct_path(idx);
-                if path.is_empty() {
-                    return None;
-                }
-                let name = self.node_name(node).to_string();
-                Some(FileHit {
-                    name,
+                (!path.is_empty()).then(|| FileHit {
+                    name: self.names.real(node.name()),
                     path,
                     is_dir: node.is_dir(),
                     score,
@@ -206,347 +169,169 @@ impl FileArena {
             .collect()
     }
 
-    fn search_scan_range(
-        &self,
-        ctx: &SearchCtx<'_, '_>,
-        range: Range<usize>,
-        is_cancelled: &dyn Fn() -> bool,
-        out: &mut BinaryHeap<Reverse<(i64, u32)>>,
-    ) {
-        let parsed = ctx.parsed;
-        let cap = ctx.cap;
-        let mut name_scratch = String::with_capacity(128);
-        let mut path_scratch = String::with_capacity(256);
-
-        for idx in range {
-            if (idx & 0xFFF) == 0 && is_cancelled() {
-                out.clear();
-                return;
-            }
-            let node = self.nodes[idx];
-            if !node.is_alive() {
-                continue;
-            }
-            let raw_name = self.node_name(node);
-            let is_ascii = node.is_ascii();
-            let is_dir = node.is_dir();
-            let ext_hash = node.ext_hash();
-            let depth = node.depth();
-            let idx_u32 = idx as u32;
-
-            if let Some(early) = ctx.early
-                && is_ascii
-            {
-                if !parsed.matches_kind_and_ext(ext_hash, is_dir, raw_name, true) {
-                    continue;
-                }
-                let bytes = raw_name.as_bytes();
-                if bytes.is_empty() {
-                    continue;
-                }
-                let lit_bytes = early.lit.as_bytes();
-                if out.len() >= cap
-                    && let Some(Reverse((min_score, _))) = out.peek().copied()
-                {
-                    if min_score >= EARLY_BOUND_WORD_MAX {
-                        let first = bytes[0];
-                        if first != early.b0_lo && first != early.b0_hi {
-                            continue;
-                        }
-                        if !starts_with_ascii_ci(bytes, lit_bytes) {
-                            continue;
-                        }
-                        let score = parsed.score_candidate_ascii_ci(raw_name, is_dir, depth);
-                        push_candidate(out, cap, score, idx_u32);
-                        continue;
-                    }
-                    if min_score >= EARLY_BOUND_PLAIN_MAX {
-                        if !contains_ascii_ci(bytes, lit_bytes) {
-                            continue;
-                        }
-                        if !starts_with_ascii_ci(bytes, lit_bytes)
-                            && !is_word_boundary_match_ascii_ci(bytes, lit_bytes)
-                        {
-                            continue;
-                        }
-                        let score = parsed.score_candidate_ascii_ci(raw_name, is_dir, depth);
-                        push_candidate(out, cap, score, idx_u32);
-                        continue;
-                    }
-                }
-                if !contains_ascii_ci(bytes, lit_bytes) {
-                    continue;
-                }
-                let score = parsed.score_candidate_ascii_ci(raw_name, is_dir, depth);
-                push_candidate(out, cap, score, idx_u32);
-                continue;
-            }
-
-            if !parsed.matches_name_raw(raw_name, is_ascii, ext_hash, is_dir, &mut name_scratch) {
-                continue;
-            }
-            if parsed.needs_path {
-                let Some(cache) = ctx.path_cache else {
-                    continue;
-                };
-                if !self.matches_path_cached(
-                    parsed,
-                    cache,
-                    idx_u32,
-                    node,
-                    raw_name,
-                    is_ascii,
-                    &name_scratch,
-                    &mut path_scratch,
-                ) {
-                    continue;
-                }
-            }
-            let score = if is_ascii {
-                parsed.score_candidate_ascii_ci(raw_name, is_dir, depth)
-            } else {
-                parsed.score_candidate(name_scratch.as_str(), is_dir, depth)
-            };
-            push_candidate(out, cap, score, idx_u32);
-        }
-    }
-
-    fn fuzzy_fallback_search<F>(
+    /// The best matches in order, or `None` when cancelled.
+    fn rank(
         &self,
         parsed: &ParsedQuery,
         limit: usize,
-        is_cancelled: &F,
-        out: &mut BinaryHeap<Reverse<(i64, u32)>>,
-    ) where
-        F: Fn() -> bool,
-    {
-        if parsed.needs_path {
-            return;
-        }
-        out.clear();
-        let joined: String = parsed
-            .terms
-            .iter()
-            .filter(|t| !t.negated && !t.match_path)
-            .filter_map(|t| t.pattern.as_literal())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if joined.len() < 2 {
-            return;
-        }
-        let pattern = Pattern::parse(&joined, CaseMatching::Ignore, Normalization::Smart);
-        let prefilter_words: Option<Vec<&str>> = if joined.is_ascii() {
-            let mut words = Vec::new();
-            let mut ok = true;
-            for word in joined.split_ascii_whitespace() {
-                if word.is_empty() {
-                    continue;
-                }
-                if word
-                    .as_bytes()
-                    .iter()
-                    .any(|&b| matches!(b, b'!' | b'^' | b'\'' | b'$' | b'\\'))
-                {
-                    ok = false;
-                    break;
-                }
-                words.push(word);
-            }
-            ok.then_some(words)
-        } else {
-            None
-        };
-        let prefilter = prefilter_words.as_deref();
-        let cap = limit.saturating_mul(2).max(64);
-
-        if self.nodes.len() >= PARALLEL_SEARCH_THRESHOLD {
-            let num_threads = search_thread_count();
-            let len = self.nodes.len();
-            let chunk_len = len.div_ceil(num_threads).max(1);
-            let ranges: Vec<Range<usize>> = (0..len)
-                .step_by(chunk_len)
-                .map(|start| start..(start + chunk_len).min(len))
-                .collect();
-            let stop = AtomicBool::new(false);
-            let (main_heap, worker_heaps) = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(ranges.len().saturating_sub(1));
-                for range in ranges.iter().skip(1) {
-                    let stop_ref = &stop;
-                    let pattern_ref = &pattern;
-                    let range = range.clone();
-                    handles.push(scope.spawn(move || {
-                        let mut heap = BinaryHeap::with_capacity(cap.min(256));
-                        let cancel = || stop_ref.load(Ordering::Relaxed);
-                        self.fuzzy_scan_range(
-                            parsed,
-                            pattern_ref,
-                            prefilter,
-                            cap,
-                            range,
-                            &cancel,
-                            &mut heap,
-                        );
-                        heap
-                    }));
-                }
-                let mut main_heap = BinaryHeap::with_capacity(cap.min(256));
-                let main_cancel = || {
-                    if is_cancelled() {
-                        stop.store(true, Ordering::Relaxed);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                self.fuzzy_scan_range(
-                    parsed,
-                    &pattern,
-                    prefilter,
-                    cap,
-                    ranges[0].clone(),
-                    &main_cancel,
-                    &mut main_heap,
-                );
-                while handles.iter().any(|handle| !handle.is_finished()) {
-                    if is_cancelled() {
-                        stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    std::thread::yield_now();
-                }
-                let worker_heaps: Vec<_> = handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok())
-                    .collect();
-                (main_heap, worker_heaps)
-            });
-            if stop.load(Ordering::Relaxed) {
-                out.clear();
-                return;
-            }
-            for Reverse(item) in main_heap
-                .into_iter()
-                .chain(worker_heaps.into_iter().flatten())
-            {
-                push_candidate(out, cap, item.0, item.1);
-            }
-            return;
-        }
-
-        let cancel = || is_cancelled();
-        self.fuzzy_scan_range(
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<(i64, u32)>> {
+        let paths = parsed.needs_path.then(|| PathTest::new(parsed, self));
+        let words = || WordTest {
             parsed,
-            &pattern,
-            prefilter,
-            cap,
-            0..self.nodes.len(),
-            &cancel,
-            out,
-        );
+            paths: paths.as_ref(),
+        };
+        let needle = parsed.needle();
+        if parsed.needs_path && needle.is_none() {
+            // Few folders fit, and entries are ruled out faster by their folder than by name.
+            let best = self.scan_entries(limit, is_cancelled, words())?;
+            return Some(best.into_sorted());
+        }
+        let loose = self.scan_loose(limit, words());
+        // Names are sorted, and one that starts with the word beats any that only contains it.
+        // While typing there are usually enough of those, and nothing else has to be read.
+        if let Some(word) = parsed.leading_word() {
+            let names = self.names.starting_with(self.sorted_names(), word);
+            let best = loose.clone();
+            let best = self.scan_names(names, Filter::Nothing, is_cancelled, words(), best)?;
+            if best.floor() > ParsedQuery::MAX_SCORE_ELSEWHERE {
+                return Some(best.into_sorted());
+            }
+        }
+        let needle = needle.as_deref().map(Finder::new);
+        let filter = needle.as_ref().map_or(Filter::Nothing, Filter::Text);
+        let all = 0..self.sorted_names();
+        let mut best = self.scan_names(all, filter, is_cancelled, words(), loose)?;
+        if best.heap.is_empty() && parsed.has_positive_name_terms() && !parsed.needs_path {
+            best = self.fuzzy_rank(parsed, limit, is_cancelled)?;
+        }
+        Some(best.into_sorted())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fuzzy_scan_range(
+    fn fuzzy_rank(
         &self,
         parsed: &ParsedQuery,
-        pattern: &Pattern,
-        prefilter: Option<&[&str]>,
-        cap: usize,
-        range: Range<usize>,
+        limit: usize,
         is_cancelled: &dyn Fn() -> bool,
-        out: &mut BinaryHeap<Reverse<(i64, u32)>>,
-    ) {
-        let mut utf32_buf = Vec::new();
-        let mut lower_scratch = String::with_capacity(128);
+    ) -> Option<Best> {
+        let text = parsed.fuzzy_text();
+        if text.len() < 2 {
+            return Some(Best::new(limit));
+        }
+        let pattern = Pattern::parse(&text, CaseMatching::Ignore, Normalization::Smart);
+        let is_plain = |byte: u8| byte.is_ascii() && !b"!^'$\\".contains(&byte);
+        let words: Vec<&str> = text.split_ascii_whitespace().collect();
+        let letters = text.bytes().all(is_plain).then_some(words.as_slice());
+        let filter = match letters {
+            Some(words) => Filter::Letters(letters_in(&words.concat())),
+            None => Filter::Nothing,
+        };
+        let fuzzy = || FuzzyTest {
+            parsed,
+            pattern: &pattern,
+            letters,
+            matcher: Matcher::new(Config::DEFAULT),
+            utf32: Vec::new(),
+        };
+        let all = 0..self.sorted_names();
+        let loose = self.scan_loose(limit, fuzzy());
+        self.scan_names(all, filter, is_cancelled, fuzzy(), loose)
+    }
 
-        ARENA_MATCHER.with(|cell| {
-            for idx in range {
-                if (idx & 0x7FF) == 0 && is_cancelled() {
-                    out.clear();
-                    return;
-                }
-                let node = self.nodes[idx];
-                if !node.is_alive() {
-                    continue;
-                }
-                let is_dir = node.is_dir();
-                let raw_name = self.node_name(node);
-                let is_ascii = node.is_ascii();
-                if !parsed.matches_kind_and_ext(node.ext_hash(), is_dir, raw_name, is_ascii) {
-                    continue;
-                }
-
-                let mut rejected = false;
-                if is_ascii {
-                    for term in &parsed.terms {
-                        if term.match_path {
-                            continue;
-                        }
-                        if term.negated {
-                            if term.pattern.matches_ascii_ci(raw_name) {
-                                rejected = true;
-                                break;
-                            }
-                        } else if term.pattern.as_literal().is_none()
-                            && !term.pattern.matches_ascii_ci(raw_name)
-                        {
-                            rejected = true;
-                            break;
+    /// Adds the best entries among these names. `None` when cancelled.
+    fn scan_names<T: NameTest>(
+        &self,
+        names: Range<u32>,
+        filter: Filter,
+        is_cancelled: &dyn Fn() -> bool,
+        mut test: T,
+        mut best: Best,
+    ) -> Option<Best> {
+        for start in names.clone().step_by(BLOCK as usize) {
+            if is_cancelled() {
+                return None;
+            }
+            let names = start..names.end.min(start + BLOCK);
+            let mut scan = |name| self.scan_name(name, &mut test, &mut best);
+            match filter {
+                Filter::Nothing => names.for_each(scan),
+                Filter::Text(text) => self.names.containing(names, text, scan),
+                Filter::Letters(wanted) => {
+                    let letters = &self.names.letters[names.start as usize..names.end as usize];
+                    for (name, letters) in names.zip(letters) {
+                        if letters & wanted == wanted {
+                            scan(name);
                         }
                     }
-                } else {
-                    lower_scratch.clear();
-                    for ch in raw_name.chars() {
-                        for lc in ch.to_lowercase() {
-                            lower_scratch.push(lc);
-                        }
-                    }
-                    for term in &parsed.terms {
-                        if term.match_path {
-                            continue;
-                        }
-                        let matched = term.pattern.matches(lower_scratch.as_str());
-                        if term.negated {
-                            if matched {
-                                rejected = true;
-                                break;
-                            }
-                        } else if term.pattern.as_literal().is_none() && !matched {
-                            rejected = true;
-                            break;
-                        }
-                    }
-                }
-                if rejected {
-                    continue;
-                }
-
-                if is_ascii && let Some(words) = prefilter {
-                    let hay = raw_name.as_bytes();
-                    let mut subseq = true;
-                    for word in words {
-                        if !is_ascii_subsequence_ci(hay, word.as_bytes()) {
-                            subseq = false;
-                            break;
-                        }
-                    }
-                    if !subseq {
-                        continue;
-                    }
-                }
-
-                let hay = if is_ascii {
-                    raw_name
-                } else {
-                    lower_scratch.as_str()
-                };
-                if let Some(s) =
-                    pattern.score(Utf32Str::new(hay, &mut utf32_buf), &mut cell.borrow_mut())
-                {
-                    let score = i64::from(s) * 10 - i64::from(node.depth()) * 100;
-                    push_candidate(out, cap, score, idx as u32);
                 }
             }
-        });
+        }
+        Some(best)
     }
+
+    /// Looks at all entries one by one. `None` when cancelled.
+    fn scan_entries<T: NameTest>(
+        &self,
+        limit: usize,
+        is_cancelled: &dyn Fn() -> bool,
+        mut test: T,
+    ) -> Option<Best> {
+        let mut best = Best::new(limit);
+        for idx in 0..self.nodes.len() as u32 {
+            if idx.is_multiple_of(BLOCK) && is_cancelled() {
+                return None;
+            }
+            if let Some(place) = test.place(self, idx)
+                && let Some(score) = test.score(self, self.nodes[idx as usize].name())
+            {
+                best.add(score + place, idx);
+            }
+        }
+        Some(best)
+    }
+
+    #[inline]
+    fn scan_name<T: NameTest>(&self, name: u32, test: &mut T, best: &mut Best) {
+        let Some(score) = test.score(self, name) else {
+            return;
+        };
+        if score + T::MAX_PLACE < best.floor() {
+            return;
+        }
+        for idx in self.group(name) {
+            if let Some(place) = test.place(self, idx) {
+                best.add(score + place, idx);
+            }
+        }
+    }
+
+    fn scan_loose<T: NameTest>(&self, limit: usize, mut test: T) -> Best {
+        let mut best = Best::new(limit);
+        for idx in self.loose_nodes() {
+            let name = self.nodes[idx as usize].name();
+            if let Some(score) = test.score(self, name)
+                && let Some(place) = test.place(self, idx)
+            {
+                best.add(score + place, idx);
+            }
+        }
+        best
+    }
+}
+
+#[inline]
+fn has_letters_in_order(name: &[u8], letters: &[u8]) -> bool {
+    let mut missing = letters.iter();
+    let Some(mut next) = missing.next() else {
+        return true;
+    };
+    for letter in name {
+        if letter == next {
+            match missing.next() {
+                Some(letter) => next = letter,
+                None => return true,
+            }
+        }
+    }
+    false
 }

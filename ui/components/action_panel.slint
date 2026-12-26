@@ -55,7 +55,9 @@ export component ActionPanel inherits Rectangle {
         root.scroll_to_action(root.selected_action_index);
     }
 
-    visible: root.opacity > 0.01;
+    // Visible from the start of the fade: an invisible filter field would lose the keyboard as
+    // soon as a key is released.
+    visible: root.is_open || root.opacity > 0.01;
     opacity: root.is_open ? 1.0 : 0.0;
     background: Theme.surface_scrim;
     animate opacity { duration: 115ms; easing: ease-out; }
@@ -91,7 +93,7 @@ export component ActionPanel inherits Rectangle {
             // Selected target header
             if root.target_title != "": Rectangle {
                 height: 52px;
-                background: Theme.surface_subtle;
+                background: transparent;
 
                 HorizontalLayout {
                     padding-left: 12px;
@@ -198,11 +200,8 @@ export component ActionPanel inherits Rectangle {
                                 background: is_selected
                                     ? (action.destructive ? Theme.destructive_selected_bg : Theme.row_selected_bg)
                                     : (act_touch.pressed ? Theme.row_pressed_bg : (act_touch.has-hover ? Theme.row_hover_bg : transparent));
-                                border-width: is_selected ? 1px : 0px;
-                                border-color: action.destructive ? Theme.destructive_border : Theme.row_selected_border;
 
                                 animate background { duration: 85ms; easing: ease-out; }
-                                animate border-color { duration: 85ms; easing: ease-out; }
 
                                 HorizontalLayout {
                                     padding-left: 12px;
@@ -216,7 +215,7 @@ export component ActionPanel inherits Rectangle {
                                         text: action.title;
                                         font-family: Theme.font_sans;
                                         font-size: 13px;
-                                        font-weight: is_selected ? 600 : 400;
+                                        font-weight: 400;
                                         color: action.destructive
                                             ? Theme.destructive
                                             : (is_selected ? Theme.text_selected_primary : Theme.text_primary);
@@ -255,7 +254,7 @@ export component ActionPanel inherits Rectangle {
 
             Rectangle {
                 height: 38px;
-                background: Theme.surface_subtle;
+                background: transparent;
 
                 HorizontalLayout {
                     padding-left: 12px;

@@ -43,6 +43,7 @@ fn app(id: &str) -> AppEntry {
         name: "Example App".into(),
         subtitle: String::new(),
         target: AppLaunchTarget::AppsFolderAumid("Store!Example".into()),
+        can_run_as_admin: false,
         keywords: vec![],
     }
 }
@@ -175,7 +176,7 @@ fn files_prefer_embedded_preview_and_load_missing_content() {
     assert_eq!(snap.image_path, Some("a.png".into()));
     assert!(!snap.copyable);
     let snap = build_file_inspector(&result, || PreviewContent::None);
-    assert_eq!(snap.icon_key, "files");
+    assert_eq!(snap.icon_key, "file");
     assert_eq!(snap.meta[1].value, result.subtitle);
 }
 

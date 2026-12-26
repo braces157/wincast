@@ -94,6 +94,16 @@ fn resolve_dock_candidate(app: Option<AppEntry>, id: &str) -> Option<DockCandida
         });
     }
 
+    if let Some((title, icon_source)) = crate::plugins::describe(id) {
+        return Some(DockCandidate {
+            id: id.to_string(),
+            provider_id: crate::plugins::PROVIDER_ID,
+            title,
+            icon_source,
+            slot_hint: String::new(),
+        });
+    }
+
     let (title, symbol, provider_id): (&str, &str, &'static str) = match id {
         "mode:ai_chat" => ("Ask AI", "ai", "system_commands"),
         "mode:files" => ("Files", "files", "system_commands"),
@@ -102,11 +112,12 @@ fn resolve_dock_candidate(app: Option<AppEntry>, id: &str) -> Option<DockCandida
         "mode:kill_process" => ("Kill Process", "kill", "system_commands"),
         "mode:quicklinks" => ("Quicklinks", "quicklinks", "system_commands"),
         "mode:snippets" => ("Snippets", "snippets", "system_commands"),
+        "mode:plugins" => ("Plugins", "plugin", "system_commands"),
         "sys:settings" => ("Settings", "settings", "system_commands"),
         "sys:lock" => ("Lock", "lock", "system_commands"),
         "sys:sleep" => ("Sleep", "sleep", "system_commands"),
         "sys:toggle_theme" => ("Theme", "theme", "system_commands"),
-        "sys:task_manager" => ("Task Mgr", "window", "system_commands"),
+        "sys:task_manager" => ("Task Mgr", "task_manager", "system_commands"),
         _ => return None,
     };
 

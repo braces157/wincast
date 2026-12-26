@@ -1,6 +1,7 @@
 mod cache;
 mod dib;
 mod disk;
+mod helper;
 mod resample;
 mod shell;
 mod worker;
@@ -12,16 +13,23 @@ use std::sync::Arc;
 
 pub(crate) use dib::dib_to_png;
 pub(crate) use disk::prune_disk_cache;
+pub(crate) use helper::{HELPER_FLAG, run_icon_helper};
 pub use resample::resample_rgba_lanczos3;
 pub use worker::IconLoader;
 
 const PNG_THUMB_PREFIX: &str = "png_thumb:";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RgbaIcon {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for RgbaIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RgbaIcon({}x{})", self.width, self.height)
+    }
 }
 
 #[derive(Clone)]

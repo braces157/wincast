@@ -5,7 +5,7 @@ use super::{
 };
 use crate::AppWindow;
 use crate::core::storage::{Storage, expand_snippet};
-use crate::core::types::{ExecEnv, ViewMode};
+use crate::core::types::{ExecEnv, ExecOutcome, ViewMode};
 use crate::platform::message_loop::{LoopCommand, PlatformEvent};
 use crate::platform::paste::{paste_text_to_window, read_clipboard_text};
 use crate::platform::window_host::set_dark_mode;
@@ -203,6 +203,7 @@ fn dispatch_custom_hotkey(
                 "mode:smart_paste" => Some(ViewMode::SmartPaste),
                 "mode:snippets" => Some(ViewMode::Snippets),
                 "mode:quicklinks" => Some(ViewMode::Quicklinks),
+                "mode:plugins" => Some(crate::plugins::browse_mode()),
                 "mode:ai_chat" => Some(ViewMode::AiChat),
                 _ => None,
             };
@@ -254,6 +255,27 @@ fn dispatch_custom_hotkey(
                     && let Some(win) = win_weak.upgrade()
                 {
                     handle_outcome(rt, ui, win_weak, &win, outcome);
+                }
+            }
+        }
+        "plugin" => {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let env = ExecEnv::new(
+                rt.host.snapshot_previous_window(),
+                Arc::clone(&rt.storage),
+                Storage::data_dir(),
+            )
+            .with_target_monitor(rt.host.current_target_monitor());
+            if let Ok(outcome) =
+                rt.engine
+                    .execute(crate::plugins::PROVIDER_ID, &b.target_id, "", &env)
+            {
+                let opens_view = matches!(outcome, ExecOutcome::SwitchMode(_));
+                handle_outcome(rt, ui, win_weak, &win, outcome);
+                if opens_view && !rt.host.is_logical_open() {
+                    wake_launcher(rt, ui, &win);
                 }
             }
         }

@@ -1,197 +1,71 @@
 use super::{KindFilter, ParsedQuery};
 
 impl ParsedQuery {
-    #[inline]
-    pub fn matches_kind_and_ext(
-        &self,
-        ext_hash: u16,
-        is_dir: bool,
-        raw_name: &str,
-        is_ascii: bool,
-    ) -> bool {
+    pub(crate) fn accepts_kind(&self, is_dir: bool) -> bool {
         match self.kind {
-            KindFilter::Any => {}
-            KindFilter::FilesOnly if is_dir => return false,
-            KindFilter::FoldersOnly if !is_dir => return false,
-            _ => {}
-        }
-        if self.extensions.is_empty() {
-            return true;
-        }
-        if is_dir || ext_hash == 0 {
-            return false;
-        }
-        if !self.extensions.iter().any(|(h, _)| *h == ext_hash) {
-            return false;
-        }
-        let raw_ext = extract_ext_lower(raw_name);
-        if is_ascii {
-            self.extensions
-                .iter()
-                .any(|(_, e)| raw_ext.eq_ignore_ascii_case(e))
-        } else {
-            let lower = raw_ext.to_lowercase();
-            self.extensions.iter().any(|(_, e)| e.as_str() == lower)
+            KindFilter::FoldersOnly if !is_dir => false,
+            KindFilter::FilesOnly if is_dir => false,
+            // Only files have an extension.
+            _ => !is_dir || self.extensions.is_empty(),
         }
     }
 
-    pub fn matches_name_raw(
-        &self,
-        raw_name: &str,
-        is_ascii: bool,
-        ext_hash: u16,
-        is_dir: bool,
-        scratch: &mut String,
-    ) -> bool {
-        match self.kind {
-            KindFilter::Any => {}
-            KindFilter::FilesOnly if is_dir => return false,
-            KindFilter::FoldersOnly if !is_dir => return false,
-            _ => {}
-        }
-
-        if !self.extensions.is_empty() {
-            if is_dir || ext_hash == 0 {
-                return false;
-            }
-            if !self.extensions.iter().any(|(h, _)| *h == ext_hash) {
-                return false;
-            }
-        }
-
-        if is_ascii {
-            if !self.extensions.is_empty() {
-                let raw_ext = extract_ext_lower(raw_name);
-                if !self
-                    .extensions
-                    .iter()
-                    .any(|(_, e)| raw_ext.eq_ignore_ascii_case(e))
-                {
-                    return false;
-                }
-            }
-            for term in &self.terms {
-                if term.match_path {
-                    continue;
-                }
-                let hit = term.pattern.matches_ascii_ci(raw_name);
-                if term.negated {
-                    if hit {
-                        return false;
-                    }
-                } else if !hit {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        scratch.clear();
-        for ch in raw_name.chars() {
-            for lc in ch.to_lowercase() {
-                scratch.push(lc);
-            }
-        }
-        self.matches_name_fast(scratch.as_str(), ext_hash, is_dir)
+    /// Whether a lowercase name fits every word and extension that does not look at the path.
+    pub(crate) fn matches_lower(&self, lower_name: &str) -> bool {
+        self.accepts_extension(lower_name)
+            && self
+                .name_terms()
+                .all(|term| term.pattern.matches(lower_name) != term.negated)
     }
 
-    pub fn matches_name_fast(&self, lower_name: &str, ext_hash: u16, is_dir: bool) -> bool {
-        match self.kind {
-            KindFilter::Any => {}
-            KindFilter::FilesOnly if is_dir => return false,
-            KindFilter::FoldersOnly if !is_dir => return false,
-            _ => {}
-        }
+    /// Whether a name may be guessed at when its plain words match nothing.
+    pub(crate) fn accepts_fuzzy(&self, lower_name: &str) -> bool {
+        self.accepts_extension(lower_name)
+            && self
+                .name_terms()
+                .filter(|term| term.negated || term.pattern.as_literal().is_none())
+                .all(|term| term.pattern.matches(lower_name) != term.negated)
+    }
 
-        if !self.extensions.is_empty() {
-            if is_dir || ext_hash == 0 {
-                return false;
-            }
-            let hash_hit = self.extensions.iter().any(|(h, _)| *h == ext_hash);
-            if !hash_hit {
-                return false;
-            }
-            let actual_ext = extract_ext_lower(lower_name);
-            if !self
-                .extensions
-                .iter()
-                .any(|(_, e)| e.as_str() == actual_ext)
-            {
-                return false;
-            }
-        }
-
-        for term in &self.terms {
-            if term.match_path {
-                continue;
-            }
-            let hit = term.pattern.matches(lower_name);
-            if term.negated {
-                if hit {
-                    return false;
-                }
-            } else if !hit {
-                return false;
-            }
-        }
-        true
+    /// The longest text that every matching name contains. Looking for it in all names at once
+    /// is much quicker than testing them one by one.
+    pub(crate) fn needle(&self) -> Option<String> {
+        let extension = match self.extensions.as_slice() {
+            [only] => format!(".{only}"),
+            _ => String::new(),
+        };
+        self.name_terms()
+            .filter(|term| !term.negated)
+            .flat_map(|term| term.pattern.literal_parts())
+            .chain([extension.as_str()])
+            .max_by_key(|text| text.len())
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     }
 
     pub fn matches_path(&self, lower_path: &str) -> bool {
-        for term in &self.terms {
-            if !term.match_path {
-                continue;
-            }
-            let hit = term.pattern.matches(lower_path);
-            if term.negated {
-                if hit {
-                    return false;
-                }
-            } else if !hit {
-                return false;
-            }
+        self.terms
+            .iter()
+            .filter(|term| term.match_path)
+            .all(|term| term.pattern.matches(lower_path) != term.negated)
+    }
+
+    fn name_terms(&self) -> impl Iterator<Item = &super::QueryTerm> {
+        self.terms.iter().filter(|term| !term.match_path)
+    }
+
+    fn accepts_extension(&self, lower_name: &str) -> bool {
+        if self.extensions.is_empty() {
+            return true;
         }
-        true
-    }
-}
-#[inline]
-fn fold_ext_hash(h: u32) -> u16 {
-    let folded = (((h >> 16) ^ (h & 0xFFFF)) & 0x0FFF) as u16;
-    if folded == 0 { 1 } else { folded }
-}
-
-pub fn hash_ext(ext_lower: &str) -> u16 {
-    if ext_lower.is_empty() {
-        return 0;
-    }
-    let mut h: u32 = 2166136261;
-    for b in ext_lower.as_bytes() {
-        h ^= u32::from(*b);
-        h = h.wrapping_mul(16777619);
-    }
-    fold_ext_hash(h)
-}
-
-pub fn hash_ext_raw(raw_name: &str) -> u16 {
-    let ext = extract_ext_lower(raw_name);
-    if ext.is_empty() {
-        return 0;
-    }
-    if ext.is_ascii() {
-        let mut h: u32 = 2166136261;
-        for &b in ext.as_bytes() {
-            h ^= u32::from(b.to_ascii_lowercase());
-            h = h.wrapping_mul(16777619);
-        }
-        fold_ext_hash(h)
-    } else {
-        hash_ext(&ext.to_lowercase())
+        let extension = file_extension(lower_name);
+        !extension.is_empty() && self.extensions.iter().any(|wanted| wanted == extension)
     }
 }
 
-pub fn extract_ext_lower(lower_name: &str) -> &str {
-    match lower_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => ext,
+fn file_extension(name: &str) -> &str {
+    match memchr::memrchr(b'.', name.as_bytes()) {
+        Some(dot) if dot > 0 && name.len() - dot <= 17 => &name[dot + 1..],
         _ => "",
     }
 }

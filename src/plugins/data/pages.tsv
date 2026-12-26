@@ -1,0 +1,127 @@
+display	Display Settings	ms-settings:display	screen resolution scale monitor
+night-light	Night Light	ms-settings:nightlight	blue eye warm screen
+advanced-display	Advanced Display	ms-settings:display-advanced	refresh rate hz
+graphics	Graphics Settings	ms-settings:display-advancedgraphics	gpu app performance
+sound	Sound Settings	ms-settings:sound	audio speaker output input
+volume-mixer	Volume Mixer	ms-settings:apps-volume	audio per app
+sound-devices	Sound Devices	ms-settings:sound-devices	audio speaker microphone
+notifications	Notifications	ms-settings:notifications	alerts do not disturb
+focus	Focus	ms-settings:quiethours	do not disturb assist
+power	Power & Battery	ms-settings:powersleep	sleep screen timeout
+storage	Storage	ms-settings:storagesense	disk space cleanup
+storage-sense	Storage Sense	ms-settings:storagepolicies	cleanup automatic temporary
+multitasking	Multitasking	ms-settings:multitasking	snap windows virtual desktops
+for-developers	For Developers	ms-settings:developers	developer mode sudo
+activation	Activation	ms-settings:activation	license product key
+troubleshoot	Troubleshoot	ms-settings:troubleshoot	fix problem
+recovery	Recovery	ms-settings:recovery	reset advanced startup
+projecting	Projecting to This PC	ms-settings:project	wireless display
+remote-desktop	Remote Desktop	ms-settings:remotedesktop	rdp
+clipboard	Windows Clipboard Settings	ms-settings:clipboard	history sync
+about	About This PC	ms-settings:about	specifications rename version
+bluetooth	Bluetooth & Devices	ms-settings:bluetooth	pair headphones
+devices	Connected Devices	ms-settings:connecteddevices	paired
+printers	Printers & Scanners	ms-settings:printers	print
+mouse	Mouse Settings	ms-settings:mousetouchpad	pointer speed scroll
+touchpad	Touchpad	ms-settings:devices-touchpad	gestures
+typing	Typing	ms-settings:typing	autocorrect suggestions
+pen	Pen & Windows Ink	ms-settings:pen	stylus
+autoplay	AutoPlay	ms-settings:autoplay	usb insert
+usb	USB Settings	ms-settings:usb
+camera	Camera Settings	ms-settings:camera	webcam
+network	Network & Internet	ms-settings:network-status	connection
+wifi	Wi-Fi Settings	ms-settings:network-wifi	wireless
+known-wifi	Known Wi-Fi Networks	ms-settings:network-wifisettings	wireless forget
+ethernet	Ethernet	ms-settings:network-ethernet	cable wired
+vpn	VPN	ms-settings:network-vpn	tunnel
+hotspot	Mobile Hotspot	ms-settings:network-mobilehotspot	share internet tether
+airplane	Airplane Mode	ms-settings:network-airplanemode	flight offline
+proxy	Proxy	ms-settings:network-proxy
+data-usage	Data Usage	ms-settings:datausage	metered
+advanced-network	Advanced Network Settings	ms-settings:network-advancedsettings	adapter reset
+personalization	Personalization	ms-settings:personalization	customize
+background	Background	ms-settings:personalization-background	wallpaper desktop
+colors	Accent Colors	ms-settings:personalization-colors	dark light mode
+lock-screen	Lock Screen	ms-settings:lockscreen	picture
+themes	Windows Themes	ms-settings:themes	cursor sounds
+start-menu	Start Menu Settings	ms-settings:personalization-start	recommended
+taskbar	Taskbar Settings	ms-settings:taskbar	tray icons
+fonts	Fonts	ms-settings:fonts	typeface install
+installed-apps	Uninstall Apps	ms-settings:appsfeatures	remove programs
+default-apps	Default Apps	ms-settings:defaultapps	browser open with file type
+optional-features	Optional Features	ms-settings:optionalfeatures	openssh
+startup-apps	Startup Apps	ms-settings:startupapps	autostart boot login
+offline-maps	Offline Maps	ms-settings:maps
+accounts	Your Account	ms-settings:yourinfo	profile picture
+sign-in	Sign-in Options	ms-settings:signinoptions	password pin windows hello fingerprint
+email-accounts	Email & Accounts	ms-settings:emailandaccounts
+family	Family	ms-settings:family-group
+other-users	Other Users	ms-settings:otherusers	add account
+backup	Windows Backup	ms-settings:backup	onedrive sync
+date-time	Date & Time	ms-settings:dateandtime	clock timezone
+language	Language & Region	ms-settings:regionlanguage	keyboard layout format
+speech	Speech	ms-settings:speech	voice
+game-bar	Game Bar Settings	ms-settings:gaming-gamebar	xbox
+captures	Game Captures	ms-settings:gaming-gamedvr	record clips
+game-mode	Game Mode	ms-settings:gaming-gamemode
+text-size	Text Size	ms-settings:easeofaccess-display	bigger font accessibility
+visual-effects	Visual Effects	ms-settings:easeofaccess-visualeffects	animations transparency scrollbars
+mouse-pointer	Mouse Pointer	ms-settings:easeofaccess-mousepointer	cursor size color
+magnifier	Magnifier	ms-settings:easeofaccess-magnifier	zoom
+contrast-themes	Contrast Themes	ms-settings:easeofaccess-highcontrast	accessibility
+narrator	Narrator	ms-settings:easeofaccess-narrator	screen reader
+captions	Captions	ms-settings:easeofaccess-closedcaptioning	subtitles live
+accessibility-keyboard	Keyboard Accessibility	ms-settings:easeofaccess-keyboard	sticky filter keys on-screen
+privacy	Privacy & Security	ms-settings:privacy	permissions
+security	Windows Security Settings	ms-settings:windowsdefender	defender antivirus virus
+location	Location Privacy	ms-settings:privacy-location	gps
+camera-privacy	Camera Privacy	ms-settings:privacy-webcam	permission
+microphone-privacy	Microphone Privacy	ms-settings:privacy-microphone	permission
+search-permissions	Search Permissions	ms-settings:search-permissions	history safe
+indexing	Searching Windows	ms-settings:cortana-windowssearch	index
+windows-update	Windows Update	ms-settings:windowsupdate	updates patch
+check-updates	Check for Updates	ms-settings:windowsupdate-action	windows update patch
+update-history	Update History	ms-settings:windowsupdate-history	uninstall patch
+update-options	Advanced Update Options	ms-settings:windowsupdate-options	active hours pause
+control-panel	Control Panel	control.exe	classic settings
+network-adapters	Network Connections	ncpa.cpl	adapters ip change
+programs	Programs and Features	appwiz.cpl	uninstall
+sound-panel	Classic Sound Panel	mmsys.cpl	playback recording devices
+system-properties	System Properties	sysdm.cpl	computer name domain remote
+performance-options	Performance Options	SystemPropertiesPerformance.exe	visual effects virtual memory pagefile
+system-protection	System Protection	SystemPropertiesProtection.exe	restore point
+restore	System Restore	rstrui.exe	rollback undo
+firewall	Windows Firewall	firewall.cpl	block
+firewall-rules	Firewall Rules	wf.msc	advanced security inbound outbound
+internet-options	Internet Options	inetcpl.cpl	proxy certificates
+power-options	Power Options	powercfg.cpl	plan sleep lid
+device-manager	Device Manager	devmgmt.msc	drivers hardware
+disk-management	Disk Management	diskmgmt.msc	partition format drive letter
+defrag	Optimize Drives	dfrgui.exe	defragment trim ssd
+services	Services	services.msc	start stop background
+event-viewer	Event Viewer	eventvwr.msc	logs errors crash
+task-scheduler	Task Scheduler	taskschd.msc	automate cron
+computer-management	Computer Management	compmgmt.msc	admin
+registry-editor	Registry Editor	regedit.exe	regedit
+group-policy	Group Policy Editor	gpedit.msc	gpedit policies
+local-security	Local Security Policy	secpol.msc
+certificates	Certificates	certmgr.msc	ssl trust
+resource-monitor	Resource Monitor	resmon.exe	cpu disk network memory
+performance-monitor	Performance Monitor	perfmon.exe	counters
+system-configuration	System Configuration	msconfig.exe	boot safe mode startup
+system-information	System Information	msinfo32.exe	hardware specs
+directx	DirectX Diagnostics	dxdiag.exe	gpu graphics
+windows-features	Turn Windows Features On or Off	OptionalFeatures.exe	hyper-v wsl sandbox
+user-accounts	Advanced User Accounts	netplwiz.exe	auto login password
+classic-mixer	Volume and Tray Mixer	SndVol.exe	classic mixer
+character-map	Character Map	charmap.exe	special symbols
+on-screen-keyboard	On-Screen Keyboard	osk.exe	virtual
+snipping	Take a Screenshot	ms-screenclip:	snip capture screen
+record-screen	Record the Screen	ms-screenclip:?type=recording	video capture snip
+windows-security	Windows Security	windowsdefender:	virus scan antivirus
+quick-assist	Quick Assist	ms-quick-assist:	remote help support
+store-updates	Microsoft Store Updates	ms-windows-store://downloadsandupdates	update apps
+memory-test	Memory Diagnostic	mdsched.exe	ram test
+color-calibration	Color Calibration	dccw.exe	display gamma
+cleartype	ClearType Text Tuner	cttune.exe	font smoothing
+mobility	Mobility Center	mblctr.exe	laptop brightness volume

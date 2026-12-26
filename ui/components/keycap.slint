@@ -9,25 +9,13 @@ export component Keycap inherits Rectangle {
     width: max(20px, cap_txt.preferred-width + 10px);
     border-radius: 5px;
     background: Theme.keycap_bg;
-    border-width: 1px;
-    border-color: Theme.keycap_border;
-    clip: true;
-
-    Rectangle {
-        x: 0px;
-        y: parent.height - 1px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.dark_mode ? rgba(0, 0, 0, 0.30) : rgba(15, 23, 42, 0.10);
-    }
 
     cap_txt := Text {
         width: 100%;
         height: 100%;
         text: root.label;
-        font-family: Theme.font_mono;
-        font-size: 10px;
-        font-weight: 500;
+        font-family: Theme.font_sans;
+        font-size: 11px;
         color: root.emphasized ? Theme.text_primary : Theme.text_secondary;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -41,17 +29,6 @@ export component EnterKeycap inherits Rectangle {
     height: 20px;
     border-radius: 5px;
     background: Theme.keycap_bg;
-    border-width: 1px;
-    border-color: Theme.keycap_border;
-    clip: true;
-
-    Rectangle {
-        x: 0px;
-        y: parent.height - 1px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.dark_mode ? rgba(0, 0, 0, 0.30) : rgba(15, 23, 42, 0.10);
-    }
 
     EnterIcon {
         x: (parent.width - self.width) / 2;
@@ -64,17 +41,6 @@ export component TabKeycap inherits Rectangle {
     height: 20px;
     border-radius: 5px;
     background: Theme.keycap_bg;
-    border-width: 1px;
-    border-color: Theme.keycap_border;
-    clip: true;
-
-    Rectangle {
-        x: 0px;
-        y: parent.height - 1px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.dark_mode ? rgba(0, 0, 0, 0.30) : rgba(15, 23, 42, 0.10);
-    }
 
     TabIcon {
         x: (parent.width - self.width) / 2;

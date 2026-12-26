@@ -11,9 +11,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-use super::RgbaIcon;
+use super::{RgbaIcon, resample_rgba_lanczos3};
 
 const ICON_SIZE_PX: i32 = 256;
+const DOWNSCALE_THRESHOLD_PX: u32 = 96;
+const CACHED_MAX_PX: u32 = 64;
 
 struct BitmapGuard(HBITMAP);
 
@@ -52,7 +54,20 @@ pub(super) fn is_local_app_icon_path(path: &str) -> bool {
         || lower.ends_with(".cpl")
 }
 
-pub(super) fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
+/// The icon at the size Wincast keeps.
+pub(super) fn small_shell_icon(path: &str) -> Option<RgbaIcon> {
+    extract_shell_icon(path).map(|icon| shrink_shell_icon(icon).0)
+}
+
+pub(super) fn shrink_shell_icon(icon: RgbaIcon) -> (RgbaIcon, bool) {
+    if icon.width.max(icon.height) > DOWNSCALE_THRESHOLD_PX {
+        (resample_rgba_lanczos3(&icon, CACHED_MAX_PX, false), true)
+    } else {
+        (icon, false)
+    }
+}
+
+fn extract_shell_icon(path: &str) -> Option<RgbaIcon> {
     let wide = crate::core::to_wide_null(path);
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;

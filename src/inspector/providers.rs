@@ -155,7 +155,7 @@ pub(super) fn build_clipboard_inspector(item: &ResultItem) -> InspectorSnapshot 
                 let rgb = format!("rgb({r}, {g}, {b})");
                 let (h, s, l) = rgb_to_hsl(r, g, b);
                 let hsl = format!("hsl({h}, {s}%, {l}%)");
-                snap.eyebrow = "Color Swatch".into();
+                snap.eyebrow = "Color".into();
                 snap.swatch_rgb = Some((r, g, b));
                 snap.text = hex.clone();
                 snap.meta.push(PreviewMetaRow::new("HEX", hex.clone()));
@@ -232,7 +232,7 @@ pub(super) fn build_file_inspector(
     let mut snap = InspectorSnapshot {
         title: item.title.clone(),
         subtitle: item.subtitle.clone(),
-        eyebrow: "File Inspector".into(),
+        eyebrow: "File".into(),
         ..Default::default()
     };
     match preview {
@@ -266,7 +266,7 @@ pub(super) fn build_file_inspector(
         }
         _ => {
             snap.icon_source = item.icon.clone();
-            snap.icon_key = "files".into();
+            snap.icon_key = "file".into();
             snap.meta
                 .push(PreviewMetaRow::new("Name", item.title.clone()));
             if !item.subtitle.is_empty() {
@@ -308,7 +308,7 @@ pub(super) fn build_app_inspector(
         subtitle: "Windows Application".into(),
         eyebrow: "Application".into(),
         icon_source: item.icon.clone(),
-        icon_key: "window".into(),
+        icon_key: "open_window".into(),
         stats: vec![
             (launches, "Launched".into()),
             (last_opened, "Last opened".into()),
@@ -406,7 +406,7 @@ pub(super) fn build_process_inspector(item: &ResultItem) -> InspectorSnapshot {
         eyebrow: "Running Process".into(),
         text,
         icon_source: item.icon.clone(),
-        icon_key: "kill".into(),
+        icon_key: "process".into(),
         stats,
         meta,
         chips_title: "Process actions".into(),

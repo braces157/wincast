@@ -1,0 +1,219 @@
+→	Right arrow	next forward
+←	Left arrow	back previous
+↑	Up arrow	increase
+↓	Down arrow	decrease
+↔	Left right arrow	both horizontal
+↕	Up down arrow	both vertical
+⇒	Double right arrow	implies therefore
+⇐	Double left arrow	implied
+⇔	Double left right arrow	iff equivalent
+↩	Return arrow	enter reply undo
+↪	Forward hook arrow	redo
+↻	Clockwise arrow	refresh reload
+↺	Counterclockwise arrow	undo
+➜	Heavy right arrow	pointer
+•	Bullet	dot list
+◦	Hollow bullet	dot list
+·	Middle dot	interpunct separator
+…	Ellipsis	dots
+–	En dash	range hyphen
+—	Em dash	break hyphen
+‑	Non-breaking hyphen	dash
+“	Left double quote	curly
+”	Right double quote	curly
+‘	Left single quote	curly
+’	Right single quote	apostrophe curly
+«	Left guillemet	quote french
+»	Right guillemet	quote french
+‹	Left angle quote	quote
+›	Right angle quote	quote breadcrumb
+„	Low double quote	german
+©	Copyright	legal
+®	Registered	trademark legal
+™	Trademark	legal tm
+℠	Service mark	legal
+§	Section	legal paragraph
+¶	Pilcrow	paragraph
+†	Dagger	footnote
+‡	Double dagger	footnote
+°	Degree	temperature angle
+℃	Degrees Celsius	temperature
+℉	Degrees Fahrenheit	temperature
+№	Numero	number
+‰	Per mille	thousand percent
+′	Prime	minutes feet
+″	Double prime	seconds inches
+±	Plus minus	math tolerance
+×	Multiply	times math cross
+÷	Divide	math
+−	Minus	math subtract
+≈	Almost equal	approximately math
+≠	Not equal	math
+≤	Less than or equal	math
+≥	Greater than or equal	math
+≡	Identical	equivalent math
+∞	Infinity	math
+√	Square root	math
+∛	Cube root	math
+∑	Sum	sigma math
+∏	Product	pi math
+∫	Integral	math calculus
+∂	Partial derivative	math calculus
+∇	Nabla	gradient del math
+∆	Increment	delta change math
+∈	Element of	set math in
+∉	Not an element of	set math
+∅	Empty set	null math
+∩	Intersection	set math
+∪	Union	set math
+⊂	Subset	set math
+⊆	Subset or equal	set math
+∧	Logical and	math
+∨	Logical or	math
+¬	Not	logic math
+∀	For all	math logic
+∃	There exists	math logic
+∴	Therefore	math logic
+∵	Because	math logic
+⊕	Circled plus	xor math
+∝	Proportional to	math
+∠	Angle	math
+⊥	Perpendicular	math
+∥	Parallel	math
+½	One half	fraction
+⅓	One third	fraction
+⅔	Two thirds	fraction
+¼	One quarter	fraction
+¾	Three quarters	fraction
+⅛	One eighth	fraction
+¹	Superscript one	power
+²	Superscript two	squared power
+³	Superscript three	cubed power
+ⁿ	Superscript n	power
+₀	Subscript zero	index
+₁	Subscript one	index
+₂	Subscript two	index
+€	Euro	currency money
+£	Pound	currency money sterling
+¥	Yen	currency money yuan
+₫	Dong	currency money vietnam
+₩	Won	currency money korea
+₹	Rupee	currency money india
+₽	Ruble	currency money russia
+₺	Lira	currency money turkey
+₿	Bitcoin	currency money crypto
+¢	Cent	currency money
+฿	Baht	currency money thailand
+₱	Peso	currency money philippines
+₪	Shekel	currency money israel
+₴	Hryvnia	currency money ukraine
+¤	Currency	money generic
+α	Alpha	greek
+β	Beta	greek
+γ	Gamma	greek
+δ	Delta	greek
+ε	Epsilon	greek
+ζ	Zeta	greek
+η	Eta	greek
+θ	Theta	greek
+ι	Iota	greek
+κ	Kappa	greek
+λ	Lambda	greek function
+μ	Mu	greek micro
+ν	Nu	greek
+ξ	Xi	greek
+π	Pi	greek math
+ρ	Rho	greek
+σ	Sigma	greek
+τ	Tau	greek
+υ	Upsilon	greek
+φ	Phi	greek golden
+χ	Chi	greek
+ψ	Psi	greek
+ω	Omega	greek
+Γ	Capital gamma	greek
+Δ	Capital delta	greek
+Θ	Capital theta	greek
+Λ	Capital lambda	greek
+Ξ	Capital xi	greek
+Π	Capital pi	greek
+Σ	Capital sigma	greek
+Φ	Capital phi	greek
+Ψ	Capital psi	greek
+Ω	Capital omega	greek ohm
+✓	Check mark	tick yes done
+✔	Heavy check mark	tick yes done
+✗	Ballot x	cross no
+✘	Heavy ballot x	cross no
+☐	Empty checkbox	todo box
+☑	Checked checkbox	todo done box
+☒	Crossed checkbox	box no
+★	Filled star	favorite rating
+☆	Empty star	favorite rating
+♥	Heart	love suit card
+♡	Empty heart	love
+♦	Diamond suit	card
+♣	Club suit	card
+♠	Spade suit	card
+♪	Musical note	music
+♫	Musical notes	music
+♯	Sharp	music
+♭	Flat	music
+♀	Female	gender woman
+♂	Male	gender man
+☀	Sun	weather
+☁	Cloud	weather
+☂	Umbrella	weather rain
+☎	Telephone	phone call
+✉	Envelope	mail email
+✂	Scissors	cut
+✎	Pencil	edit write
+⚠	Warning	alert caution
+⚡	Lightning	power fast
+⚙	Gear	settings
+⌘	Command key	mac apple
+⌥	Option key	mac alt
+⇧	Shift key	keyboard
+⌃	Control key	mac ctrl
+⏎	Return key	enter keyboard
+⌫	Backspace key	delete keyboard
+⎋	Escape key	keyboard
+⇥	Tab key	keyboard
+␣	Space key	keyboard blank
+■	Filled square	block
+□	Empty square	block
+▪	Small square	bullet
+●	Filled circle	dot
+○	Empty circle	dot
+◆	Filled diamond	shape
+◇	Empty diamond	shape
+▲	Up triangle	shape
+▼	Down triangle	shape dropdown
+▶	Right triangle	play
+◀	Left triangle	back
+█	Full block	bar
+░	Light shade	bar
+▒	Medium shade	bar
+▓	Dark shade	bar
+─	Box horizontal	line border
+│	Box vertical	line border
+┌	Box top left	corner border
+┐	Box top right	corner border
+└	Box bottom left	corner border
+┘	Box bottom right	corner border
+├	Box tee right	border tree
+┤	Box tee left	border
+┼	Box cross	border
+═	Double box horizontal	line border
+║	Double box vertical	line border
+¿	Inverted question mark	spanish
+¡	Inverted exclamation mark	spanish
+ñ	N with tilde	spanish letter
+ç	C with cedilla	french letter
+ß	Sharp s	german letter eszett
+æ	Ae ligature	danish letter
+ø	O with stroke	danish norwegian letter
+å	A with ring	swedish letter
+đ	D with stroke	vietnamese letter
+ơ	O with horn	vietnamese letter
+ư	U with horn	vietnamese letter

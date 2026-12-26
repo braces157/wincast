@@ -1,4 +1,5 @@
 import { Theme, UiFavoriteItem, UiGlobalHotkeyItem, UiAliasItem } from "../theme.slint";
+import { FavoriteIcon } from "icon_badge.slint";
 import { SettingsCardFrame } from "settings_controls.slint";
 
 component SmallActionBtn inherits Rectangle {
@@ -11,12 +12,10 @@ component SmallActionBtn inherits Rectangle {
     width: max(56px, t.preferred-width + 18px);
     border-radius: Theme.radius_pill;
     background: root.destructive
-        ? (ta.has-hover ? Theme.destructive_selected_bg : Theme.surface_card)
+        ? (ta.has-hover ? Theme.destructive_selected_bg : Theme.keycap_bg)
         : root.primary
         ? Theme.btn_primary_bg
-        : (ta.has-hover ? Theme.row_selected_bg : Theme.surface_pill);
-    border-width: root.primary ? 0px : 1px;
-    border-color: root.destructive ? Theme.destructive_border : Theme.border_pill;
+        : (ta.has-hover ? Theme.row_pressed_bg : Theme.keycap_bg);
 
     t := Text {
         width: 100%;
@@ -97,8 +96,8 @@ component QuickBindRow inherits Rectangle {
                 background: root.is_recording
                     ? Theme.accent_soft_bg
                     : (bind_ta.has-hover ? Theme.row_selected_bg : Theme.surface_input);
-                border-width: 1px;
-                border-color: root.is_recording ? Theme.accent : Theme.divider;
+                border-width: root.is_recording ? 1px : 0px;
+                border-color: Theme.accent;
 
                 Text {
                     width: 100%;
@@ -146,7 +145,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
     alignment: start;
 
     Text {
-        text: "Favorites, Global Hotkeys & Aliases";
+        text: "Hotkeys & Favorites";
         font-family: Theme.font_sans;
         font-size: 13px;
         font-weight: 600;
@@ -244,7 +243,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
                         height: 100%;
                         text <=> root.draft_alias;
                         single-line: true;
-                        font-family: Theme.font_mono;
+                        font-family: Theme.font_sans;
                         font-size: 12px;
                         color: Theme.text_primary;
                         vertical-alignment: center;
@@ -272,7 +271,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
     }
 
     Text {
-        text: "Pinned Favorites (top of Root Search)";
+        text: "Favorites";
         font-family: Theme.font_sans;
         font-size: 11.5px;
         font-weight: 600;
@@ -314,11 +313,8 @@ export component SettingsHotkeysTab inherits VerticalLayout {
                 spacing: 8px;
                 alignment: stretch;
 
-                Text {
-                    text: "★";
-                    font-size: 12px;
-                    color: Theme.text_secondary;
-                    vertical-alignment: center;
+                FavoriteIcon {
+                    y: (parent.height - self.height) / 2;
                 }
 
                 Text {
@@ -354,7 +350,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
     }
 
     Text {
-        text: "Active Global Hotkeys (work from any app)";
+        text: "Global Hotkeys";
         font-family: Theme.font_sans;
         font-size: 11.5px;
         font-weight: 600;
@@ -433,16 +429,16 @@ export component SettingsHotkeysTab inherits VerticalLayout {
                             border-radius: Theme.radius_pill;
                             background: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
                                 ? Theme.accent_soft_bg : Theme.surface_input;
-                            border-width: 1px;
-                            border-color: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
-                                ? Theme.accent : Theme.divider;
+                            border-width: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
+                                ? 1px : 0px;
+                            border-color: Theme.accent;
 
                             hk_txt := Text {
                                 width: 100%;
                                 height: 100%;
                                 text: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
                                     ? "Press keys…" : hk.shortcut;
-                                font-family: Theme.font_mono;
+                                font-family: Theme.font_sans;
                                 font-size: 11px;
                                 color: root.recording_keybind == ("global:" + hk.target_type + ":" + hk.target_id)
                                     ? Theme.accent : Theme.text_primary;
@@ -471,7 +467,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
     }
 
     Text {
-        text: "Quick-Bind Built-In Commands & Window Snaps";
+        text: "Commands";
         font-family: Theme.font_sans;
         font-size: 11.5px;
         font-weight: 600;
@@ -602,7 +598,7 @@ export component SettingsHotkeysTab inherits VerticalLayout {
     }
 
     Text {
-        text: "Custom Aliases (short keywords for instant launch)";
+        text: "Aliases";
         font-family: Theme.font_sans;
         font-size: 11.5px;
         font-weight: 600;
@@ -650,14 +646,12 @@ export component SettingsHotkeysTab inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                     border-radius: Theme.radius_keycap;
                     background: Theme.keycap_bg;
-                    border-width: 1px;
-                    border-color: Theme.keycap_border;
 
                     al_kw := Text {
                         width: 100%;
                         height: 100%;
                         text: al.alias;
-                        font-family: Theme.font_mono;
+                        font-family: Theme.font_sans;
                         font-size: 11px;
                         color: Theme.text_primary;
                         horizontal-alignment: center;

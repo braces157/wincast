@@ -1,0 +1,110 @@
+20	FTP data
+21	FTP control
+22	SSH, SCP and SFTP
+23	Telnet
+25	SMTP between mail servers
+53	DNS
+67	DHCP server
+68	DHCP client
+69	TFTP
+80	HTTP
+88	Kerberos
+110	POP3
+111	RPC portmapper
+119	NNTP (Usenet)
+123	NTP time sync
+135	Windows RPC endpoint mapper
+137	NetBIOS name service
+139	NetBIOS session
+143	IMAP
+161	SNMP
+162	SNMP traps
+179	BGP
+194	IRC
+389	LDAP
+443	HTTPS and HTTP/3
+445	SMB file sharing
+465	SMTP over TLS
+500	IPsec IKE
+514	Syslog
+515	LPD printing
+546	DHCPv6 client
+547	DHCPv6 server
+554	RTSP streaming
+587	SMTP submission
+631	IPP printing
+636	LDAP over TLS
+853	DNS over TLS
+873	rsync
+989	FTPS data
+990	FTPS control
+993	IMAP over TLS
+995	POP3 over TLS
+1080	SOCKS proxy
+1194	OpenVPN
+1433	Microsoft SQL Server
+1434	SQL Server Browser
+1521	Oracle Database
+1723	PPTP VPN
+1883	MQTT
+1900	SSDP and UPnP
+2049	NFS
+2181	ZooKeeper
+2375	Docker API, unencrypted
+2376	Docker API over TLS
+2379	etcd client
+3000	Node, Rails and Grafana default
+3128	Squid proxy
+3306	MySQL and MariaDB
+3389	Remote Desktop (RDP)
+3478	STUN and TURN
+4200	Angular dev server
+4317	OpenTelemetry gRPC
+4318	OpenTelemetry HTTP
+4443	Alternative HTTPS
+5000	Flask and ASP.NET default
+5037	Android Debug Bridge
+5060	SIP
+5173	Vite dev server
+5201	iPerf3
+5353	mDNS and Bonjour
+5432	PostgreSQL
+5555	ADB over the network
+5601	Kibana
+5672	RabbitMQ (AMQP)
+5900	VNC
+5985	WinRM over HTTP
+5986	WinRM over HTTPS
+6379	Redis
+6443	Kubernetes API
+6667	IRC
+6881	BitTorrent
+7680	Windows Update delivery optimization
+8000	Django and other dev servers
+8080	Alternative HTTP and proxies
+8081	React Native Metro bundler
+8086	InfluxDB
+8123	Home Assistant and ClickHouse HTTP
+8200	HashiCorp Vault
+8443	Alternative HTTPS
+8500	Consul
+8883	MQTT over TLS
+8888	Jupyter Notebook
+9000	SonarQube, MinIO and PHP-FPM
+9042	Cassandra
+9090	Prometheus
+9092	Kafka
+9100	Raw printing and node_exporter
+9200	Elasticsearch
+9418	Git protocol
+10250	Kubernetes kubelet
+11211	Memcached
+11434	Ollama
+15672	RabbitMQ management
+19132	Minecraft Bedrock
+25565	Minecraft Java
+27015	Steam and Source servers
+27017	MongoDB
+32400	Plex Media Server
+50051	gRPC default
+51820	WireGuard

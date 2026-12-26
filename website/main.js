@@ -1,11 +1,11 @@
 document.documentElement.classList.add("js");
 
 const DOCK_ITEMS = [
-  { id: "files", title: "Files", icon: "craft-files", hint: "Alt 1", query: "doc" },
-  { id: "clip", title: "Clipboard", icon: "craft-clipboard", hint: "Alt 2", query: "clip" },
-  { id: "ai", title: "Ask AI", icon: "craft-ai", hint: "Alt 3", query: "ask" },
-  { id: "window", title: "Layouts", icon: "craft-window", hint: "Alt 4", query: "left" },
-  { id: "settings", title: "Settings", icon: "craft-settings", hint: "Alt 5", query: "settings" },
+  { id: "files", title: "Files", icon: "cmd-files", hint: "Alt 1", query: "doc" },
+  { id: "clip", title: "Clipboard", icon: "cmd-clipboard", hint: "Alt 2", query: "clip" },
+  { id: "ai", title: "Ask AI", icon: "cmd-ai", hint: "Alt 3", query: "ask" },
+  { id: "window", title: "Layouts", icon: "cmd-window", hint: "Alt 4", query: "left" },
+  { id: "settings", title: "Settings", icon: "cmd-settings", hint: "Alt 5", query: "settings" },
 ];
 
 const ITEMS = [
@@ -13,13 +13,12 @@ const ITEMS = [
   {
     name: "Search Files",
     sub: "",
-    icon: "craft-files",
+    icon: "cmd-files",
     kw: "find documents files doc folder",
     type: "Command",
     section: "Favorites",
     fav: true,
     alias: "f",
-    crafted: true,
     inspect: {
       eyebrow: "Command",
       subtitle: "Local file search · Prefix f",
@@ -38,12 +37,11 @@ const ITEMS = [
   {
     name: "Clipboard History",
     sub: "",
-    icon: "craft-clipboard",
+    icon: "cmd-clipboard",
     kw: "paste copy clip history",
     type: "Command",
     section: "Favorites",
     fav: true,
-    crafted: true,
     inspect: {
       eyebrow: "Command",
       subtitle: "Clipboard history & swatches",
@@ -64,12 +62,11 @@ const ITEMS = [
   {
     name: "Ask AI",
     sub: "",
-    icon: "craft-ai",
+    icon: "cmd-ai",
     kw: "ai chat gpt claude ask question prompt",
     type: "Command",
     section: "Commands",
     alias: "ai",
-    crafted: true,
     inspect: {
       eyebrow: "Command",
       subtitle: "OpenAI · Anthropic · Ollama",
@@ -83,11 +80,10 @@ const ITEMS = [
   {
     name: "Quicklinks",
     sub: "",
-    icon: "craft-quicklinks",
+    icon: "cmd-quicklinks",
     kw: "quicklink url bookmark web",
     type: "Command",
     section: "Commands",
-    crafted: true,
     inspect: {
       eyebrow: "Command",
       subtitle: "4 quicklinks saved",
@@ -101,11 +97,10 @@ const ITEMS = [
   {
     name: "Snippets",
     sub: "",
-    icon: "craft-snippets",
+    icon: "cmd-snippets",
     kw: "snippet expand text template",
     type: "Command",
     section: "Commands",
-    crafted: true,
     inspect: {
       eyebrow: "Command",
       subtitle: "6 snippets saved",
@@ -119,11 +114,10 @@ const ITEMS = [
   {
     name: "Wincast Settings",
     sub: "",
-    icon: "craft-settings",
+    icon: "cmd-settings",
     kw: "preferences settings config hotkeys theme",
     type: "Settings",
     section: "Commands",
-    crafted: true,
     inspect: {
       eyebrow: "Settings",
       subtitle: "Preferences, hotkeys & themes",
@@ -137,11 +131,10 @@ const ITEMS = [
   {
     name: "Window Management",
     sub: "",
-    icon: "craft-window",
+    icon: "cmd-window",
     kw: "window snap tile layout resize",
     type: "Command",
     section: "Commands",
-    crafted: true,
     inspect: {
       eyebrow: "Command",
       subtitle: "Snap & arrange active windows",
@@ -319,7 +312,7 @@ const ITEMS = [
   {
     name: "#60CDFF",
     sub: "Copied 1 min ago · Color",
-    icon: "craft-clipboard",
+    icon: "cmd-clipboard",
     swatch: "#60CDFF",
     kw: "clip clipboard color hex cyan",
     type: "Clipboard",
@@ -342,8 +335,7 @@ const ITEMS = [
   {
     name: "https://github.com/wincast/wincast",
     sub: "Copied 2 min ago · Link",
-    icon: "craft-quicklinks",
-    crafted: true,
+    icon: "cmd-quicklinks",
     kw: "clip clipboard link url github",
     type: "Clipboard",
     section: "Clipboard",
@@ -364,8 +356,7 @@ const ITEMS = [
   {
     name: "cargo build --release --locked",
     sub: "Copied 14 min ago · Code",
-    icon: "craft-clipboard",
-    crafted: true,
+    icon: "cmd-clipboard",
     kw: "clip clipboard command text",
     type: "Clipboard",
     section: "Clipboard",
@@ -385,8 +376,7 @@ const ITEMS = [
   {
     name: "Ask AI: Explain this borrow checker error",
     sub: "Wincast AI",
-    icon: "craft-ai",
-    crafted: true,
+    icon: "cmd-ai",
     kw: "ask ai explain error rust",
     type: "Prompt",
     section: "Wincast AI",
@@ -400,8 +390,7 @@ const ITEMS = [
   {
     name: "Ask AI: Rewrite release notes concisely",
     sub: "Wincast AI",
-    icon: "craft-ai",
-    crafted: true,
+    icon: "cmd-ai",
     kw: "ask ai rewrite polite summary",
     type: "Prompt",
     section: "Wincast AI",
@@ -449,7 +438,7 @@ const EXTENSIONS = [
   { name: "Unit Converter", desc: "Lengths, weights, currencies and more", icon: "ext-convert", tint: "#60A5FA" },
   { name: "Git Repos", desc: "Jump into any local repository", icon: "app-git", brand: true },
   { name: "Docker", desc: "Start, stop and inspect containers", icon: "app-docker", brand: true },
-  { name: "Snippets", desc: "Expand saved text with a keyword", icon: "craft-snippets", brand: true },
+  { name: "Snippets", desc: "Expand saved text with a keyword", icon: "cmd-snippets" },
   { name: "Password Generator", desc: "Strong passwords, copied on Enter", icon: "ext-key", tint: "#CBD5E1" },
   { name: "Music Controls", desc: "Play, pause and skip from anywhere", icon: "ext-music", tint: "#22C55E" },
 ];
@@ -560,7 +549,7 @@ function createLauncher(root, { interactive = false, limit = 6 } = {}) {
       <input class="l-input" type="text" placeholder="Search apps, files, commands, or math…" aria-label="Try the Wincast search" autocomplete="off" spellcheck="false" ${interactive ? "" : 'tabindex="-1" readonly'}>
       <button class="l-clear" type="button" aria-label="Clear search" hidden>${iconSvg("ui-x")}</button>
       <button class="l-quick-ai" type="button" aria-label="Ask AI">
-        <span class="l-quick-ai-ic">${iconSvg("craft-ai")}</span>
+        <span class="l-quick-ai-ic">${iconSvg("cmd-ai")}</span>
         <span>Ask AI</span>
         <kbd class="l-kcap l-kcap-ic">${iconSvg("cmd-tab")}</kbd>
       </button>
@@ -699,7 +688,7 @@ function createLauncher(root, { interactive = false, limit = 6 } = {}) {
     const heroHtml = info.swatch
       ? `<div class="li-swatch-hero" style="background:${info.swatch}"></div>`
       : `<div class="li-hero">
-          <span class="li-hero-ic">${iconSvg(item.icon)}</span>
+          <span class="li-hero-ic${item.app ? "" : " li-hero-cmd"}">${iconSvg(item.icon)}</span>
           <div class="li-hero-txt">
             <strong>${escapeHtml(item.name)}</strong>
             ${showSub ? `<span>${escapeHtml(info.subtitle)}</span>` : ""}
@@ -785,7 +774,7 @@ function createLauncher(root, { interactive = false, limit = 6 } = {}) {
     if (calcResult) {
       html += `<div class="l-section">${calcResult.kind === "currency" ? "Currency" : "Calculator"}</div>
         <div class="l-calc">
-          <span class="l-icon l-icon-craft l-calc-ic">${iconSvg("craft-calc")}</span>
+          <span class="l-icon l-icon-cmd l-calc-ic">${iconSvg("cmd-calc")}</span>
           <div class="l-calc-left">
             <span class="l-calc-expr">${escapeHtml(calcResult.expr)}</span>
             <span class="l-calc-hint">Enter to copy</span>
@@ -810,16 +799,12 @@ function createLauncher(root, { interactive = false, limit = 6 } = {}) {
         if (item.swatch) {
           iconHtml = `<span class="l-swatch" style="background:${item.swatch}"></span>`;
         } else {
-          const iconCls = item.crafted
-            ? "l-icon l-icon-craft"
-            : item.app
-            ? "l-icon l-icon-app"
-            : "l-icon l-icon-cmd";
+          const iconCls = item.app ? "l-icon l-icon-app" : "l-icon l-icon-cmd";
           iconHtml = `<span class="${iconCls}">${iconSvg(item.icon)}</span>`;
         }
         const aliasHtml = item.alias ? `<kbd class="l-alias">${escapeHtml(item.alias)}</kbd>` : "";
         const subHtml = item.sub ? `<span class="l-sub">${escapeHtml(item.sub)}</span>` : "";
-        const favHtml = item.fav ? `<span class="l-fav" aria-hidden="true">★</span>` : "";
+        const favHtml = item.fav ? `<span class="l-fav" aria-hidden="true">${iconSvg("ui-star")}</span>` : "";
         html += `<li class="l-item${i === active && !calcResult ? " active" : ""}" data-i="${i}">
           ${iconHtml}
           <span class="l-name">${highlight(item.name, trimmed)}</span>
@@ -1136,7 +1121,7 @@ function init() {
   window.addEventListener("scroll", onScroll, { passive: true });
   onScroll();
 
-  // Extensions catalog with authentic library & sculpted icons
+  // Extensions catalog with icons from official libraries
   const extList = document.getElementById("ext-index");
   if (extList) {
     extList.innerHTML = EXTENSIONS.map((ext) => {

@@ -48,6 +48,7 @@ impl<'a> LibraryNames<'a> {
             "mode:kill_process" => Some(("Kill Process", "Command")),
             "mode:snippets" => Some(("Snippets", "Command")),
             "mode:quicklinks" => Some(("Quicklinks", "Command")),
+            "mode:plugins" => Some(("Plugins", "Command")),
             "mode:ai_chat" => Some(("Ask AI", "Command")),
             "sys:settings" => Some(("Wincast Settings", "Command")),
             "sys:lock" => Some(("Lock Screen", "System")),
@@ -81,6 +82,9 @@ impl<'a> LibraryNames<'a> {
         };
         if let Some((t, k)) = known {
             return (t.to_string(), k.to_string());
+        }
+        if let Some((name, _)) = crate::plugins::describe(id) {
+            return (name, "Plugin".into());
         }
         let link_id = crate::providers::quicklinks::decode_quicklink_item_id(id).unwrap_or(id);
         if let Some(name) = self.links.get(link_id) {

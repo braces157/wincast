@@ -1,10 +1,11 @@
 use super::actions::PasteTarget;
 use super::clipboard_persist::{ClipboardCapture, persist_job, set_clipboard_pause};
+use super::icons::show_late_icon;
 use super::{
     ClipboardPersistJob, ClipboardRuntime, SharedRuntime, UiState, apply_query_response,
     effective_scale_factor, execute_selected_action, handle_back, handle_dispatch_key_chord,
     handle_escape, hide_and_release_ui, hide_immediately, is_simple_collapsed, physical_icon_px,
-    quicklink_hotkey_id, spawn_clipboard_persist_worker, wake_launcher,
+    quicklink_hotkey_id, spawn_clipboard_persist_worker, sync_selection_ui, wake_launcher,
 };
 use crate::AppWindow;
 use crate::core::engine::{QueryResponse, SearchEngine};
@@ -13,7 +14,7 @@ use crate::core::storage::Storage;
 use crate::core::types::{ActionItem, IconSource, PreviewContent, ResultItem, ViewMode};
 use crate::extensions::host::ExtensionHost;
 use crate::indexer::FileIndexManager;
-use crate::platform::icons::IconLoader;
+use crate::platform::icons::{IconLoader, RgbaIcon};
 use crate::platform::window_host::WindowHost;
 use crate::providers::apps::AppsProvider;
 use crate::providers::quicklinks::encode_quicklink_item_id;
@@ -26,13 +27,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, WindowAdapter};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+};
+use slint::platform::{Platform, WindowAdapter, WindowEvent};
+
+thread_local! {
+    static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+}
 
 struct TestPlatform;
 impl Platform for TestPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        WINDOW.set(Some(window.clone()));
+        Ok(window)
+    }
+}
+
+/// Paints the window and tells how much of it that touched, in percent.
+fn paint() -> f32 {
+    let window = WINDOW.with_borrow(|window| window.clone().unwrap());
+    let size = window.size();
+    let mut buffer = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+    let mut painted = 0;
+    slint::platform::update_timers_and_animations();
+    window.draw_if_needed(|renderer| {
+        let region = renderer.render(&mut buffer, size.width as usize);
+        painted = region
+            .iter()
+            .map(|(_, part)| part.width * part.height)
+            .sum();
+    });
+    painted as f32 * 100.0 / (size.width * size.height) as f32
+}
+
+/// Also when a test fails: joining the workers while the thread ends would hang the whole run.
+struct ClearContext;
+impl Drop for ClearContext {
+    fn drop(&mut self) {
+        crate::UI_CTX.with(|ctx| ctx.take());
     }
 }
 
@@ -73,12 +107,13 @@ fn with_window(run: impl FnOnce(&Arc<SharedRuntime>, &Rc<RefCell<UiState>>, &App
         settings: RwLock::new(settings),
     });
     let ui = Rc::new(RefCell::new(UiState::new()));
-    let win = AppWindow::new().unwrap();
+    let win = crate::ui_bridge::create_window().unwrap();
     win.set_is_open(true);
     rt.host.set_logical_open(true);
     crate::UI_CTX.with(|ctx| ctx.replace(Some((rt.clone(), ui.clone(), win.as_weak()))));
+    let clear = ClearContext;
     run(&rt, &ui, &win);
-    crate::UI_CTX.with(|ctx| ctx.take());
+    drop(clear);
     drop(win);
     drop(ui);
     assert_eq!(
@@ -185,6 +220,119 @@ fn query_projection_preserves_sections_selection_and_icons() {
 }
 
 #[test]
+fn only_what_changed_is_painted_again() {
+    with_window(|rt, ui, win| {
+        win.window().set_size(slint::PhysicalSize::new(920, 580));
+        win.show().unwrap();
+        let show = |changed: Option<usize>| {
+            let mut resp = response(ViewMode::Root);
+            if let Some(idx) = changed {
+                resp.results[idx].title = "Another item".into();
+            }
+            apply_query_response(rt, ui, &win.as_weak(), resp);
+        };
+        show(None);
+        assert_eq!(paint(), 100.0);
+        show(None);
+        assert_eq!(paint(), 0.0, "the same results");
+        show(Some(3));
+        let row = paint();
+        assert!((0.1..10.0).contains(&row), "one other row: {row} %");
+
+        win.set_selected_index(1);
+        let step = paint();
+        assert!(
+            (0.1..15.0).contains(&step),
+            "a step of the selection: {step} %"
+        );
+        ui.borrow_mut().selected_index = 1;
+        sync_selection_ui(rt, ui, win);
+        let details = paint();
+        assert!(
+            (0.1..15.0).contains(&details),
+            "the details of another row: {details} %"
+        );
+    });
+}
+
+#[test]
+fn a_late_icon_does_not_move_the_details_of_a_file() {
+    with_window(|rt, ui, win| {
+        let mut resp = response(ViewMode::Root);
+        for item in &mut resp.results {
+            item.icon = IconSource::ShellPath("missing".into());
+        }
+        resp.results[4].preview = PreviewContent::Rich {
+            title: "notes.txt".into(),
+            text: "content".into(),
+            is_code: false,
+            image_path: None,
+            meta: vec![],
+        };
+        apply_query_response(rt, ui, &win.as_weak(), resp);
+        let icon = Arc::new(RgbaIcon {
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        });
+        for (row, has_place) in [(0, true), (4, false)] {
+            ui.borrow_mut().selected_index = row;
+            sync_selection_ui(rt, ui, win);
+            assert!(!win.get_preview_has_icon());
+            show_late_icon(rt, ui, win, row, &format!("row{row}"), true, &icon);
+            assert!(win.get_results().row_data(row).unwrap().has_icon);
+            assert_eq!(win.get_preview_has_icon(), has_place);
+        }
+    });
+}
+
+#[test]
+fn the_action_panel_takes_the_keyboard_and_gives_it_back() {
+    with_window(|rt, ui, win| {
+        crate::callbacks::wire_callbacks(win, rt, ui);
+        win.window().set_size(slint::PhysicalSize::new(920, 580));
+        win.show().unwrap();
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        win.invoke_focus_input();
+        apply_query_response(rt, ui, &win.as_weak(), response(ViewMode::Root));
+        paint();
+        // As quick as a macro key: released before any time passes, when a panel that fades in
+        // is still transparent. Slint takes the keyboard away from anything invisible.
+        let press = |keys: &[&str]| {
+            let texts = keys.iter().map(|key| slint::SharedString::from(*key));
+            for text in texts.clone() {
+                win.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text });
+            }
+            for text in texts.rev() {
+                win.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text });
+            }
+            paint();
+        };
+        let control = slint::SharedString::from(slint::platform::Key::Control);
+        press(&["a"]);
+        assert_eq!(win.get_query(), "a");
+        press(&[&control, "k"]);
+        assert!(win.get_action_panel_open());
+        press(&["b"]);
+        assert_eq!(
+            (win.get_action_filter(), win.get_query()),
+            ("b".into(), "a".into())
+        );
+        press(&[&control, "k"]);
+        assert!(!win.get_action_panel_open());
+        press(&["c"]);
+        assert_eq!(
+            (win.get_action_filter(), win.get_query()),
+            ("b".into(), "ac".into())
+        );
+        win.hide().unwrap();
+    });
+}
+
+#[test]
 fn slow_paste_completion_cannot_target_reopened_launcher_session() {
     with_window(|rt, ui, win| {
         let target = PasteTarget::new(ui, 41);
@@ -196,6 +344,22 @@ fn slow_paste_completion_cannot_target_reopened_launcher_session() {
         hide_immediately(rt, win);
         wake_launcher(rt, ui, win);
         assert!(!target.is_current(ui.borrow().launcher_session, true, 41));
+    });
+}
+
+#[test]
+fn hiding_the_launcher_marks_the_slint_window_hidden() {
+    // Slint keeps retrying a pending redraw at the monitor refresh rate while it believes
+    // the window is on screen, so a Win32-only hide would burn CPU around the clock.
+    with_window(|rt, ui, win| {
+        wake_launcher(rt, ui, win);
+        assert!(win.window().is_visible());
+        hide_immediately(rt, win);
+        assert!(!win.window().is_visible());
+        wake_launcher(rt, ui, win);
+        assert!(win.window().is_visible());
+        hide_and_release_ui(rt, ui, win);
+        assert!(!win.window().is_visible());
     });
 }
 
