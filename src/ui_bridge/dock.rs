@@ -129,6 +129,11 @@ pub fn handle_reorder_dock_item(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if !visible_ids.iter().any(|id| next.is_favorite(id)) {
+        // The dock is only showing Day-1 starter placeholders; never promote
+        // them into persisted favorites from a reorder gesture.
+        return;
+    }
     if !next.reorder_dock_favorites(&visible_ids, from_idx, to_idx) {
         return;
     }

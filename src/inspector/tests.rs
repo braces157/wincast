@@ -60,7 +60,7 @@ fn actions(snap: &InspectorSnapshot) -> Vec<&str> {
 
 #[test]
 fn dock_preserves_starter_order_target_ids_and_slot_hints() {
-    let starters = dock_candidates(&[], |_| None);
+    let starters = dock_candidates(&[], |_| None, |_| None);
     assert_eq!(
         starters.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
         [
@@ -71,13 +71,24 @@ fn dock_preserves_starter_order_target_ids_and_slot_hints() {
             "sys:settings"
         ]
     );
+    assert_eq!(
+        starters
+            .iter()
+            .map(|c| c.slot_hint.as_str())
+            .collect::<Vec<_>>(),
+        ["Alt 1", "Alt 2", "Alt 3", "Alt 4", "Alt 5"]
+    );
     let favorites = ["missing", "apps:1", "mode:files"].map(String::from);
-    let rows = dock_candidates(&favorites, |id| (id == "apps:1").then(|| app(id)));
+    let rows = dock_candidates(
+        &favorites,
+        |id| (id == "apps:1").then(|| app(id)),
+        |_| None,
+    );
     assert_eq!(
         rows.iter()
             .map(|c| c.slot_hint.as_str())
             .collect::<Vec<_>>(),
-        ["Alt 1", "Alt 2", "Alt 3", "Alt 4", "Alt 5"]
+        ["Alt 1", "Alt 2"]
     );
     assert!(
         matches!(&rows[0].icon_source, IconSource::ShellPath(p) if p == r"shell:AppsFolder\Store!Example")
@@ -88,25 +99,63 @@ fn dock_preserves_starter_order_target_ids_and_slot_hints() {
             .collect::<Vec<_>>(),
         [
             ("apps:1".into(), "apps"),
-            ("mode:files".into(), "system_commands"),
-            ("mode:ai_chat".into(), "system_commands"),
-            ("mode:clipboard".into(), "system_commands"),
-            ("mode:window_mgr".into(), "system_commands")
+            ("mode:files".into(), "system_commands")
         ]
     );
     let full = [
+        "apps:1",
         "sys:lock",
         "sys:sleep",
+        "sys:task_manager",
         "mode:snippets",
         "mode:quicklinks",
         "mode:kill_process",
         "sys:settings",
+        "wm:left_half",
+        "quicklink:docs",
+        "snippet:gh",
     ]
     .map(String::from);
-    let rows = dock_candidates(&full, |_| None);
+    let rows = dock_candidates(
+        &full,
+        |id| id.starts_with("apps:").then(|| app(id)),
+        |id| match id {
+            "quicklink:docs" => Some(("Docs".into(), "quicklinks")),
+            "snippet:gh" => Some(("Signature".into(), "snippets")),
+            _ => None,
+        },
+    );
     assert_eq!(
-        rows.into_iter().map(|c| c.id).collect::<Vec<_>>(),
-        full[..5]
+        rows.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        full.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|c| c.slot_hint.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Alt 1", "Alt 2", "Alt 3", "Alt 4", "Alt 5", "Alt 6", "Alt 7", "Alt 8", "Alt 9", "",
+            ""
+        ]
+    );
+    let by_id = |id: &str| rows.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(by_id("wm:left_half").provider_id, "window_commands");
+    assert_eq!(by_id("wm:left_half").title, "Left Half");
+    assert!(
+        matches!(&by_id("wm:left_half").icon_source, IconSource::Symbol(s) if s == "snap_left")
+    );
+    assert_eq!(by_id("sys:sleep").provider_id, "system_commands");
+    assert_eq!(by_id("sys:sleep").title, "Sleep");
+    assert_eq!(by_id("sys:task_manager").title, "Task Mgr");
+    assert_eq!(by_id("mode:kill_process").title, "Kill Process");
+    assert_eq!(by_id("quicklink:docs").provider_id, "quicklinks");
+    assert!(
+        matches!(&by_id("quicklink:docs").icon_source, IconSource::Symbol(s) if s == "quicklinks")
+    );
+    assert_eq!(by_id("snippet:gh").provider_id, "quicklinks");
+    assert_eq!(by_id("snippet:gh").title, "Signature");
+    assert!(
+        matches!(&by_id("snippet:gh").icon_source, IconSource::Symbol(s) if s == "snippets")
     );
 }
 

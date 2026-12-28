@@ -1,11 +1,10 @@
 [package]
 name = "wincast"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "A fast, native Windows 11 command palette and launcher built with Rust, Slint, and Win32 Acrylic."
 license = "MIT"
 repository = "https://github.com/braces157/wincast"
-homepage = "https://github.com/braces157/wincast"
 readme = "README.md"
 keywords = ["windows", "launcher", "raycast", "slint", "productivity"]
 build = "build.rs"

@@ -26,8 +26,9 @@
 
 Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft** to Windows in a single self-contained native Rust executable — zero Electron overhead, zero background browser engine, and native Win32 DWM Mica / Acrylic glass in both Dark and Light themes.
 
-- **Instant zero-flash open:** Keeps the launcher hidden via DWM cloaking until frame 0 is presented, avoiding backdrop flashes on open.
-- **Full Mode & Simple Mode:** Switch between the full fixed-frame canvas (with the `Alt+1–5` Favorites Dock and Live Root Inspector) and **Simple Mode** in *Settings → Appearance*, which opens as a compact Spotlight-style search bar that expands downward as you type.
+- **Instant zero-flash open & reliable `Win` key hook:** Keeps the launcher hidden via DWM cloaking until frame 0 is presented, and runs its low-level keyboard hook on a dedicated high-priority thread with automatic Explorer/sleep recovery so bare `Win` taps open Wincast cleanly without breaking `Win+*` shortcuts or external window managers.
+- **Optional Run as Administrator Mode:** Enable **Run as Administrator** in *Settings → General* to keep bare `Win` and global hotkeys working over elevated windows (Task Manager, Admin terminals, installers) with a UAC-free elevated startup task, while still launching normal apps de-escalated through Explorer.
+- **Full Mode & Simple Mode:** Switch between the full fixed-frame canvas (with the expanded `Alt+1–9` Favorites Dock and Live Root Inspector) and **Simple Mode** in *Settings → Appearance*, which opens as a compact Spotlight-style search bar that expands downward as you type.
 - **Visual Appearance & HiDPI Craft:** Pick **Mica**, **Acrylic**, or **Solid** materials, **6 WCAG-verified Accent Presets** (Fluent Sky, Indigo, Orchid, Coral, Emerald, Monochrome), Dark / Light / System themes, Comfortable or Compact density, and HiDPI native app icons with async clipboard thumbnails.
 - **Native File Search & Optional Instant NTFS Service:** The built-in folder scanner and directory watcher work without admin rights. For whole-disk search, the optional elevated `WincastNtfsIndex` service reads the NTFS file table and change journal and saves the index on disk.
 - **Favorites, System-Wide Global Hotkeys & Custom Aliases:** Pin any app or command (`Ctrl+D`), bind a global Windows hotkey to any app, command, or window snap layout (`Ctrl+H`), and assign short instant-launch aliases (`f`, `ai`, `v`).
@@ -90,7 +91,7 @@ Wincast brings **Raycast-grade keyboard speed and Windows 11 Fluent glass craft*
 | Area | Capabilities |
 | :--- | :--- |
 | **Simple Mode & Appearance** | Spotlight-style floating search bar that expands downward on typing (hiding Dock, Preview & Ask AI non-destructively), Mica / Acrylic / Solid glass cards, 6 Accent Presets, Dark / Light / System themes, Compact / Comfortable row density, zero-flash instant open |
-| **Root Search & Live Inspector** | `Alt+1–5` Favorites Quick-Launch Dock, data-backed Live Preview Pane (app stats, file metadata, FX breakdowns, quick actions), `Favorites` → `Suggestions` → `Commands` → `Applications` ranking |
+| **Root Search & Live Inspector** | Scrollable `Alt+1–9` Favorites Quick-Launch Dock (apps, commands, window layouts, quicklinks, snippets) with empty-root deduplication, data-backed Live Preview Pane (app stats, file metadata, FX breakdowns, quick actions), `Favorites` → `Suggestions` → `Commands` → `Applications` ranking |
 | **Applications & Open Windows** | Start Menu + Microsoft Store (UWP) discovery with 1:1 HiDPI 256px Lanczos-3 icons, frecency ranking, **Run as Administrator** (`Ctrl+Shift+Enter`), **Reveal in Explorer** (`Ctrl+E`), window focus/close/quit |
 | **Search Files (`f `)** | Inline Root Search file hits + dedicated split-pane view with `All` / `Folders` / `Documents` / `Images` / `Code` / `Archives` filters (`Ctrl+F`), folder drill-in (`Tab`), lazy code & image preview, `Everything`-style operators (`ext:rs !target`) |
 | **Favorites, Hotkeys & Aliases** | Pin items to the top (`Ctrl+D`), bind global Windows hotkeys to any app/command/window layout (`Ctrl+H`), set short custom aliases (`f` → Search Files, `v` → VS Code) |
@@ -112,7 +113,7 @@ All launcher & action shortcuts can be customized in **Settings → Shortcuts** 
 
 | Action | Default Shortcut |
 | :--- | :--- |
-| Toggle Wincast (Global) | `Alt+Space` *(record any custom chord in Settings → General)* |
+| Toggle Wincast (Global) | `Win` *(bare tap)* or `Alt+Space` *(record any custom chord in Settings → General)* |
 | Open / Close Settings | `Ctrl+,` |
 | Open Action Panel | `Ctrl+K` *(supports single-key bindings like `Tab`)* |
 | Ask AI / Stream Current Query | `Tab` *(drills into folders when in Search Files)* |
@@ -123,7 +124,7 @@ All launcher & action shortcuts can be customized in **Settings → Shortcuts** 
 | Assign Global Hotkey to Item | `Ctrl+H` |
 | Open in Terminal | `Ctrl+T` |
 | Cycle File Type Filter | `Ctrl+F` |
-| Launch Dock Favorite / Result | `Alt+1` … `Alt+5` *(empty Dock)* · `Alt+1` … `Alt+9` *(typed query)* |
+| Launch Dock Favorite / Result | `Alt+1` … `Alt+9` *(pinned Dock favorites when empty, or ranked results when typing)* |
 | Navigate / Jump / Back / Dismiss | `↑` / `↓` (`Ctrl+P` / `Ctrl+N`), `PageUp` / `PageDown`, `Backspace`, `Esc` |
 
 ---
@@ -173,6 +174,9 @@ cargo build --release
 
 Launch flags:
 - `--background` / `--minimized`: start quietly in the system tray (used by the **Launch at Windows Startup** toggle in Settings).
+- `--toggle` / `--show`: signal an already-running Wincast instance to toggle or focus, then exit.
+- `--replace-existing`: wait briefly for an existing instance to exit before acquiring the single-instance mutex (used when switching between standard and elevated mode).
+- `--install-elevated-startup` / `--uninstall-elevated-startup`: register or remove the elevated `WincastElevated` Windows Task Scheduler entry backing **Run as Administrator** in *Settings → General*.
 - `WINCAST_DATA_DIR=<path>`: run an isolated profile with its own SQLite database, index, and single-instance mutex.
 
 ### Optional: Instant Whole-Disk NTFS Index Service

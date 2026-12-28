@@ -98,13 +98,21 @@ pub fn shell_execute_on_monitor(opts: LaunchOptions<'_>) -> Result<()> {
         .then(|| resolve_expected_exe_lower(opts.file))
         .flatten();
 
-    // Launch through Explorer so Task Manager groups descendants with the launched app.
+    // Launch normal actions through Explorer so Task Manager groups descendants with the
+    // launched app and an elevated Wincast drops back to Medium IL for normal apps.
+    // For explicit `runas` while already elevated, launch directly to avoid a redundant UAC.
     // Retrying a failed dispatch can repeat a cancelled UAC prompt.
-    let spawned_pid = match try_shell_execute_via_explorer(opts, SW_SHOWNORMAL) {
-        ExplorerLaunchOutcome::Dispatched => None,
-        ExplorerLaunchOutcome::Unavailable => shell_execute_direct(opts)?,
-        ExplorerLaunchOutcome::DispatchFailed(err) => {
-            return Err(anyhow!("Failed to launch {}: {err}", opts.file));
+    let skip_explorer = opts.verb.eq_ignore_ascii_case("runas")
+        && crate::platform::startup::is_current_process_elevated();
+    let spawned_pid = if skip_explorer {
+        shell_execute_direct(opts)?
+    } else {
+        match try_shell_execute_via_explorer(opts, SW_SHOWNORMAL) {
+            ExplorerLaunchOutcome::Dispatched => None,
+            ExplorerLaunchOutcome::Unavailable => shell_execute_direct(opts)?,
+            ExplorerLaunchOutcome::DispatchFailed(err) => {
+                return Err(anyhow!("Failed to launch {}: {err}", opts.file));
+            }
         }
     };
 

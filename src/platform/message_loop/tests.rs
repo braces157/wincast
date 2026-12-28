@@ -7,18 +7,21 @@ use super::clipboard_decode::{
     decode_dropfiles_clipboard, decode_utf16_clipboard_text, parse_dropfiles_payload,
 };
 use super::hotkeys::{
-    HookAction, LOW_LEVEL_HOTKEY_STATE, LowLevelHotkeyState, WIN_START_MASK_VK,
-    WINCAST_INJECTED_TAG, WinTapState, accept_native_hotkey, build_start_menu_mask_inputs,
-    event_for_fallback_hotkey, event_for_native_hotkey, fallback_modifiers_match,
+    HookAction, LowLevelHotkeyState, SharedHotkeyDedup, WIN_START_MASK_SCAN, WIN_START_MASK_VK,
+    build_start_menu_mask_inputs, event_for_fallback_hotkey, event_for_native_hotkey,
+    fallback_modifiers_match, should_watchdog_reinstall,
 };
 use super::image_encoder::{
     ClipboardImageJob, ImageEncodeQueue, ImageEncoder, complete_image, image_job_is_current,
 };
 use super::instance::{LauncherMessages, dispatch_trigger, should_accept_external_message};
-use super::{Commands, DEFAULT_TOGGLE_HOTKEY_ID, LoopCommand, PlatformEvent, WIN_TAP_HOTKEY_ID};
+use super::{
+    Commands, DEFAULT_TOGGLE_HOTKEY_ID, LoopCommand, PlatformEvent, WIN_TAP_HOTKEY_ID,
+    WINCAST_INJECTED_TAG,
+};
 use crate::platform::icons::dib_to_png;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
@@ -84,10 +87,7 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
     let hwnd = HWND(1234 as *mut c_void);
     let mut state = LowLevelHotkeyState {
         hwnd,
-        bindings: HashMap::new(),
-        held_vks: HashSet::new(),
-        last_delivery: HashMap::new(),
-        win_tap: WinTapState::Idle,
+        ..Default::default()
     };
     let t0 = Instant::now();
     let lwin = u32::from(VK_LWIN.0);
@@ -109,9 +109,7 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
     );
     assert!(!state.held_vks.contains(&lwin));
 
-    state
-        .last_delivery
-        .insert(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
+    state.record(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
     assert_eq!(
         state.process_key_event(rwin, 0, 0, true, t0 + Duration::from_millis(120), |_| false),
         HookAction::Pass
@@ -151,10 +149,7 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     let hwnd = HWND(5678 as *mut c_void);
     let mut state = LowLevelHotkeyState {
         hwnd,
-        bindings: HashMap::new(),
-        held_vks: HashSet::new(),
-        last_delivery: HashMap::new(),
-        win_tap: WinTapState::Idle,
+        ..Default::default()
     };
     let t0 = Instant::now();
     let lwin = u32::from(VK_LWIN.0);
@@ -208,7 +203,7 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         HookAction::Pass
     );
     assert!(!state.held_vks.contains(&lwin));
-    assert!(matches!(state.win_tap, WinTapState::Idle));
+    assert!(state.win_tap.is_idle());
 
     let rwin = u32::from(VK_RWIN.0);
     let t2b = t0 + Duration::from_millis(2500);
@@ -259,12 +254,12 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         HookAction::Pass
     );
     assert!(state.held_vks.is_empty());
-    assert!(matches!(state.win_tap, WinTapState::Idle));
+    assert!(state.win_tap.is_idle());
     assert_eq!(
         state.process_key_event(lwin, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
         HookAction::Pass
     );
-    assert!(matches!(state.win_tap, WinTapState::Idle));
+    assert!(state.win_tap.is_idle());
     assert_eq!(
         state.process_key_event(lwin, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
         HookAction::Pass
@@ -301,7 +296,9 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
 
 #[test]
 fn start_menu_mask_inputs_are_balanced_and_tagged() {
-    for vk in [u32::from(VK_LWIN.0), u32::from(VK_RWIN.0)] {
+    assert_eq!(WIN_START_MASK_VK, VK_LCONTROL.0);
+    assert_eq!(WIN_START_MASK_SCAN, 0x1D);
+    for (vk, scan) in [(u32::from(VK_LWIN.0), 0x5B), (u32::from(VK_RWIN.0), 0x5C)] {
         let inputs = build_start_menu_mask_inputs(vk);
         assert_eq!(inputs.len(), 3);
         for input in &inputs {
@@ -313,11 +310,13 @@ fn start_menu_mask_inputs_are_balanced_and_tagged() {
         let ki1 = unsafe { inputs[1].Anonymous.ki };
         let ki2 = unsafe { inputs[2].Anonymous.ki };
         assert_eq!(ki0.wVk.0, WIN_START_MASK_VK);
+        assert_eq!(ki0.wScan, WIN_START_MASK_SCAN);
         assert_eq!(ki0.dwFlags, KEYBD_EVENT_FLAGS(0));
         assert_eq!(ki1.wVk.0, WIN_START_MASK_VK);
+        assert_eq!(ki1.wScan, WIN_START_MASK_SCAN);
         assert_eq!(ki1.dwFlags, KEYEVENTF_KEYUP);
         assert_eq!(ki2.wVk.0, vk as u16);
-        assert_eq!(ki2.wScan, vk as u16);
+        assert_eq!(ki2.wScan, scan);
         assert_eq!(ki2.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
     }
 }
@@ -535,41 +534,155 @@ fn cf_dib_conversion_from_bitmapinfoheader() {
 fn win_tap_repeat_and_dual_win() {
     let (l, r) = (u32::from(VK_LWIN.0), u32::from(VK_RWIN.0));
     let now = Instant::now();
-    for (keys, expected) in [
-        (vec![(l, true), (l, true), (l, false)], 1),
-        (vec![(l, true), (r, true), (l, false), (r, false)], 0),
-        (vec![(l, true), (r, true), (r, false), (l, false)], 0),
-    ] {
+    // Single Win with key-repeat toggles once and masks Start once.
+    {
         let mut state = LowLevelHotkeyState::default();
-        let mut taps = 0;
-        for (vk, down) in keys {
+        let mut toggles = 0;
+        let mut masks = 0;
+        for (vk, down) in [(l, true), (l, true), (l, false)] {
             match state.process_key_event(vk, 0, 0, down, now, |_| true) {
                 HookAction::Pass => {}
-                HookAction::BareWinTap {
-                    should_deliver: true,
-                    ..
-                } if !down => taps += 1,
+                HookAction::BareWinTap { should_deliver, .. } if !down => {
+                    masks += 1;
+                    if should_deliver {
+                        toggles += 1;
+                    }
+                }
                 other => panic!("unexpected action {other:?}"),
             }
         }
-        assert_eq!(taps, expected);
+        assert_eq!((toggles, masks), (1, 1));
     }
+
+    // Simultaneous LWin+RWin (even if GetAsyncKeyState lags and returns false on the second press)
+    // must mask Start on BOTH releases and toggle Wincast 0 times.
+    for keys in [
+        [(l, true), (r, true), (l, false), (r, false)],
+        [(l, true), (r, true), (r, false), (l, false)],
+    ] {
+        for async_lag in [false, true] {
+            let mut state = LowLevelHotkeyState::default();
+            let mut toggles = 0;
+            let mut masks = 0;
+            for (idx, (vk, down)) in keys.into_iter().enumerate() {
+                let ts = now + Duration::from_millis(idx as u64 * 2);
+                match state.process_key_event(vk, 0, 0, down, ts, |_| !async_lag) {
+                    HookAction::Pass => {}
+                    HookAction::BareWinTap { should_deliver, .. } if !down => {
+                        masks += 1;
+                        if should_deliver {
+                            toggles += 1;
+                        }
+                    }
+                    other => panic!("unexpected action {other:?}"),
+                }
+            }
+            assert_eq!(
+                (toggles, masks),
+                (0, 2),
+                "dual-win with async_lag={async_lag} must mask both releases without toggling"
+            );
+            assert!(state.win_tap.is_idle());
+        }
+    }
+}
+
+#[test]
+fn hook_watchdog_reinstalls_only_when_missing_or_silently_evicted_while_idle() {
+    // Missing hook always triggers retry regardless of state or cooldown.
+    assert!(should_watchdog_reinstall(true, false, 10_000, 10_000, 10_000, None));
+
+    // Active hook (seen event recently) never reinstalls.
+    assert!(!should_watchdog_reinstall(
+        false,
+        true,
+        50_000,
+        45_000,
+        0,
+        Some(1_000),
+    ));
+
+    // Silent hook while user is AFK never reinstalls.
+    assert!(!should_watchdog_reinstall(
+        false,
+        true,
+        50_000,
+        10_000,
+        0,
+        Some(20_000),
+    ));
+
+    // Silent hook while keys are held never interrupts mid-gesture.
+    assert!(!should_watchdog_reinstall(
+        false,
+        false,
+        50_000,
+        10_000,
+        0,
+        Some(1_000),
+    ));
+
+    // Silent hook during cooldown never thrashes.
+    assert!(!should_watchdog_reinstall(
+        false,
+        true,
+        50_000,
+        10_000,
+        30_000,
+        Some(1_000),
+    ));
+
+    // Silent hook + active user + idle gesture + past cooldown => self-heal reinstall.
+    assert!(should_watchdog_reinstall(
+        false,
+        true,
+        50_000,
+        10_000,
+        10_000,
+        Some(1_000),
+    ));
 }
 
 #[test]
 fn native_fallback_dedup_boundary() {
     let mut state = LowLevelHotkeyState::default();
     state.bindings.insert(9, (0, 65));
+    state.bindings.insert(11, (0, 66));
     let now = Instant::now();
+
+    // The shared table enforces the 120ms boundary directly.
+    let dedup = SharedHotkeyDedup::default();
+    assert!(!dedup.recent(7, now));
+    dedup.record(7, now);
+    assert!(dedup.recent(7, now + Duration::from_millis(119)));
+    assert!(!dedup.recent(7, now + Duration::from_millis(120)));
+
+    // Fallback delivery on the hook thread records into the shared table...
     assert!(matches!(
         state.match_fallback_hotkeys(65, 0, now),
         HookAction::PostFallbacks { .. }
     ));
-    LOW_LEVEL_HOTKEY_STATE.with(|slot| slot.replace(Some(state)));
-    assert!(!accept_native_hotkey(9, now + Duration::from_millis(119)));
-    assert!(accept_native_hotkey(10, now + Duration::from_millis(119)));
-    assert!(accept_native_hotkey(9, now + Duration::from_millis(120)));
-    LOW_LEVEL_HOTKEY_STATE.with(|slot| slot.take());
+    // ...so the native WM_HOTKEY path on the Win32 loop thread sees the same window.
+    let shared = Arc::clone(&state.dedup);
+    assert!(!shared.accept_native(9, now + Duration::from_millis(119)));
+    assert!(shared.accept_native(10, now + Duration::from_millis(119)));
+    assert!(shared.accept_native(9, now + Duration::from_millis(120)));
+
+    // Conversely, a native hotkey accepted in the shared table suppresses the
+    // low-level fallback for the same id inside the window, and not after it.
+    assert!(shared.accept_native(11, now + Duration::from_millis(200)));
+    assert_eq!(
+        state.match_fallback_hotkeys(66, 0, now + Duration::from_millis(250)),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(66, 0, 0, false, now + Duration::from_millis(251), |_| false),
+        HookAction::Pass
+    );
+    assert!(matches!(
+        state.match_fallback_hotkeys(66, 0, now + Duration::from_millis(320)),
+        HookAction::PostFallbacks { ids, .. } if ids == vec![11]
+    ));
 }
 
 #[test]

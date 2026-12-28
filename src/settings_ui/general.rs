@@ -3,11 +3,15 @@ use super::{
     apply_settings_to_runtime, build_ui_settings_state, flash_settings_status, persist_settings,
 };
 use crate::AppWindow;
-use crate::app_state::{SharedRuntime, UiState, show_toast};
+use crate::app_state::{SharedRuntime, UiState, hide_immediately, show_toast};
 use crate::core::cleanup_files;
 use crate::core::storage::Storage;
 use crate::platform::launch::open_on_monitor;
-use crate::platform::startup::{is_launch_at_startup_enabled, set_launch_at_startup};
+use crate::platform::message_loop::LoopCommand;
+use crate::platform::startup::{
+    is_current_process_elevated, is_elevated_startup_task_enabled, is_launch_at_startup_enabled,
+    relaunch_as_admin, relaunch_non_elevated, set_launch_at_startup_mode,
+};
 use crate::platform::window_host::system_uses_dark_mode;
 use slint::{ComponentHandle, SharedString};
 use std::cell::RefCell;
@@ -29,9 +33,49 @@ pub(super) fn wire(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiS
             let (mut next, provider_changed) = general_settings(&prev, &incoming);
 
             let current_startup = is_launch_at_startup_enabled();
+            let current_admin = prev.run_as_admin || is_elevated_startup_task_enabled();
+            let currently_elevated = is_current_process_elevated();
+            let mut relaunch_and_quit = false;
+
             next.launch_at_startup = incoming.launch_at_startup;
-            if incoming.launch_at_startup != current_startup
-                && let Err(err) = set_launch_at_startup(incoming.launch_at_startup)
+            next.run_as_admin = incoming.run_as_admin;
+
+            if incoming.run_as_admin != current_admin {
+                if incoming.run_as_admin {
+                    if currently_elevated {
+                        if incoming.launch_at_startup
+                            && let Err(err) = set_launch_at_startup_mode(true, true)
+                        {
+                            show_toast(&ui, &w, &win, &format!("Startup error: {err}"), true);
+                            next.launch_at_startup = current_startup;
+                        }
+                    } else {
+                        match relaunch_as_admin(incoming.launch_at_startup) {
+                            Ok(()) => relaunch_and_quit = true,
+                            Err(err) => {
+                                show_toast(&ui, &w, &win, &format!("{err}"), true);
+                                next.run_as_admin = false;
+                            }
+                        }
+                    }
+                } else {
+                    if let Err(err) = set_launch_at_startup_mode(incoming.launch_at_startup, false)
+                    {
+                        show_toast(&ui, &w, &win, &format!("Startup error: {err}"), true);
+                        next.run_as_admin = current_admin;
+                        next.launch_at_startup = current_startup;
+                    } else if currently_elevated {
+                        match relaunch_non_elevated() {
+                            Ok(()) => relaunch_and_quit = true,
+                            Err(err) => {
+                                show_toast(&ui, &w, &win, &format!("Relaunch failed: {err}"), true);
+                            }
+                        }
+                    }
+                }
+            } else if incoming.launch_at_startup != current_startup
+                && let Err(err) =
+                    set_launch_at_startup_mode(incoming.launch_at_startup, next.run_as_admin)
             {
                 show_toast(&ui, &w, &win, &format!("Startup error: {err}"), true);
                 next.launch_at_startup = current_startup;
@@ -42,11 +86,25 @@ pub(super) fn wire(app: &AppWindow, rt: &Arc<SharedRuntime>, ui: &Rc<RefCell<UiS
                 return;
             }
 
+            if relaunch_and_quit {
+                hide_immediately(&rt, &win);
+                let g = rt.msg_loop.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(h) = g.as_ref() {
+                    h.send(LoopCommand::Shutdown);
+                }
+                let _ = slint::quit_event_loop();
+                return;
+            }
+
             let saved_settings = rt.settings_snapshot();
             apply_settings_to_runtime(&rt, &win, &saved_settings, system_uses_dark_mode());
             let mode_changed = saved_settings.simple_mode != prev.simple_mode;
-            if mode_changed {
+            let dock_changed = saved_settings.show_favorites_dock != prev.show_favorites_dock;
+            if mode_changed || dock_changed {
                 crate::app_state::submit_query(&rt, &ui, &win, win.get_query().to_string());
+            }
+            if dock_changed && saved_settings.show_favorites_dock {
+                crate::ui_bridge::refresh_favorites_dock(&rt, &ui, &win, &w);
             }
             if mode_changed || saved_settings.show_root_preview != prev.show_root_preview {
                 crate::app_state::sync_selection_ui(&rt, &ui, &win);

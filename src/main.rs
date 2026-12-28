@@ -29,7 +29,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use slint::{ComponentHandle, Weak};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::PCWSTR;
 
@@ -61,14 +63,27 @@ thread_local! {
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
-    fn acquire() -> anyhow::Result<Option<Self>> {
+    fn acquire(wait_for_existing: bool) -> anyhow::Result<Option<Self>> {
         let wide = crate::core::to_wide_null(&single_instance_mutex_name());
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }?;
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            let _ = unsafe { CloseHandle(handle) };
-            return Ok(None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
+                Ok(handle) => {
+                    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                        return Ok(Some(Self(handle)));
+                    }
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+                // An elevated instance owns the mutex with an Admin DACL; a Medium-IL
+                // process receives ERROR_ACCESS_DENIED instead of ERROR_ALREADY_EXISTS.
+                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {}
+                Err(err) => return Err(err.into()),
+            }
+            if !wait_for_existing || std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        Ok(Some(Self(handle)))
     }
 }
 
@@ -118,8 +133,16 @@ fn main() -> anyhow::Result<()> {
     if has_flag("--uninstall-ntfs-service") {
         return crate::indexer::service::uninstall_service();
     }
+    if has_flag("--install-elevated-startup") {
+        let exe = std::env::current_exe()?;
+        return platform::startup::install_elevated_startup_task(&exe);
+    }
+    if has_flag("--uninstall-elevated-startup") {
+        return platform::startup::remove_elevated_startup_task();
+    }
 
-    let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
+    let replace_existing = has_flag("--replace-existing");
+    let Some(_instance_guard) = SingleInstanceGuard::acquire(replace_existing)? else {
         let action = if has_flag("--toggle") {
             ExistingInstanceAction::Toggle
         } else {
@@ -128,6 +151,14 @@ fn main() -> anyhow::Result<()> {
         let _ = signal_existing_instance(action);
         return Ok(());
     };
+
+    if has_flag("--sync-elevated-startup")
+        && platform::startup::is_current_process_elevated()
+        && let Ok(exe) = std::env::current_exe()
+        && let Err(err) = platform::startup::install_elevated_startup_task(&exe)
+    {
+        eprintln!("Elevated startup task sync failed: {err}");
+    }
 
     let start_hidden = has_flag("--background") || has_flag("--minimized");
 

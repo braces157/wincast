@@ -37,47 +37,87 @@ pub fn truncate_dock_title(title: &str) -> String {
 }
 
 pub fn build_favorites_dock(rt: &SharedRuntime, settings: &AppSettings) -> Vec<DockCandidate> {
-    dock_candidates(&settings.favorites, |id| rt.apps.find_entry_by_id(id))
+    let needs_quicklinks = settings
+        .favorites
+        .iter()
+        .any(|id| id.starts_with("quicklink:"));
+    let needs_snippets = settings
+        .favorites
+        .iter()
+        .any(|id| id.starts_with("snippet:"));
+    let mut quicklinks: Vec<(String, String)> = Vec::new();
+    let mut snippets: Vec<(String, String)> = Vec::new();
+    if needs_quicklinks || needs_snippets {
+        let guard = rt.storage.lock().unwrap_or_else(|e| e.into_inner());
+        if needs_quicklinks && let Ok(list) = guard.list_quicklinks() {
+            quicklinks = list.into_iter().map(|q| (q.id, q.name)).collect();
+        }
+        if needs_snippets && let Ok(list) = guard.list_snippets() {
+            snippets = list.into_iter().map(|s| (s.id, s.name)).collect();
+        }
+    }
+    dock_candidates(
+        &settings.favorites,
+        |id| rt.apps.find_entry_by_id(id),
+        |id| {
+            if let Some(ql_id) = crate::providers::quicklinks::decode_quicklink_item_id(id) {
+                return quicklinks
+                    .iter()
+                    .find(|(qid, _)| qid == ql_id)
+                    .map(|(_, name)| (name.clone(), "quicklinks"));
+            }
+            if let Some(snip_id) = id.strip_prefix("snippet:") {
+                return snippets
+                    .iter()
+                    .find(|(sid, _)| sid == snip_id)
+                    .map(|(_, name)| (name.clone(), "snippets"));
+            }
+            None
+        },
+    )
 }
 
 pub(super) fn dock_candidates(
     favorites: &[String],
     find_app: impl Fn(&str) -> Option<AppEntry>,
+    find_library: impl Fn(&str) -> Option<(String, &'static str)>,
 ) -> Vec<DockCandidate> {
-    const MAX_DOCK: usize = 5;
     let mut out: Vec<_> = favorites
         .iter()
-        .filter_map(|id| resolve_dock_candidate(find_app(id), id))
-        .take(MAX_DOCK)
+        .filter_map(|id| resolve_dock_candidate(find_app(id), id, &find_library))
         .collect();
 
-    let starters = [
-        "mode:ai_chat",
-        "mode:files",
-        "mode:clipboard",
-        "mode:window_mgr",
-        "sys:settings",
-    ];
-    for id in starters {
-        if out.len() >= MAX_DOCK {
-            break;
-        }
-        if out.iter().any(|c| c.id == id) {
-            continue;
-        }
-        if let Some(candidate) = resolve_dock_candidate(find_app(id), id) {
-            out.push(candidate);
+    if out.is_empty() {
+        let starters = [
+            "mode:ai_chat",
+            "mode:files",
+            "mode:clipboard",
+            "mode:window_mgr",
+            "sys:settings",
+        ];
+        for id in starters {
+            if let Some(candidate) = resolve_dock_candidate(find_app(id), id, &find_library) {
+                out.push(candidate);
+            }
         }
     }
 
     for (index, candidate) in out.iter_mut().enumerate() {
         candidate.title = truncate_dock_title(&candidate.title);
-        candidate.slot_hint = format!("Alt {}", index + 1);
+        candidate.slot_hint = if index < 9 {
+            format!("Alt {}", index + 1)
+        } else {
+            String::new()
+        };
     }
     out
 }
 
-fn resolve_dock_candidate(app: Option<AppEntry>, id: &str) -> Option<DockCandidate> {
+fn resolve_dock_candidate(
+    app: Option<AppEntry>,
+    id: &str,
+    find_library: &impl Fn(&str) -> Option<(String, &'static str)>,
+) -> Option<DockCandidate> {
     if let Some(app) = app {
         let icon_source = match app.target {
             AppLaunchTarget::FilePath(p) => IconSource::ShellPath(p.to_string_lossy().into_owned()),
@@ -104,28 +144,56 @@ fn resolve_dock_candidate(app: Option<AppEntry>, id: &str) -> Option<DockCandida
         });
     }
 
-    let (title, symbol, provider_id): (&str, &str, &'static str) = match id {
-        "mode:ai_chat" => ("Ask AI", "ai", "system_commands"),
-        "mode:files" => ("Files", "files", "system_commands"),
-        "mode:clipboard" => ("Clipboard", "clipboard", "system_commands"),
-        "mode:window_mgr" => ("Layouts", "window", "system_commands"),
-        "mode:kill_process" => ("Kill Process", "kill", "system_commands"),
-        "mode:quicklinks" => ("Quicklinks", "quicklinks", "system_commands"),
-        "mode:snippets" => ("Snippets", "snippets", "system_commands"),
-        "mode:plugins" => ("Plugins", "plugin", "system_commands"),
-        "sys:settings" => ("Settings", "settings", "system_commands"),
-        "sys:lock" => ("Lock", "lock", "system_commands"),
-        "sys:sleep" => ("Sleep", "sleep", "system_commands"),
-        "sys:toggle_theme" => ("Theme", "theme", "system_commands"),
-        "sys:task_manager" => ("Task Mgr", "task_manager", "system_commands"),
-        _ => return None,
-    };
+    if let Some((title, symbol)) = crate::providers::window_commands::describe(id) {
+        return Some(DockCandidate {
+            id: id.to_string(),
+            provider_id: "window_commands",
+            title: title.to_string(),
+            icon_source: IconSource::Symbol(symbol.into()),
+            slot_hint: String::new(),
+        });
+    }
 
-    Some(DockCandidate {
-        id: id.to_string(),
-        provider_id,
-        title: title.to_string(),
-        icon_source: IconSource::Symbol(symbol.into()),
-        slot_hint: String::new(),
-    })
+    let override_title_symbol: Option<(&'static str, &'static str)> = match id {
+        "mode:ai_chat" => Some(("Ask AI", "ai")),
+        "mode:files" => Some(("Files", "files")),
+        "mode:clipboard" => Some(("Clipboard", "clipboard")),
+        "mode:window_mgr" => Some(("Layouts", "window")),
+        "sys:settings" => Some(("Settings", "settings")),
+        "sys:task_manager" => Some(("Task Mgr", "task_manager")),
+        "sys:lock" => Some(("Lock", "lock")),
+        "sys:toggle_theme" => Some(("Theme", "theme")),
+        _ => None,
+    };
+    if let Some((title, symbol)) = override_title_symbol {
+        return Some(DockCandidate {
+            id: id.to_string(),
+            provider_id: "system_commands",
+            title: title.to_string(),
+            icon_source: IconSource::Symbol(symbol.into()),
+            slot_hint: String::new(),
+        });
+    }
+
+    if let Some((title, symbol)) = crate::providers::system_commands::describe(id) {
+        return Some(DockCandidate {
+            id: id.to_string(),
+            provider_id: "system_commands",
+            title: title.to_string(),
+            icon_source: IconSource::Symbol(symbol.into()),
+            slot_hint: String::new(),
+        });
+    }
+
+    if let Some((title, symbol)) = find_library(id) {
+        return Some(DockCandidate {
+            id: id.to_string(),
+            provider_id: "quicklinks",
+            title,
+            icon_source: IconSource::Symbol(symbol.into()),
+            slot_hint: String::new(),
+        });
+    }
+
+    None
 }

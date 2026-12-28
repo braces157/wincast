@@ -191,8 +191,23 @@ impl Provider for AppsProvider {
             }
         }
         matches.sort_by_key(|b| std::cmp::Reverse(b.0));
+        // Empty queries show favorites regardless of where they sort alphabetically,
+        // plus a bounded number of non-favorite entries.
+        let favorite_ids: HashSet<&str> = if q.is_empty() {
+            ctx.prefs.favorites.iter().map(String::as_str).collect()
+        } else {
+            HashSet::new()
+        };
         let mut results = Vec::with_capacity(matches.len().min(limit));
-        for (score, entry) in matches.into_iter().take(limit) {
+        let mut non_favorite_count = 0usize;
+        for (score, entry) in matches {
+            let is_favorite = favorite_ids.contains(entry.id.as_str());
+            if !is_favorite {
+                if non_favorite_count >= limit {
+                    continue;
+                }
+                non_favorite_count += 1;
+            }
             let (icon, actions) = entry_icon_and_actions(entry);
             results.push(ResultItem {
                 id: entry.id.clone(),
@@ -658,5 +673,44 @@ mod tests {
             ),
             ["open", "run_admin", "reveal", "copy_path"]
         );
+    }
+
+    #[test]
+    fn empty_query_keeps_favorite_apps_beyond_the_first_fifteen() {
+        let entries: Vec<AppEntry> = (0..20)
+            .map(|i| AppEntry {
+                id: format!("app:{i:02}"),
+                name: if i == 19 {
+                    "Zeta App".to_string()
+                } else {
+                    format!("App {i:02}")
+                },
+                subtitle: String::new(),
+                target: AppLaunchTarget::FilePath(PathBuf::from(format!(r"C:\Apps\App{i:02}.lnk"))),
+                can_run_as_admin: false,
+                keywords: vec![format!("app {i:02}")],
+            })
+            .collect();
+        let provider = AppsProvider {
+            entries: Arc::new(RwLock::new(entries)),
+            refreshing: Arc::new(Mutex::new(())),
+        };
+        let mut prefs = crate::core::types::SearchPrefs::default();
+        prefs.favorites.push("app:19".into());
+        let ctx = QueryContext {
+            raw_query: String::new(),
+            query: String::new(),
+            mode: ViewMode::Root,
+            generation: 0,
+            cancel_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefs,
+        };
+
+        let items = provider.query(&ctx);
+        assert!(
+            items.iter().any(|item| item.id == "app:19"),
+            "favorite app outside the first 15 alphabetically must still be returned"
+        );
+        assert_eq!(items.len(), 16);
     }
 }

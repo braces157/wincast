@@ -10,17 +10,41 @@ export component FavoritesDock inherits Rectangle {
 
     private property <length> pad_x: 10px;
     private property <length> pad_y: 6px;
-    private property <length> gap: 4px;
-    private property <int> slot_count: root.items.length + 1;
-    private property <length> slot_w: min(84px, (root.width - root.pad_x * 2 - root.gap * root.items.length) / root.slot_count);
+    private property <length> gap: 6px;
+    private property <length> manage_w: 52px;
+    private property <length> manage_rail_w: 66px;
+    private property <length> min_slot_w: 96px;
+    private property <length> max_slot_w: 136px;
+    private property <length> tile_h: 68px;
+    private property <length> track_w: max(1px, root.width - root.pad_x * 2 - root.manage_rail_w);
+    private property <length> slot_w: root.items.length > 0
+        ? clamp((root.track_w - root.gap * (root.items.length - 1)) / root.items.length, root.min_slot_w, root.max_slot_w)
+        : root.min_slot_w;
     private property <length> slot_stride: root.slot_w + root.gap;
-    private property <length> tile_h: max(1px, root.height - root.pad_y * 2);
+    private property <length> content_w: root.items.length > 0
+        ? (root.items.length * root.slot_w + (root.items.length - 1) * root.gap)
+        : 0px;
+    private property <length> max_scroll: max(0px, root.content_w - root.track_w);
+    private property <length> target_scroll_x: 0px;
+    private property <length> animated_scroll_x: clamp(root.target_scroll_x, 0px, root.max_scroll);
+    private property <length> eff_scroll_x: root.sb_scrubbing
+        ? clamp(root.target_scroll_x, 0px, root.max_scroll)
+        : root.animated_scroll_x;
+    private property <bool> can_scroll_left: root.max_scroll > 0px && root.eff_scroll_x > 1px;
+    private property <bool> can_scroll_right: root.max_scroll > 0px && root.eff_scroll_x < root.max_scroll - 1px;
 
     private property <int> drag_from: -1;
     private property <int> drag_to: -1;
     private property <bool> is_dragging: false;
     private property <length> drag_dx: 0px;
     private property <length> drag_threshold: 6px;
+    private property <bool> sb_scrubbing: false;
+
+    animate animated_scroll_x { duration: 110ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+
+    changed max_scroll => {
+        root.target_scroll_x = clamp(root.target_scroll_x, 0px, root.max_scroll);
+    }
 
     pure function visual_slot(idx: int) -> int {
         if (!root.is_dragging || root.drag_from < 0 || root.drag_to < 0 || idx == root.drag_from) {
@@ -39,206 +63,391 @@ export component FavoritesDock inherits Rectangle {
         return max(0, min(root.items.length - 1, raw));
     }
 
-    height: 80px;
+    height: 84px;
     background: transparent;
     clip: true;
 
-    // Subtle target slot highlight while dragging
-    if root.is_dragging && root.drag_to >= 0 && root.drag_to < root.items.length: Rectangle {
-        x: root.pad_x + root.drag_to * root.slot_stride;
-        y: root.pad_y;
-        width: root.slot_w;
-        height: root.tile_h;
-        border-radius: 11px;
-        background: Theme.accent_soft_bg;
-        border-width: 1px;
-        border-color: Theme.accent_border;
-        animate x { duration: 110ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-    }
-
-    // Equal-width dock slots with stationary hit targets and smooth sibling slide on drag
-    for item[idx] in root.items: Rectangle {
-        x: root.pad_x + idx * root.slot_stride;
-        y: root.pad_y;
-        width: root.slot_w;
-        height: root.tile_h;
-        background: transparent;
-
-        Rectangle {
-            x: (root.visual_slot(idx) - idx) * root.slot_stride;
-            y: 0px;
-            width: parent.width;
-            height: parent.height;
-            border-radius: 11px;
-            opacity: (root.is_dragging && root.drag_from == idx) ? 0.0 : 1.0;
-            background: (!root.is_dragging && dock_touch.pressed)
-                ? Theme.row_pressed_bg
-                : ((!root.is_dragging && dock_touch.has-hover) ? Theme.row_hover_bg : transparent);
-
-            animate x { duration: 130ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-            animate background { duration: 100ms; easing: ease-out; }
-
-            // The shortcut shows on hover, in the corner that the icon leaves free
-            if item.slot_hint != "": Text {
-                x: parent.width - self.preferred-width - 4px;
-                y: 3px;
-                text: item.slot_hint;
-                font-family: Theme.font_sans;
-                font-size: 9.5px;
-                font-weight: 500;
-                color: Theme.text_muted;
-                opacity: (!root.is_dragging && dock_touch.has-hover) ? 0.92 : 0.0;
-                animate opacity { duration: 100ms; easing: ease-out; }
-            }
-
-            VerticalLayout {
-                width: 100%;
-                height: 100%;
-                padding-top: 4px;
-                padding-bottom: 3px;
-                padding-left: 6px;
-                padding-right: 6px;
-                spacing: 4px;
-                alignment: center;
-
-                // Physical lift on hover + tactile press detent
-                Rectangle {
-                    height: 40px;
-                    background: transparent;
-
-                    IconBadge {
-                        x: (parent.width - self.width) / 2;
-                        y: (!root.is_dragging && dock_touch.pressed)
-                            ? 1px
-                            : ((!root.is_dragging && dock_touch.has-hover) ? -2px : 0px);
-                        tile_size: 40px;
-                        tile_radius: 10px;
-                        icon_key: item.icon_key;
-                        has_icon: item.has_icon;
-                        icon: item.icon;
-                        animate y { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
-                    }
-                }
-
-                Text {
-                    text: item.title;
-                    font-family: Theme.font_sans;
-                    font-size: 11.5px;
-                    color: (!root.is_dragging && dock_touch.has-hover) ? Theme.text_selected_primary : Theme.text_secondary;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                    animate color { duration: 95ms; easing: ease-out; }
-                }
-            }
-        }
-
-        dock_touch := TouchArea {
-            width: 100%;
-            height: 100%;
-            mouse-cursor: root.is_dragging ? grabbing : pointer;
-
-            pointer-event(ev) => {
-                if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
-                    root.drag_from = idx;
-                    root.drag_to = idx;
-                    root.drag_dx = 0px;
-                    root.is_dragging = false;
-                } else if (ev.kind == PointerEventKind.up && root.drag_from == idx) {
-                    if (root.is_dragging) {
-                        if (root.drag_to != root.drag_from && root.drag_to >= 0) {
-                            root.reorder_dock_item(root.drag_from, root.drag_to);
-                        }
-                    } else if (self.mouse-x >= 0px && self.mouse-x <= self.width && self.mouse-y >= 0px && self.mouse-y <= self.height) {
-                        root.launch_dock_item(idx);
-                    }
-                    root.is_dragging = false;
-                    root.drag_from = -1;
-                    root.drag_to = -1;
-                    root.drag_dx = 0px;
-                } else if (ev.kind == PointerEventKind.cancel && root.drag_from == idx) {
-                    root.is_dragging = false;
-                    root.drag_from = -1;
-                    root.drag_to = -1;
-                    root.drag_dx = 0px;
-                }
-            }
-
-            moved => {
-                if (self.pressed && root.drag_from == idx && root.items.length > 1) {
-                    root.drag_dx = self.mouse-x - self.pressed-x;
-                    if (!root.is_dragging && (root.drag_dx > root.drag_threshold || root.drag_dx < -root.drag_threshold)) {
-                        root.is_dragging = true;
-                    }
-                    if (root.is_dragging) {
-                        root.drag_to = root.clamp_slot(round((idx * root.slot_stride + root.drag_dx) / root.slot_stride));
-                    }
-                }
-            }
-        }
-    }
-
-    // Opens the list of favorites
+    // Right-anchored Manage rail divider
     Rectangle {
-        x: root.pad_x + root.items.length * root.slot_stride;
+        x: root.width - root.pad_x - root.manage_w - 6px;
+        y: 22px;
+        width: 1px;
+        height: 36px;
+        background: Theme.divider;
+    }
+
+    // Manage button opens the favorites list
+    Rectangle {
+        x: root.width - root.pad_x - root.manage_w;
         y: root.pad_y;
-        width: root.slot_w;
+        width: root.manage_w;
         height: root.tile_h;
         border-radius: 11px;
-        background: add_touch.pressed
+        background: manage_touch.pressed
             ? Theme.row_pressed_bg
-            : (add_touch.has-hover ? Theme.row_hover_bg : transparent);
+            : (manage_touch.has-hover ? Theme.row_hover_bg : transparent);
 
         animate background { duration: 100ms; easing: ease-out; }
 
         VerticalLayout {
             width: 100%;
             height: 100%;
-            padding-top: 4px;
-            padding-bottom: 3px;
-            padding-left: 6px;
-            padding-right: 6px;
-            spacing: 4px;
+            padding-top: 6px;
+            padding-bottom: 4px;
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 5px;
             alignment: center;
 
             Rectangle {
-                height: 40px;
+                height: 36px;
                 background: transparent;
 
                 Glyph {
-                    size: 28px;
+                    size: 20px;
                     x: (parent.width - self.width) / 2;
-                    y: add_touch.pressed ? 7px : (add_touch.has-hover ? 4px : 6px);
-                    source: @image-url("../../assets/icons/fluent/add_20_regular.svg");
-                    tint: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
-                    animate y { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("../../assets/icons/fluent/pin_20_regular.svg");
+                    tint: manage_touch.has-hover ? Theme.text_primary : Theme.text_muted;
                 }
             }
 
             Text {
-                text: "Pin";
+                text: "Manage";
                 font-family: Theme.font_sans;
                 font-size: 11.5px;
                 font-weight: 500;
-                color: add_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+                color: manage_touch.has-hover ? Theme.text_primary : Theme.text_muted;
                 horizontal-alignment: center;
                 overflow: elide;
             }
         }
 
-        add_touch := TouchArea {
+        manage_touch := TouchArea {
+            width: 100%;
+            height: 100%;
             mouse-cursor: pointer;
             clicked => { root.customize_favorites(); }
         }
     }
 
+    // Clipped horizontal scrolling track
+    Rectangle {
+        x: root.pad_x;
+        y: 0px;
+        width: root.track_w;
+        height: parent.height - 1px;
+        clip: true;
+
+        // Empty space between tiles catches wheel scrolling
+        TouchArea {
+            width: 100%;
+            height: 100%;
+
+            scroll-event(ev) => {
+                let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+                if (root.max_scroll > 0px) {
+                    root.target_scroll_x = clamp(clamp(root.target_scroll_x, 0px, root.max_scroll) - delta, 0px, root.max_scroll);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        // Subtle target slot highlight while dragging
+        if root.is_dragging && root.drag_to >= 0 && root.drag_to < root.items.length: Rectangle {
+            x: root.drag_to * root.slot_stride - root.eff_scroll_x;
+            y: root.pad_y;
+            width: root.slot_w;
+            height: root.tile_h;
+            border-radius: 11px;
+            background: Theme.accent_soft_bg;
+            border-width: 1px;
+            border-color: Theme.accent_border;
+            animate x { duration: 110ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+        }
+
+        // Adaptive-width dock tiles with stationary hit targets and smooth sibling slide on drag
+        for item[idx] in root.items: Rectangle {
+            x: idx * root.slot_stride - root.eff_scroll_x;
+            y: root.pad_y;
+            width: root.slot_w;
+            height: root.tile_h;
+            background: transparent;
+
+            Rectangle {
+                x: (root.visual_slot(idx) - idx) * root.slot_stride;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                border-radius: 11px;
+                opacity: (root.is_dragging && root.drag_from == idx) ? 0.0 : 1.0;
+                background: (!root.is_dragging && dock_touch.pressed)
+                    ? Theme.row_pressed_bg
+                    : ((!root.is_dragging && dock_touch.has-hover) ? Theme.row_hover_bg : transparent);
+
+                animate x { duration: 130ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                animate background { duration: 100ms; easing: ease-out; }
+
+                // Non-overlapping Alt N hover keycap pill in the top-right corner
+                if item.slot_hint != "": Rectangle {
+                    x: parent.width - self.width - 4px;
+                    y: 4px;
+                    width: hint_txt.preferred-width + 8px;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: Theme.keycap_bg;
+                    opacity: (!root.is_dragging && dock_touch.has-hover) ? 0.95 : 0.0;
+
+                    animate opacity { duration: 100ms; easing: ease-out; }
+
+                    hint_txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: item.slot_hint;
+                        font-family: Theme.font_sans;
+                        font-size: 9.5px;
+                        font-weight: 500;
+                        color: Theme.text_muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding-top: 6px;
+                    padding-bottom: 4px;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 5px;
+                    alignment: center;
+
+                    // Physical lift on hover + tactile press detent
+                    Rectangle {
+                        height: 36px;
+                        background: transparent;
+
+                        IconBadge {
+                            x: (parent.width - self.width) / 2;
+                            y: (!root.is_dragging && dock_touch.pressed)
+                                ? 1px
+                                : ((!root.is_dragging && dock_touch.has-hover) ? -2px : 0px);
+                            tile_size: 36px;
+                            tile_radius: 9px;
+                            icon_key: item.icon_key;
+                            has_icon: item.has_icon;
+                            icon: item.icon;
+                            animate y { duration: 115ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                        }
+                    }
+
+                    Text {
+                        text: item.title;
+                        font-family: Theme.font_sans;
+                        font-size: 11.5px;
+                        color: (!root.is_dragging && dock_touch.has-hover) ? Theme.text_selected_primary : Theme.text_secondary;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                        animate color { duration: 95ms; easing: ease-out; }
+                    }
+                }
+            }
+
+            dock_touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: root.is_dragging ? grabbing : pointer;
+
+                pointer-event(ev) => {
+                    if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                        root.drag_from = idx;
+                        root.drag_to = idx;
+                        root.drag_dx = 0px;
+                        root.is_dragging = false;
+                    } else if (ev.kind == PointerEventKind.up && root.drag_from == idx) {
+                        if (root.is_dragging) {
+                            if (root.drag_to != root.drag_from && root.drag_to >= 0) {
+                                root.reorder_dock_item(root.drag_from, root.drag_to);
+                            }
+                        } else if (self.mouse-x >= 0px && self.mouse-x <= self.width && self.mouse-y >= 0px && self.mouse-y <= self.height) {
+                            root.launch_dock_item(idx);
+                        }
+                        root.is_dragging = false;
+                        root.drag_from = -1;
+                        root.drag_to = -1;
+                        root.drag_dx = 0px;
+                    } else if (ev.kind == PointerEventKind.cancel && root.drag_from == idx) {
+                        root.is_dragging = false;
+                        root.drag_from = -1;
+                        root.drag_to = -1;
+                        root.drag_dx = 0px;
+                    }
+                }
+
+                moved => {
+                    if (self.pressed && root.drag_from == idx && root.items.length > 1) {
+                        root.drag_dx = self.mouse-x - self.pressed-x;
+                        if (!root.is_dragging && (root.drag_dx > root.drag_threshold || root.drag_dx < -root.drag_threshold)) {
+                            root.is_dragging = true;
+                        }
+                    if (root.is_dragging) {
+                        root.drag_to = root.clamp_slot(round((idx * root.slot_stride + root.drag_dx) / root.slot_stride));
+                    }
+                }
+            }
+
+            scroll-event(ev) => {
+                let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+                if (root.max_scroll > 0px) {
+                    root.target_scroll_x = clamp(clamp(root.target_scroll_x, 0px, root.max_scroll) - delta, 0px, root.max_scroll);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+
+    // Left edge scroll chevron
+    if root.can_scroll_left && !root.is_dragging: Rectangle {
+        x: 4px;
+        y: root.pad_y + (root.tile_h - 32px) / 2;
+        width: 22px;
+        height: 32px;
+        border-radius: 8px;
+        background: left_touch.pressed ? Theme.row_pressed_bg : Theme.surface_elevated;
+        border-width: 1px;
+        border-color: left_touch.has-hover ? Theme.accent_border : Theme.border_elevated;
+
+        Glyph {
+            size: 14px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../../assets/icons/fluent/chevron_left_20_regular.svg");
+            tint: left_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+        }
+
+        left_touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+
+            clicked => {
+                let step = max(root.slot_stride * 3, root.track_w * 0.65);
+                root.target_scroll_x = clamp(clamp(root.target_scroll_x, 0px, root.max_scroll) - step, 0px, root.max_scroll);
+            }
+
+            scroll-event(ev) => {
+                let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+                if (root.max_scroll > 0px) {
+                    root.target_scroll_x = clamp(clamp(root.target_scroll_x, 0px, root.max_scroll) - delta, 0px, root.max_scroll);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+
+    // Right edge scroll chevron
+    if root.can_scroll_right && !root.is_dragging: Rectangle {
+        x: parent.width - self.width - 4px;
+        y: root.pad_y + (root.tile_h - 32px) / 2;
+        width: 22px;
+        height: 32px;
+        border-radius: 8px;
+        background: right_touch.pressed ? Theme.row_pressed_bg : Theme.surface_elevated;
+        border-width: 1px;
+        border-color: right_touch.has-hover ? Theme.accent_border : Theme.border_elevated;
+
+        Glyph {
+            size: 14px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../../assets/icons/fluent/chevron_right_20_regular.svg");
+            tint: right_touch.has-hover ? Theme.text_primary : Theme.text_muted;
+        }
+
+        right_touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+
+            clicked => {
+                let step = max(root.slot_stride * 3, root.track_w * 0.65);
+                root.target_scroll_x = clamp(clamp(root.target_scroll_x, 0px, root.max_scroll) + step, 0px, root.max_scroll);
+            }
+
+            scroll-event(ev) => {
+                let delta = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+                if (root.max_scroll > 0px) {
+                    root.target_scroll_x = clamp(clamp(root.target_scroll_x, 0px, root.max_scroll) - delta, 0px, root.max_scroll);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+
+        // Whisper-thin draggable horizontal scrollbar
+        if root.max_scroll > 0px: Rectangle {
+            x: 0px;
+            y: parent.height - 9px;
+            width: parent.width;
+            height: 9px;
+            background: transparent;
+
+            Rectangle {
+                property <length> thumb_w: max(36px, parent.width * (root.track_w / max(1px, root.content_w)));
+                property <float> ratio: clamp(root.eff_scroll_x / root.max_scroll, 0.0, 1.0);
+                x: self.ratio * (parent.width - self.thumb_w);
+                y: 4px;
+                width: self.thumb_w;
+                height: 3px;
+                border-radius: 1.5px;
+                background: Theme.scrollbar_thumb;
+                opacity: sb_touch.has-hover || sb_touch.pressed ? 1.0 : 0.8;
+                animate opacity { duration: 90ms; easing: ease-out; }
+            }
+
+            sb_touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                mouse-cursor: pointer;
+
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.sb_scrubbing = true;
+                        let thumb_w = max(36px, self.width * (root.track_w / max(1px, root.content_w)));
+                        let travel = max(1px, self.width - thumb_w);
+                        let frac = clamp((self.mouse-x - thumb_w / 2) / travel, 0.0, 1.0);
+                        root.target_scroll_x = frac * root.max_scroll;
+                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                        root.sb_scrubbing = false;
+                    }
+                }
+
+                moved => {
+                    if (self.pressed) {
+                        root.sb_scrubbing = true;
+                        let thumb_w = max(36px, self.width * (root.track_w / max(1px, root.content_w)));
+                        let travel = max(1px, self.width - thumb_w);
+                        let frac = clamp((self.mouse-x - thumb_w / 2) / travel, 0.0, 1.0);
+                        root.target_scroll_x = frac * root.max_scroll;
+                    }
+                }
+            }
+        }
+    }
+
     // Floating dragged tile rendered above all siblings
     if root.is_dragging && root.drag_from >= 0 && root.drag_from < root.items.length: Rectangle {
-        x: max(
-            root.pad_x,
-            min(
-                root.pad_x + (root.items.length - 1) * root.slot_stride,
-                root.pad_x + root.drag_from * root.slot_stride + root.drag_dx
-            )
+        x: root.pad_x + clamp(
+            root.drag_from * root.slot_stride - root.eff_scroll_x + root.drag_dx,
+            0px,
+            max(0px, root.track_w - root.slot_w)
         );
         y: root.pad_y - 2px;
         width: root.slot_w;
@@ -251,22 +460,22 @@ export component FavoritesDock inherits Rectangle {
         VerticalLayout {
             width: 100%;
             height: 100%;
-            padding-top: 4px;
-            padding-bottom: 3px;
+            padding-top: 6px;
+            padding-bottom: 4px;
             padding-left: 6px;
             padding-right: 6px;
-            spacing: 4px;
+            spacing: 5px;
             alignment: center;
 
             Rectangle {
-                height: 40px;
+                height: 36px;
                 background: transparent;
 
                 IconBadge {
                     x: (parent.width - self.width) / 2;
                     y: -1px;
-                    tile_size: 40px;
-                    tile_radius: 10px;
+                    tile_size: 36px;
+                    tile_radius: 9px;
                     icon_key: root.items[root.drag_from].icon_key;
                     has_icon: root.items[root.drag_from].has_icon;
                     icon: root.items[root.drag_from].icon;
@@ -285,6 +494,7 @@ export component FavoritesDock inherits Rectangle {
         }
     }
 
+    // Bottom hairline divider
     Rectangle {
         x: 0px;
         y: parent.height - 1px;
