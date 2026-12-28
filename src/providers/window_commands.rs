@@ -260,6 +260,13 @@ pub fn snap_action_for_id(id: &str) -> Option<SnapAction> {
         })
 }
 
+pub fn describe(id: &str) -> Option<(&'static str, &'static str)> {
+    WINDOW_COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| (c.title, c.symbol))
+}
+
 pub fn desktop_action_for_id(id: &str) -> Option<DesktopAction> {
     WINDOW_COMMANDS
         .iter()
@@ -333,6 +340,10 @@ impl Provider for WindowCommandsProvider {
             let score = if q.is_empty() {
                 if matches!(ctx.mode, ViewMode::WindowManager) {
                     500 - idx as i64
+                } else if matches!(ctx.mode, ViewMode::Root)
+                    && ctx.prefs.favorites.iter().any(|fav| fav == cmd.id)
+                {
+                    200
                 } else {
                     continue;
                 }

@@ -15,9 +15,8 @@ use clipboard::{
     CLIPBOARD_DEBOUNCE_MS, CLIPBOARD_TIMER_ID, ClipFormats, ClipboardMonitor, MonitorMode,
     handle_debounced_clipboard,
 };
-use hotkeys::{
-    accept_native_hotkey, event_for_fallback_hotkey, event_for_native_hotkey, install_hook,
-};
+pub(crate) use hotkeys::WINCAST_INJECTED_TAG;
+use hotkeys::{LowLevelHotkeyHook, event_for_fallback_hotkey, event_for_native_hotkey};
 use image_encoder::ImageEncoder;
 pub use instance::{ExistingInstanceAction, signal_existing_instance};
 use instance::{
@@ -45,8 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
-    RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_QUIT, WM_TIMER, WNDCLASSW,
+    RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_QUIT,
+    WM_TIMER, WNDCLASSW,
 };
 use windows::core::w;
 
@@ -228,6 +228,8 @@ struct LoopState {
     last_external_trigger: Cell<Option<(u32, Instant)>>,
     formats: ClipFormats,
     monitor: Cell<ClipboardMonitor>,
+    hotkey_hook: Option<LowLevelHotkeyHook>,
+    taskbar_created_msg: u32,
 }
 
 fn run_loop(
@@ -281,6 +283,14 @@ fn run_loop(
 
     let default_mods = (MOD_ALT | MOD_NOREPEAT).0;
     let default_vk = u32::from(VK_SPACE.0);
+    let mut bindings = Bindings::new();
+    register_binding(
+        hwnd,
+        &mut bindings,
+        DEFAULT_TOGGLE_HOTKEY_ID,
+        (default_mods, default_vk),
+    );
+    let hotkey_hook = LowLevelHotkeyHook::install(hwnd, &bindings);
     let mut state = Box::new(LoopState {
         on_event: Arc::clone(&on_event),
         window_alive: Cell::new(true),
@@ -294,15 +304,9 @@ fn run_loop(
             mode: MonitorMode::Idle,
             last_seq: unsafe { GetClipboardSequenceNumber() },
         }),
+        hotkey_hook,
+        taskbar_created_msg: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
     });
-    let mut bindings = Bindings::new();
-    register_binding(
-        hwnd,
-        &mut bindings,
-        DEFAULT_TOGGLE_HOTKEY_ID,
-        (default_mods, default_vk),
-    );
-    let low_level_hotkey_hook = install_hook(hwnd, &bindings);
     let _ = unsafe { AddClipboardFormatListener(hwnd) };
     // Both windows borrow the same stable allocation. Dispatch may synchronously
     // reenter either procedure, so only shared references escape to Win32.
@@ -330,7 +334,13 @@ fn run_loop(
         }
         let pending = commands.take();
         if !pending.is_empty() {
-            handle_commands(hwnd, &state, &mut bindings, pending);
+            handle_commands(
+                hwnd,
+                &state,
+                &mut bindings,
+                state.hotkey_hook.as_ref(),
+                pending,
+            );
         }
         // Deliver on this thread so pause and callbacks are serialized.
         if !commands.stopped.load(Ordering::Acquire)
@@ -353,7 +363,8 @@ fn run_loop(
             }
         }
     }
-    drop(low_level_hotkey_hook);
+    // Stop the dedicated hook thread before tearing down the windows it posts to.
+    drop(state.hotkey_hook.take());
     commands.stopped.store(true, Ordering::Release);
     MESSAGE_WINDOW_HWND.store(0, Ordering::SeqCst);
     let window_alive = state.window_alive.get();
@@ -388,13 +399,20 @@ unsafe extern "system" fn wnd_proc(
     }
 
     let state = unsafe { &*ptr };
-    if unsafe { handle_shared_message(state, msg, lparam) } {
+    if unsafe { handle_shared_message(state, msg, wparam, lparam) } {
         return LRESULT(0);
     }
     match msg {
         WM_HOTKEY => {
+            if let Some(hook) = state.hotkey_hook.as_ref() {
+                hook.ensure_alive_after_hotkey();
+            }
             let id = wparam.0 as i32;
-            if accept_native_hotkey(id, Instant::now()) {
+            if state
+                .hotkey_hook
+                .as_ref()
+                .is_none_or(|hook| hook.accept_native_hotkey(id, Instant::now()))
+            {
                 let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
                 (state.on_event)(event_for_native_hotkey(id));
             }

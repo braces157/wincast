@@ -139,6 +139,10 @@ pub(super) fn rank_results(
         let candidate = RankedCandidate { item, title_lower };
         if ctx.mode.is_root() && q.is_empty() {
             if let Some(pos) = fav_pos {
+                if ctx.prefs.hide_favorites_in_root {
+                    // The Favorites Dock above the list already shows these rows.
+                    continue;
+                }
                 fav_hits.push((pos, candidate));
             } else if frecency_bonus > 0 {
                 frecency_hits.push((candidate, frecency_bonus));

@@ -6,7 +6,9 @@ use crate::core::settings::{
 use crate::core::storage::Storage;
 use crate::extensions::ai_chat::{AiBackend, AiConfig, load_api_key};
 use crate::indexer::format_count;
-use crate::platform::startup::is_launch_at_startup_enabled;
+use crate::platform::startup::{
+    is_current_process_elevated, is_elevated_startup_task_enabled, is_launch_at_startup_enabled,
+};
 use slint::SharedString;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -131,6 +133,8 @@ pub fn build_ui_settings_state(rt: &Arc<SharedRuntime>, hotkey_error: &str) -> U
         hotkey_label: SharedString::from(settings.hotkey_label),
         hotkey_error: SharedString::from(hotkey_error),
         launch_at_startup: is_launch_at_startup_enabled(),
+        run_as_admin: settings.run_as_admin || is_elevated_startup_task_enabled(),
+        is_running_as_admin: is_current_process_elevated(),
         preferred_monitor: match settings.monitor_preference {
             MonitorPreference::FocusedWindow => 0,
             MonitorPreference::MouseCursor => 1,

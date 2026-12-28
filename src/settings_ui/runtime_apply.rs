@@ -54,6 +54,7 @@ pub fn apply_settings_to_runtime(
         p.clipboard_enabled = settings.clipboard_enabled;
         p.disabled_providers = disabled_set;
         p.favorites = settings.favorites.clone();
+        p.hide_favorites_in_root = settings.show_favorites_dock && !settings.simple_mode;
         p.aliases = settings.aliases.clone();
         p.plugins = crate::plugins::enabled_set(settings);
     });

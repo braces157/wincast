@@ -77,6 +77,7 @@ impl AppSettings {
         field!(hotkey_modifiers);
         field!(hotkey_vk);
         field!(launch_at_startup);
+        field!(run_as_admin);
         field!(monitor_preference);
         field!(reset_on_hide);
         field!(clipboard_enabled);

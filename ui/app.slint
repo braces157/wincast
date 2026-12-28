@@ -538,7 +538,7 @@ export component AppWindow inherits Window {
                         && root.settings_state.kb_reveal_in_explorer != "Tab";
                     show_file_filter: root.show_file_filter;
                     file_filter_label: root.file_filter_label;
-                    show_bottom_divider: !root.is_simple_collapsed && !root.show_dock_now;
+                    show_bottom_divider: !root.is_simple_collapsed;
                     show_settings_button: root.is_simple_collapsed;
                     settings_shortcut: root.settings_state.kb_open_settings;
                     query_changed(text) => { root.query_changed(text); }

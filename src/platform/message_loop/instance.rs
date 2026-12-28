@@ -7,8 +7,9 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     FindWindowExW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE,
-    MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW, WM_DESTROY,
-    WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, WM_DESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -149,10 +150,30 @@ fn dispatch_external_launcher_message(state: &LoopState, msg: u32, event: Platfo
     });
 }
 
-pub(super) unsafe fn handle_shared_message(state: &LoopState, msg: u32, lparam: LPARAM) -> bool {
+pub(super) unsafe fn handle_shared_message(
+    state: &LoopState,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> bool {
     if let Some(event) = state.launcher_messages.event(msg) {
         dispatch_external_launcher_message(state, msg, event);
         return true;
+    }
+    if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+        if let Some(hook) = state.hotkey_hook.as_ref() {
+            hook.reinstall();
+        }
+        return true;
+    }
+    if msg == WM_POWERBROADCAST {
+        let event = wparam.0 as u32;
+        if (event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND)
+            && let Some(hook) = state.hotkey_hook.as_ref()
+        {
+            hook.reinstall();
+        }
+        return false;
     }
     if msg != WM_SETTINGCHANGE {
         return false;
@@ -178,7 +199,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
     }
     let state = unsafe { &*ptr };
 
-    if unsafe { handle_shared_message(state, msg, lparam) } {
+    if unsafe { handle_shared_message(state, msg, wparam, lparam) } {
         return LRESULT(0);
     }
     if msg == WM_DESTROY {

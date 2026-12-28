@@ -287,3 +287,46 @@ fn disabled_providers_and_file_operator_stripping() {
         "sys:settings"
     );
 }
+
+#[test]
+fn hide_favorites_in_root_only_deduplicates_empty_root_results() {
+    let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+    let provider = Arc::new(StaticProvider {
+        id: "apps",
+        mode: ViewMode::Root,
+        abort_check: false,
+        items: vec![
+            item("app:a", "Alpha"),
+            item("app:b", "Bravo"),
+            item("app:c", "Charlie"),
+            item("app:d", "Delta"),
+        ],
+    });
+    let engine = SearchEngine::new(vec![provider], storage);
+    engine.update_prefs(|p| p.favorites = vec!["app:c".into(), "app:a".into()]);
+
+    let generation = engine.next_generation();
+    let (results, favorite_count, _) = engine
+        .query_with_meta("", ViewMode::Root, generation, 1_700_000_000)
+        .unwrap();
+    assert_eq!(favorite_count, 2);
+    let ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["app:c", "app:a", "app:b", "app:d"]);
+
+    engine.update_prefs(|p| p.hide_favorites_in_root = true);
+
+    let generation = engine.next_generation();
+    let (results, favorite_count, _) = engine
+        .query_with_meta("", ViewMode::Root, generation, 1_700_000_000)
+        .unwrap();
+    assert_eq!(favorite_count, 0);
+    let ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["app:b", "app:d"]);
+
+    let generation = engine.next_generation();
+    let (results, favorite_count, _) = engine
+        .query_with_meta("charlie", ViewMode::Root, generation, 1_700_000_000)
+        .unwrap();
+    assert_eq!(favorite_count, 0);
+    assert!(results.iter().any(|r| r.id == "app:c"));
+}

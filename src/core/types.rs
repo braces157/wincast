@@ -424,6 +424,7 @@ pub struct SearchPrefs {
     pub clipboard_filter: ClipboardFilter,
     pub folder_scope: Option<PathBuf>,
     pub favorites: Vec<String>,
+    pub hide_favorites_in_root: bool,
     pub aliases: HashMap<String, String>,
     pub plugins: PluginSet,
 }
@@ -440,6 +441,7 @@ impl Default for SearchPrefs {
             clipboard_filter: ClipboardFilter::All,
             folder_scope: None,
             favorites: Vec::new(),
+            hide_favorites_in_root: false,
             aliases: HashMap::new(),
             plugins: PluginSet::default(),
         }

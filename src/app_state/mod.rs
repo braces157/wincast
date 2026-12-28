@@ -27,8 +27,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_NONE, HeapCompact};
-use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 
 pub use actions::execute_selected_action;
 pub(crate) use actions::{handle_outcome, quicklink_hotkey_id};
@@ -136,13 +134,13 @@ pub fn release_memory_when_idle(win: &AppWindow) {
         }
         crate::with_ui_ctx(|rt, _, _| rt.icons.release_previews());
         crate::ui_bridge::release_symbols();
-        // SAFETY: Compacting the process heap and emptying our own working set only hands
-        // unused pages back. Failures are harmless.
+        // SAFETY: Compacting the process heap only hands unused pages back; do NOT call
+        // K32EmptyWorkingSet here because paging out our WH_KEYBOARD_LL hook thread can cause
+        // hard page faults past Windows' 300ms LowLevelHooksTimeout and silently evict the hook.
         unsafe {
             if let Ok(heap) = GetProcessHeap() {
                 let _ = HeapCompact(heap, HEAP_NONE);
             }
-            let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
     });
 }

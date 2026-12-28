@@ -434,6 +434,13 @@ impl Default for SystemCommandsProvider {
     }
 }
 
+pub fn describe(id: &str) -> Option<(&'static str, &'static str)> {
+    COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| (c.title, c.symbol))
+}
+
 impl Provider for SystemCommandsProvider {
     fn id(&self) -> &'static str {
         "system_commands"
@@ -458,7 +465,10 @@ impl Provider for SystemCommandsProvider {
                 continue;
             }
             let score = if q.is_empty() {
-                if cmd.id.starts_with("mode:") || cmd.id == "sys:settings" {
+                if cmd.id.starts_with("mode:")
+                    || cmd.id == "sys:settings"
+                    || ctx.prefs.favorites.iter().any(|fav| fav == cmd.id)
+                {
                     200
                 } else {
                     continue;

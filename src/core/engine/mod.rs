@@ -80,6 +80,7 @@ impl SearchEngine {
             clipboard_filter,
             folder_scope,
             favorites,
+            hide_favorites_in_root,
             aliases,
             plugins,
         );

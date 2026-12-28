@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
@@ -17,7 +17,10 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput,
@@ -30,7 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, PWSTR, w};
+
+use crate::platform::message_loop::WINCAST_INJECTED_TAG;
 
 const TRAY_DEBOUNCE: Duration = Duration::from_millis(150);
 const SHOW_BLUR_GRACE: Duration = Duration::from_millis(250);
@@ -732,7 +737,9 @@ fn is_shell_or_cloaked(hwnd: HWND) -> bool {
     let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
     if len > 0 {
         let name = String::from_utf16_lossy(&class_buf[..len as usize]);
-        if matches!(name.as_str(), "Shell_TrayWnd" | "Progman" | "WorkerW") {
+        if matches!(name.as_str(), "Shell_TrayWnd" | "Progman" | "WorkerW")
+            || is_shell_host_window(hwnd, &name)
+        {
             return true;
         }
     }
@@ -747,6 +754,57 @@ fn is_shell_or_cloaked(hwnd: HWND) -> bool {
         )
     };
     hr.is_ok() && cloaked != 0
+}
+
+/// Returns true for the Windows Start Menu / Search / Shell experience host windows that
+/// briefly activate (for example under UIPI over an elevated window) and must not be treated
+/// as the user's previous foreground app.
+fn is_shell_host_window(hwnd: HWND, class_name: &str) -> bool {
+    if !matches!(
+        class_name,
+        "Windows.UI.Core.CoreWindow" | "ApplicationFrameWindow"
+    ) {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` is a window handle; `GetWindowThreadProcessId` writes the owning PID.
+    // The process handle is closed before returning and `QueryFullProcessImageNameW` writes
+    // at most `len` UTF-16 code units into `buf`.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        is_shell_host_exe_path(&full)
+    }
+}
+
+fn is_shell_host_exe_path(path: &str) -> bool {
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    [
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "SearchApp.exe",
+        "ShellExperienceHost.exe",
+    ]
+    .iter()
+    .any(|name| file_name.eq_ignore_ascii_case(name))
 }
 
 unsafe fn force_foreground(hwnd: HWND) {
@@ -794,6 +852,7 @@ fn send_alt_pair(mut send: impl FnMut(&[INPUT]) -> u32) {
             ki: KEYBDINPUT {
                 wVk: VK_MENU,
                 dwFlags: flags,
+                dwExtraInfo: WINCAST_INJECTED_TAG,
                 ..Default::default()
             },
         },
@@ -827,9 +886,34 @@ mod tests {
                 let key = unsafe { inputs[0].Anonymous.ki };
                 assert_eq!(key.wVk, VK_MENU);
                 assert_eq!(key.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+                assert_eq!(key.dwExtraInfo, WINCAST_INJECTED_TAG);
                 1
             });
             assert_eq!(calls, if sent == 1 { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn shell_host_exe_path_matches_start_search_and_shell_experience_hosts() {
+        for path in [
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
+            r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+            r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+            r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe",
+            r"c:\windows\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.EXE",
+            r"C:\WINDOWS\SystemApps\SearchHost.exe",
+            "searchapp.exe",
+        ] {
+            assert!(is_shell_host_exe_path(path), "expected shell host: {path}");
+        }
+        for path in [
+            r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\SystemApps\SomeOtherHost\SomeOtherHost.exe",
+            "",
+        ] {
+            assert!(!is_shell_host_exe_path(path), "expected normal app: {path}");
         }
     }
 

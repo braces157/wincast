@@ -127,6 +127,18 @@ export component SettingsGeneralTab inherits VerticalLayout {
         }
 
         SettingsRow {
+            title: "Run as Administrator";
+            subtitle: root.state.is_running_as_admin
+                ? "Running elevated — Win key and hotkeys work over Admin windows"
+                : "Keep Win key and hotkeys working over elevated apps (no UAC at startup)";
+
+            SettingsToggle {
+                checked: root.state.run_as_admin;
+                toggled(v) => { root.state.run_as_admin = v; root.state_changed(root.state); }
+            }
+        }
+
+        SettingsRow {
             title: "Preferred Monitor";
             subtitle: "Choose which display opens the launcher";
 

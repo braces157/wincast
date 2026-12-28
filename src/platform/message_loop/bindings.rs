@@ -1,5 +1,5 @@
 use super::clipboard::{CLIPBOARD_TIMER_ID, MonitorMode};
-use super::hotkeys::sync_low_level_hotkey_bindings;
+use super::hotkeys::LowLevelHotkeyHook;
 use super::{DEFAULT_TOGGLE_HOTKEY_ID, LoopCommand, LoopState, PlatformEvent};
 use std::collections::{HashMap, VecDeque};
 use windows::Win32::Foundation::HWND;
@@ -59,6 +59,7 @@ pub(super) fn handle_commands(
     hwnd: HWND,
     state: &LoopState,
     bindings: &mut Bindings,
+    hook: Option<&LowLevelHotkeyHook>,
     pending: VecDeque<LoopCommand>,
 ) {
     for cmd in pending {
@@ -102,5 +103,7 @@ pub(super) fn handle_commands(
             LoopCommand::Shutdown => return,
         }
     }
-    sync_low_level_hotkey_bindings(bindings);
+    if let Some(hook) = hook {
+        hook.sync_bindings(bindings);
+    }
 }
