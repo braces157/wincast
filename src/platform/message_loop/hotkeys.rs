@@ -26,14 +26,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const HOTKEY_MODIFIER_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
 const HOTKEY_DEDUP_WINDOW: Duration = Duration::from_millis(120);
+// Bare Win taps have no native WM_HOTKEY path, so only filter sub-25ms switch bounce
+// rather than eating intentional fast Win -> Win open/close double-taps.
+const WIN_TAP_BOUNCE_WINDOW: Duration = Duration::from_millis(25);
 // Avoid trusting GetAsyncKeyState to prune a Win key that just went down in the hook callback
 // (Windows updates async key state after WH_KEYBOARD_LL returns, so simultaneous LWin+RWin
 // presses would otherwise erase the first Win key from held_vks).
 const WIN_STALE_PRUNE_GRACE: Duration = Duration::from_millis(100);
-const HOOK_WATCHDOG_POLL_MS: u32 = 10_000;
-const HOOK_SILENT_THRESHOLD_MS: u64 = 15_000;
-const HOOK_ACTIVE_INPUT_WINDOW_MS: u64 = 15_000;
-const HOOK_WATCHDOG_COOLDOWN_MS: u64 = 30_000;
+const HOOK_WATCHDOG_POLL_MS: u32 = 3_000;
+const HOOK_SILENT_THRESHOLD_MS: u64 = 5_000;
+const HOOK_ACTIVE_INPUT_WINDOW_MS: u64 = 5_000;
+const HOOK_WATCHDOG_COOLDOWN_MS: u64 = 10_000;
 const HOOK_HOTKEY_STALE_MS: u64 = 500;
 const WM_HOOK_SYNC_BINDINGS: u32 = WM_APP + 10;
 const WM_HOOK_REINSTALL: u32 = WM_APP + 11;
@@ -53,11 +56,15 @@ pub(super) struct SharedHotkeyDedup(Mutex<HashMap<i32, Instant>>);
 
 impl SharedHotkeyDedup {
     pub(super) fn recent(&self, id: i32, now: Instant) -> bool {
+        self.recent_within(id, now, HOTKEY_DEDUP_WINDOW)
+    }
+
+    pub(super) fn recent_within(&self, id: i32, now: Instant, window: Duration) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
-            .is_some_and(|at| now.saturating_duration_since(*at) < HOTKEY_DEDUP_WINDOW)
+            .is_some_and(|at| now.saturating_duration_since(*at) < window)
     }
 
     pub(super) fn record(&self, id: i32, now: Instant) {
@@ -106,27 +113,39 @@ fn win_bit(vk: u32) -> u8 {
 pub(super) struct WinTapState {
     held_mask: u8,
     dual_win: bool,
-    interrupted: bool,
+    /// True when a non-Win key went DOWN while Win was held (real chord or another hook's
+    /// mask injection), which both disarms Windows Start menu and suppresses Wincast toggle.
+    chord_down: bool,
+    /// True when a key was already held at Win-down (e.g. typing rollover or Ctrl+Win)
+    /// or an unexpected mid-hold Win/injected key-up occurred: suppress Wincast toggle
+    /// while still masking Start menu on Win-up (releasing a prior key does NOT disarm Start).
+    suppress_toggle: bool,
     last_win_down: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WinReleaseOutcome {
     Pass,
-    /// Mask Start menu without toggling Wincast (e.g. dual LWin+RWin simultaneous press).
+    /// Mask Start menu without toggling Wincast (e.g. dual LWin+RWin or typing rollover).
     MaskOnly,
     /// Mask Start menu and toggle Wincast (single uninterrupted bare Win tap).
     MaskAndToggle,
 }
 
 impl WinTapState {
+    #[cfg(test)]
     pub(super) fn is_idle(self) -> bool {
         self.held_mask == 0
     }
 
-    fn interrupt(&mut self) {
+    pub(super) fn is_win_held(self, vk: u32) -> bool {
+        let bit = win_bit(vk);
+        bit != 0 && (self.held_mask & bit) != 0
+    }
+
+    fn note_chord_down(&mut self) {
         if self.held_mask != 0 {
-            self.interrupted = true;
+            self.chord_down = true;
         }
     }
 
@@ -144,7 +163,8 @@ impl WinTapState {
         }
         if self.held_mask == 0 {
             self.dual_win = false;
-            self.interrupted = false;
+            self.chord_down = false;
+            self.suppress_toggle = false;
         }
 
         if (self.held_mask & bit) != 0 {
@@ -159,32 +179,34 @@ impl WinTapState {
             self.last_win_down = Some(now);
             return;
         }
-        if held.contains(&vk) {
-            // Win was already down from an untracked/injected source; stay idle.
-            *self = Self::default();
-            return;
-        }
         self.held_mask = bit;
         self.dual_win = false;
-        self.interrupted = !held.is_empty();
+        self.chord_down = false;
+        // Even if `held` still contains a prior rollover key or a stale Win entry, keep
+        // tracking this physical Win hold so Win-up still masks Start menu (MaskOnly).
+        self.suppress_toggle = !held.is_empty();
         self.last_win_down = Some(now);
     }
 
     fn release(&mut self, vk: u32, injected: bool) -> WinReleaseOutcome {
         let bit = win_bit(vk);
         if bit == 0 || (self.held_mask & bit) == 0 {
-            self.interrupt();
+            // Unrelated key-up (such as typing rollover) does NOT cancel Windows' Start menu,
+            // so never set `chord_down`; only suppress toggling on unexpected Win/injected ups.
+            if self.held_mask != 0 && (bit != 0 || injected) {
+                self.suppress_toggle = true;
+            }
             return WinReleaseOutcome::Pass;
         }
-        let was_interrupted = self.interrupted;
-        let was_dual = self.dual_win;
+        let was_chord_down = self.chord_down;
+        let was_suppressed = self.suppress_toggle || self.dual_win;
         self.held_mask &= !bit;
         if self.held_mask == 0 {
             *self = Self::default();
         }
-        if injected || was_interrupted {
+        if injected || was_chord_down {
             WinReleaseOutcome::Pass
-        } else if was_dual {
+        } else if was_suppressed {
             WinReleaseOutcome::MaskOnly
         } else {
             WinReleaseOutcome::MaskAndToggle
@@ -195,6 +217,9 @@ impl WinTapState {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HookAction {
     Pass,
+    /// Stale synthetic Win-up from a previous tap arrived after physical Win-down for a new tap;
+    /// swallow it so win32k never sees an unmasked Win-down -> synthetic Win-up release.
+    SwallowStaleSyntheticWinUp,
     BareWinTap {
         hwnd: HWND,
         vk: u32,
@@ -330,9 +355,20 @@ fn hook_state_is_idle() -> bool {
         slot.try_borrow()
             .ok()
             .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .map(|state| state.win_tap.is_idle() && state.held_vks.is_empty())
+                guard.as_ref().map(|state| {
+                    // Check physical key state rather than trusting tracked sets alone: if
+                    // Windows silently evicted the hook mid-keydown, the matching key-up never
+                    // arrives and stale entries must not permanently block watchdog recovery.
+                    let win_physically_held = ((state.win_tap.held_mask & WIN_BIT_LEFT) != 0
+                        && is_key_physically_down(u32::from(VK_LWIN.0)))
+                        || ((state.win_tap.held_mask & WIN_BIT_RIGHT) != 0
+                            && is_key_physically_down(u32::from(VK_RWIN.0)));
+                    let any_held_physically = state
+                        .held_vks
+                        .iter()
+                        .any(|&vk| is_key_physically_down(vk));
+                    !win_physically_held && !any_held_physically
+                })
             })
             .unwrap_or(false)
     })
@@ -606,6 +642,9 @@ impl LowLevelHotkeyState {
     ) -> HookAction {
         let injected = (flags & LLKHF_INJECTED.0) != 0;
         if injected && extra == WINCAST_INJECTED_TAG {
+            if !is_down && self.win_tap.is_win_held(vk) {
+                return HookAction::SwallowStaleSyntheticWinUp;
+            }
             return HookAction::Pass;
         }
         if !is_down {
@@ -620,7 +659,9 @@ impl LowLevelHotkeyState {
                 WinReleaseOutcome::MaskAndToggle => HookAction::BareWinTap {
                     hwnd: self.hwnd,
                     vk,
-                    should_deliver: !self.recent(WIN_TAP_HOTKEY_ID, now),
+                    should_deliver: !self
+                        .dedup
+                        .recent_within(WIN_TAP_HOTKEY_ID, now, WIN_TAP_BOUNCE_WINDOW),
                 },
             };
         }
@@ -637,7 +678,7 @@ impl LowLevelHotkeyState {
             });
             self.win_tap.press(vk, &self.held_vks, now);
         } else {
-            self.win_tap.interrupt();
+            self.win_tap.note_chord_down();
         }
         self.match_fallback_hotkeys(vk, flags, now)
     }
@@ -668,12 +709,23 @@ unsafe extern "system" fn low_level_hotkey_proc(
         LAST_HOOK_EVENT_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
         // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for non-negative hook codes.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 && kb.dwExtraInfo == WINCAST_INJECTED_TAG {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
         let msg = wparam.0 as u32;
         let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 && kb.dwExtraInfo == WINCAST_INJECTED_TAG {
+            if is_up && is_win_vk(kb.vkCode) {
+                let stale = LOW_LEVEL_HOTKEY_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|guard| guard.as_ref().map(|s| s.win_tap.is_win_held(kb.vkCode)))
+                        .unwrap_or(false)
+                });
+                if stale {
+                    return LRESULT(1);
+                }
+            }
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         if is_down || is_up {
             let now = Instant::now();
             let action = LOW_LEVEL_HOTKEY_STATE.with(|slot| {
@@ -695,6 +747,7 @@ unsafe extern "system" fn low_level_hotkey_proc(
 
             match action {
                 HookAction::Pass => {}
+                HookAction::SwallowStaleSyntheticWinUp => return LRESULT(1),
                 HookAction::BareWinTap {
                     hwnd,
                     vk,
