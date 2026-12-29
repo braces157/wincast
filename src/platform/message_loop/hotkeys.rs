@@ -42,10 +42,10 @@ const WM_HOOK_SYNC_BINDINGS: u32 = WM_APP + 10;
 const WM_HOOK_REINSTALL: u32 = WM_APP + 11;
 
 static LAST_HOOK_EVENT_TICK_MS: AtomicU64 = AtomicU64::new(0);
-// AutoHotkey `vk11sc01D` equivalent: a left-control tap cancels Windows Start menu
-// activation on bare Win-up without triggering application menu bars.
-pub(super) const WIN_START_MASK_VK: u16 = VK_LCONTROL.0;
-pub(super) const WIN_START_MASK_SCAN: u16 = 0x1D;
+// Unassigned non-modifier mask key (0xE8) held across synthetic Win-up cancels Windows 11
+// Start menu / SearchHost activation even within a single kernel tick, without Ctrl side effects.
+pub(super) const WIN_START_MASK_VK: u16 = 0xE8;
+pub(super) const WIN_START_MASK_SCAN: u16 = 0;
 // Distinct from 0 and MotionWM's MASK_TAG / RELEASE_TAG so hooks ignore only their own injections.
 pub(crate) const WINCAST_INJECTED_TAG: usize = 0x5749_4E43;
 
@@ -563,12 +563,12 @@ pub(super) fn build_start_menu_mask_inputs(vk: u32) -> [INPUT; 3] {
     };
     [
         key(WIN_START_MASK_VK, WIN_START_MASK_SCAN, KEYBD_EVENT_FLAGS(0)),
-        key(WIN_START_MASK_VK, WIN_START_MASK_SCAN, KEYEVENTF_KEYUP),
         key(
             vk as u16,
             win_scan_code(vk),
             KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
         ),
+        key(WIN_START_MASK_VK, WIN_START_MASK_SCAN, KEYEVENTF_KEYUP),
     ]
 }
 
@@ -576,11 +576,11 @@ fn send_start_menu_mask(vk: u32) -> bool {
     let inputs = build_start_menu_mask_inputs(vk);
     // SAFETY: `inputs` is a fully initialized keyboard input batch alive for the synchronous call.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
-    if sent == 1 {
-        // Mask key-down went through without its release; release it so VK_LCONTROL never stays stuck.
-        let _ = unsafe { SendInput(&inputs[1..2], size_of::<INPUT>() as i32) };
+    if sent == 1 || sent == 2 {
+        // Mask key-down went through without its trailing release; release it so 0xE8 never sticks.
+        let _ = unsafe { SendInput(&inputs[2..3], size_of::<INPUT>() as i32) };
     }
-    sent == inputs.len()
+    sent >= 2
 }
 
 pub(super) fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &HashSet<u32>) -> bool {

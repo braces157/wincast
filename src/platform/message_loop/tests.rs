@@ -419,8 +419,8 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
 
 #[test]
 fn start_menu_mask_inputs_are_balanced_and_tagged() {
-    assert_eq!(WIN_START_MASK_VK, VK_LCONTROL.0);
-    assert_eq!(WIN_START_MASK_SCAN, 0x1D);
+    assert_eq!(WIN_START_MASK_VK, 0xE8);
+    assert_eq!(WIN_START_MASK_SCAN, 0);
     for (vk, scan) in [(u32::from(VK_LWIN.0), 0x5B), (u32::from(VK_RWIN.0), 0x5C)] {
         let inputs = build_start_menu_mask_inputs(vk);
         assert_eq!(inputs.len(), 3);
@@ -435,12 +435,12 @@ fn start_menu_mask_inputs_are_balanced_and_tagged() {
         assert_eq!(ki0.wVk.0, WIN_START_MASK_VK);
         assert_eq!(ki0.wScan, WIN_START_MASK_SCAN);
         assert_eq!(ki0.dwFlags, KEYBD_EVENT_FLAGS(0));
-        assert_eq!(ki1.wVk.0, WIN_START_MASK_VK);
-        assert_eq!(ki1.wScan, WIN_START_MASK_SCAN);
-        assert_eq!(ki1.dwFlags, KEYEVENTF_KEYUP);
-        assert_eq!(ki2.wVk.0, vk as u16);
-        assert_eq!(ki2.wScan, scan);
-        assert_eq!(ki2.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        assert_eq!(ki1.wVk.0, vk as u16);
+        assert_eq!(ki1.wScan, scan);
+        assert_eq!(ki1.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        assert_eq!(ki2.wVk.0, WIN_START_MASK_VK);
+        assert_eq!(ki2.wScan, WIN_START_MASK_SCAN);
+        assert_eq!(ki2.dwFlags, KEYEVENTF_KEYUP);
     }
 }
 
