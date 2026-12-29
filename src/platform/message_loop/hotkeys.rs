@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, MOD_ALT, MOD_CONTROL,
     MOD_SHIFT, MOD_WIN, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_PACKET, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG,
@@ -234,6 +234,9 @@ pub(super) enum HookAction {
 thread_local! {
     pub(super) static LOW_LEVEL_HOTKEY_STATE: std::cell::RefCell<Option<LowLevelHotkeyState>> =
         const { std::cell::RefCell::new(None) };
+    // Counts synthetic Win-up events currently in flight from THIS hook thread so a stale
+    // double-tap Win-up is swallowed only when it belongs to our own SendInput batch.
+    static PENDING_SYNTHETIC_WIN_UPS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) struct LowLevelHotkeyHook {
@@ -521,12 +524,18 @@ fn modifier_is_down(held_vks: &HashSet<u32>, generic: u16, left: u16, right: u16
         || held_vks.contains(&u32::from(right))
 }
 
+pub(super) fn is_trackable_vk(vk: u32) -> bool {
+    // Reject 0x00 (Windows GetAsyncKeyState(0) permanently returns -32768), VK_PACKET (0xE7,
+    // used by IMEs like EVKey for synthetic Unicode input), and >= 0xFF non-key sentinels.
+    (1..=0xFE).contains(&vk) && vk != u32::from(VK_PACKET.0)
+}
+
 fn is_win_vk(vk: u32) -> bool {
     vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0)
 }
 
 fn is_key_physically_down(vk: u32) -> bool {
-    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+    is_trackable_vk(vk) && unsafe { GetAsyncKeyState(vk as i32) < 0 }
 }
 
 fn win_scan_code(vk: u32) -> u16 {
@@ -647,6 +656,9 @@ impl LowLevelHotkeyState {
             }
             return HookAction::Pass;
         }
+        if !is_trackable_vk(vk) {
+            return HookAction::Pass;
+        }
         if !is_down {
             self.held_vks.remove(&vk);
             return match self.win_tap.release(vk, injected) {
@@ -713,7 +725,18 @@ unsafe extern "system" fn low_level_hotkey_proc(
         let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
         if (kb.flags.0 & LLKHF_INJECTED.0) != 0 && kb.dwExtraInfo == WINCAST_INJECTED_TAG {
-            if is_up && is_win_vk(kb.vkCode) {
+            let own_synthetic_win_up = is_up
+                && is_win_vk(kb.vkCode)
+                && PENDING_SYNTHETIC_WIN_UPS.with(|pending| {
+                    let count = pending.get();
+                    if count > 0 {
+                        pending.set(count - 1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if own_synthetic_win_up {
                 let stale = LOW_LEVEL_HOTKEY_STATE.with(|slot| {
                     slot.try_borrow()
                         .ok()
@@ -755,7 +778,15 @@ unsafe extern "system" fn low_level_hotkey_proc(
                 } => {
                     // Send the Start-menu mask and replacement Win-up outside the RefCell borrow
                     // so reentrant hook invocations for our tagged SendInput batch never contend.
+                    PENDING_SYNTHETIC_WIN_UPS.with(|pending| {
+                        pending.set(pending.get().saturating_add(1));
+                    });
                     let masked = send_start_menu_mask(vk);
+                    if !masked {
+                        PENDING_SYNTHETIC_WIN_UPS.with(|pending| {
+                            pending.set(pending.get().saturating_sub(1));
+                        });
+                    }
                     // Toggle the launcher regardless of mask success: SendInput is blocked when
                     // an elevated (UIPI) window owns focus, but the bare Win tap must still work.
                     if should_deliver {

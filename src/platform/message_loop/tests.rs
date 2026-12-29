@@ -9,7 +9,7 @@ use super::clipboard_decode::{
 use super::hotkeys::{
     HookAction, LowLevelHotkeyState, SharedHotkeyDedup, WIN_START_MASK_SCAN, WIN_START_MASK_VK,
     build_start_menu_mask_inputs, event_for_fallback_hotkey, event_for_native_hotkey,
-    fallback_modifiers_match, should_watchdog_reinstall,
+    fallback_modifiers_match, is_trackable_vk, should_watchdog_reinstall,
 };
 use super::image_encoder::{
     ClipboardImageJob, ImageEncodeQueue, ImageEncoder, complete_image, image_job_is_current,
@@ -386,6 +386,33 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
             hwnd,
             vk: lwin,
             should_deliver: false,
+        }
+    );
+
+    // Non-trackable VKs (0x00 where Windows GetAsyncKeyState(0) permanently returns -32768,
+    // IME VK_PACKET 0xE7, and 0xFF) must never enter held_vks or poison later bare Win taps.
+    assert!(!is_trackable_vk(0));
+    assert!(!is_trackable_vk(0xE7));
+    assert!(!is_trackable_vk(0xFF));
+    assert!(is_trackable_vk(lwin));
+    let t8 = t0 + Duration::from_secs(8);
+    for bogus_vk in [0u32, 0xE7, 0xFF] {
+        assert_eq!(
+            state.process_key_event(bogus_vk, 0, 0, true, t8, |_| true),
+            HookAction::Pass
+        );
+        assert!(!state.held_vks.contains(&bogus_vk));
+    }
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, true, t8 + Duration::from_millis(10), |vk| vk == 0),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, false, t8 + Duration::from_millis(40), |vk| vk == 0),
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: true,
         }
     );
 }
