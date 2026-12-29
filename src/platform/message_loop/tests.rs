@@ -109,19 +109,37 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
     );
     assert!(!state.held_vks.contains(&lwin));
 
+    // Sub-25ms contact bounce suppresses duplicate delivery while still masking Start menu...
     state.record(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
     assert_eq!(
-        state.process_key_event(rwin, 0, 0, true, t0 + Duration::from_millis(120), |_| false),
+        state.process_key_event(rwin, 0, 0, true, t0 + Duration::from_millis(90), |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(rwin, 0, 0, false, t0 + Duration::from_millis(150), |_| {
+        state.process_key_event(rwin, 0, 0, false, t0 + Duration::from_millis(100), |_| {
             false
         }),
         HookAction::BareWinTap {
             hwnd,
             vk: rwin,
             should_deliver: false,
+        }
+    );
+
+    // ...while a fast intentional Win -> Win double-tap (70ms later) delivers so the
+    // second tap cleanly closes the launcher instead of being eaten by the 120ms WM_HOTKEY dedup.
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, true, t0 + Duration::from_millis(125), |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, false, t0 + Duration::from_millis(150), |_| {
+            false
+        }),
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: true,
         }
     );
 
@@ -215,9 +233,14 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         state.process_key_event(rwin, LLKHF_INJECTED.0, 0x1234, false, t2b, |_| false),
         HookAction::Pass
     );
+    // Injected other-Win up mid-hold suppresses toggling while still masking Start menu.
     assert_eq!(
         state.process_key_event(lwin, 0, 0, false, t2b, |_| false),
-        HookAction::Pass
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: false,
+        }
     );
 
     let alt = u32::from(VK_LMENU.0);
@@ -266,6 +289,7 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     );
     state.bindings.clear();
 
+    // Held modifier at Win-down suppresses toggle while still masking Start menu on Win-up.
     let t3 = t0 + Duration::from_secs(3);
     state.held_vks.insert(lctrl);
     assert_eq!(
@@ -274,7 +298,11 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     );
     assert_eq!(
         state.process_key_event(lwin, 0, 0, false, t3, |vk| vk == lctrl),
-        HookAction::Pass
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: false,
+        }
     );
     assert!(state.held_vks.contains(&lctrl));
 
@@ -290,6 +318,74 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
             hwnd,
             vk: lwin,
             should_deliver: true,
+        }
+    );
+
+    // Typing rollover (Space DOWN -> LWin DOWN -> Space UP -> LWin UP) must mask Start menu
+    // without toggling Wincast, because releasing Space does not disarm Windows' Start menu.
+    let t5 = t0 + Duration::from_secs(5);
+    let space = u32::from(VK_SPACE.0);
+    assert_eq!(
+        state.process_key_event(space, 0, 0, true, t5, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, true, t5 + Duration::from_millis(5), |vk| vk == space),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(space, 0, 0, false, t5 + Duration::from_millis(10), |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, false, t5 + Duration::from_millis(20), |_| false),
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: false,
+        }
+    );
+
+    // Fast double-tap race: if Tap 1's synthetic WINCAST_INJECTED_TAG Win-up arrives after
+    // Tap 2's physical Win-down, swallow it so win32k never sees an unmasked Win release.
+    let t6 = t0 + Duration::from_secs(6);
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, true, t6, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            LLKHF_INJECTED.0,
+            WINCAST_INJECTED_TAG,
+            false,
+            t6 + Duration::from_millis(2),
+            |_| false,
+        ),
+        HookAction::SwallowStaleSyntheticWinUp
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, false, t6 + Duration::from_millis(25), |_| false),
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: true,
+        }
+    );
+
+    // Stale LWin in held_vks (e.g. missed prior Win-up) must still mask Start on next Win-up.
+    let t7 = t0 + Duration::from_secs(7);
+    state.held_vks.insert(lwin);
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, true, t7, |vk| vk == lwin),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0, 0, false, t7 + Duration::from_millis(20), |_| false),
+        HookAction::BareWinTap {
+            hwnd,
+            vk: lwin,
+            should_deliver: false,
         }
     );
 }
@@ -597,7 +693,7 @@ fn hook_watchdog_reinstalls_only_when_missing_or_silently_evicted_while_idle() {
         false,
         true,
         50_000,
-        45_000,
+        47_000,
         0,
         Some(1_000),
     ));
@@ -609,7 +705,7 @@ fn hook_watchdog_reinstalls_only_when_missing_or_silently_evicted_while_idle() {
         50_000,
         10_000,
         0,
-        Some(20_000),
+        Some(6_000),
     ));
 
     // Silent hook while keys are held never interrupts mid-gesture.
@@ -628,7 +724,7 @@ fn hook_watchdog_reinstalls_only_when_missing_or_silently_evicted_while_idle() {
         true,
         50_000,
         10_000,
-        30_000,
+        45_000,
         Some(1_000),
     ));
 
