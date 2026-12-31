@@ -185,6 +185,7 @@ Wincast works immediately without admin privileges using its parallel local inde
 - **Between searches**, the service checks the change journal every 10 seconds. It applies changes when you search or when the backlog reaches 2 MiB.
 - **Memory use** rises during scans and searches. Windows can reclaim unused pages of the disk-backed index when the service goes idle.
 - **After a restart**, the service resumes from a valid saved index. Older index formats need a one-time rebuild. The service also rescans weekly, when drives change, or when you request a rebuild. You can keep searching the previous index during a rescan.
+- **Upgrading Wincast:** Because `WincastNtfsIndex` runs from its installed copy (`%ProgramFiles%\Wincast\wincast-ntfs-service.exe`), replacing only the launcher executable keeps the old service binary running. After an upgrade that changes NTFS indexing or the snapshot format (such as `v0.3.3` / snapshot v4), run `wincast.exe --install-ntfs-service` as Administrator (or toggle **Disable NTFS** → **Enable NTFS** in Settings) to replace the service binary in place and trigger an automatic rescan.
 - **Hard links** appear under each name recorded in the NTFS file table.
 
 ---

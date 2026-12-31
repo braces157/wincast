@@ -339,8 +339,13 @@ fn walk_start_menu(dir: &Path, out: &mut Vec<AppEntry>, seen: &mut HashSet<Strin
 
 fn is_skipped_shortcut(name: &str) -> bool {
     let lower = name.to_lowercase();
+    if lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "uninstall")
+    {
+        return true;
+    }
     const SKIP: &[&str] = &[
-        "uninstall",
         "unins0",
         "readme",
         "help",
@@ -712,5 +717,30 @@ mod tests {
             "favorite app outside the first 15 alphabetically must still be returned"
         );
         assert_eq!(items.len(), 16);
+    }
+
+    #[test]
+    fn uninstaller_apps_are_not_skipped_as_uninstall_shortcuts() {
+        for kept in [
+            "RBU - Rust Bulk Uninstaller",
+            "Revo Uninstaller",
+            "Bulk Crap Uninstaller",
+            "BCUninstaller",
+        ] {
+            assert!(!is_skipped_shortcut(kept), "expected {kept} to be kept");
+        }
+        for skipped in [
+            "Uninstall",
+            "Uninstall RBU - Rust Bulk Uninstaller",
+            "RBU Uninstall",
+            "Uninstall_RBU",
+            "unins000",
+            "README",
+        ] {
+            assert!(
+                is_skipped_shortcut(skipped),
+                "expected {skipped} to be skipped"
+            );
+        }
     }
 }
