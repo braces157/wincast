@@ -1,13 +1,16 @@
 use super::bindings::Bindings;
-use super::{DEFAULT_TOGGLE_HOTKEY_ID, PlatformEvent, WIN_TAP_HOTKEY_ID, WM_APP_HOTKEY_FALLBACK};
+use super::{
+    DEFAULT_TOGGLE_HOTKEY_ID, PlatformEvent, WIN_TAP_HOTKEY_ID, WM_APP_HOTKEY_FALLBACK,
+    WM_APP_HOTKEY_HELPER_EXITED,
+};
 use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -43,8 +46,11 @@ const WIN_TAP_BOUNCE_WINDOW: Duration = Duration::from_millis(25);
 const WIN_STALE_PRUNE_GRACE: Duration = Duration::from_millis(100);
 const HOOK_WATCHDOG_POLL_MS: u32 = 3_000;
 const HOOK_HOTKEY_STALE_MS: u64 = 500;
+const HELPER_FAST_CRASH_WINDOW: Duration = Duration::from_secs(5);
+const MAX_RAPID_HELPER_RESTARTS: u32 = 2;
 const WM_HOOK_SYNC_BINDINGS: u32 = WM_APP + 10;
 const WM_HOOK_REINSTALL: u32 = WM_APP + 11;
+const WM_HOOK_CHECK_STALE: u32 = WM_APP + 12;
 
 static LAST_HOOK_EVENT_TICK_MS: AtomicU64 = AtomicU64::new(0);
 // Unassigned Start-menu mask VK injected by other hooks (e.g. AutoHotkey / MotionWM).
@@ -91,15 +97,21 @@ impl SharedHotkeyDedup {
     pub(super) fn accept_native(&self, id: i32, now: Instant) -> bool {
         self.accept_within(id, now, HOTKEY_DEDUP_WINDOW)
     }
+}
 
-    pub(super) fn accept_fallback(&self, id: i32, now: Instant) -> bool {
-        let window = if id == WIN_TAP_HOTKEY_ID {
-            WIN_TAP_BOUNCE_WINDOW
-        } else {
-            HOTKEY_DEDUP_WINDOW
-        };
-        self.accept_within(id, now, window)
+pub(super) fn accept_fallback_for_backend(
+    is_helper: bool,
+    dedup: &SharedHotkeyDedup,
+    id: i32,
+    now: Instant,
+) -> bool {
+    // In-process fallbacks share `dedup` and already checked/recorded before posting
+    // WM_APP_HOTKEY_FALLBACK; bare Win taps have no native WM_HOTKEY path and already
+    // passed the helper's source-timestamp 25ms bounce filter.
+    if !is_helper || id == WIN_TAP_HOTKEY_ID {
+        return true;
     }
+    dedup.accept_within(id, now, HOTKEY_DEDUP_WINDOW)
 }
 
 #[derive(Default)]
@@ -108,6 +120,7 @@ pub(super) struct LowLevelHotkeyState {
     pub(super) target_pid: u32,
     pub(super) bindings: Bindings,
     pub(super) held_vks: HashSet<u32>,
+    pub(super) swallowed_fallback_vks: HashSet<u32>,
     pub(super) dedup: Arc<SharedHotkeyDedup>,
     pub(super) win_tap: WinTapState,
 }
@@ -348,6 +361,9 @@ struct HelperProcess {
     child: Child,
     stdin: Option<ChildStdin>,
     last_bindings: Bindings,
+    spawned_at: Instant,
+    stopping: Arc<AtomicBool>,
+    exit_watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HelperProcess {
@@ -374,8 +390,8 @@ impl HelperProcess {
         let mut ready_line = String::new();
         let mut reader = BufReader::new(stdout);
         let bytes = reader.read_line(&mut ready_line).unwrap_or(0);
-        drop(reader);
         if bytes == 0 || ready_line.trim() != "READY" {
+            drop(reader);
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
@@ -384,22 +400,58 @@ impl HelperProcess {
 
         let bind_cmd = format_bindings_line(bindings);
         if stdin.write_all(bind_cmd.as_bytes()).is_err() || stdin.flush().is_err() {
+            drop(reader);
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
             return Err(anyhow!("hotkey helper failed initial binding sync"));
         }
 
+        let stopping = Arc::new(AtomicBool::new(false));
+        let watch_stopping = Arc::clone(&stopping);
+        let exit_watcher = std::thread::Builder::new()
+            .name("wincast-hotkey-helper-watch".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; 16];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                if !watch_stopping.load(Ordering::Acquire) {
+                    let target = HWND(hwnd_raw as *mut c_void);
+                    // SAFETY: The target message window outlives HelperProcess; Drop sets
+                    // `stopping` and joins this thread before the window is destroyed.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(target),
+                            WM_APP_HOTKEY_HELPER_EXITED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            })
+            .ok();
+
         Ok(Self {
             hwnd_raw,
             child,
             stdin: Some(stdin),
             last_bindings: bindings.clone(),
+            spawned_at: Instant::now(),
+            stopping,
+            exit_watcher,
         })
     }
 
+    fn is_exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
     fn send_line(&mut self, line: &str) -> bool {
-        if self.child.try_wait().ok().flatten().is_some() {
+        if self.is_exited() {
             return false;
         }
         let Some(stdin) = self.stdin.as_mut() else {
@@ -408,35 +460,30 @@ impl HelperProcess {
         stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
     }
 
-    fn respawn_if_dead(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            return;
-        }
-        self.respawn();
-    }
-
-    fn respawn(&mut self) {
-        self.stop_child();
-        let hwnd = HWND(self.hwnd_raw as *mut c_void);
-        if let Ok(replacement) = Self::spawn(hwnd, &self.last_bindings) {
-            *self = replacement;
-        }
-    }
-
     fn stop_child(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.write_all(b"QUIT\n");
             let _ = stdin.flush();
         }
         let deadline = Instant::now() + Duration::from_millis(250);
+        let mut exited = false;
         while Instant::now() < deadline {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
+            if self.is_exited() {
+                exited = true;
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(watcher) = self.exit_watcher.take()
+            && watcher.thread().id() != std::thread::current().id()
+        {
+            let _ = watcher.join();
+        }
     }
 }
 
@@ -524,8 +571,30 @@ enum HookBackend {
     InProcess(InProcessHook),
 }
 
+struct HookBackendState {
+    backend: HookBackend,
+    rapid_restarts: u32,
+}
+
+pub(super) fn should_attempt_helper_respawn(rapid_crash: bool, rapid_restarts: &mut u32) -> bool {
+    if rapid_crash {
+        *rapid_restarts = rapid_restarts.saturating_add(1);
+    } else {
+        *rapid_restarts = 0;
+    }
+    *rapid_restarts < MAX_RAPID_HELPER_RESTARTS
+}
+
+pub(super) fn should_reinstall_on_stale_check(
+    hook_missing: bool,
+    now_ms: u64,
+    last_hook_ms: u64,
+) -> bool {
+    hook_missing || now_ms.saturating_sub(last_hook_ms) > HOOK_HOTKEY_STALE_MS
+}
+
 pub(super) struct LowLevelHotkeyHook {
-    backend: Mutex<HookBackend>,
+    state: Mutex<HookBackendState>,
     dedup: Arc<SharedHotkeyDedup>,
 }
 
@@ -534,58 +603,120 @@ impl LowLevelHotkeyHook {
         let dedup = Arc::new(SharedHotkeyDedup::default());
         match HelperProcess::spawn(hwnd, bindings) {
             Ok(helper) => Some(Self {
-                backend: Mutex::new(HookBackend::Helper(helper)),
+                state: Mutex::new(HookBackendState {
+                    backend: HookBackend::Helper(helper),
+                    rapid_restarts: 0,
+                }),
                 dedup,
             }),
             Err(err) => {
                 eprintln!("Hotkey helper unavailable ({err}); falling back to in-process hook");
                 let in_proc = InProcessHook::install(hwnd, Arc::clone(&dedup), bindings)?;
                 Some(Self {
-                    backend: Mutex::new(HookBackend::InProcess(in_proc)),
+                    state: Mutex::new(HookBackendState {
+                        backend: HookBackend::InProcess(in_proc),
+                        rapid_restarts: 0,
+                    }),
                     dedup,
                 })
             }
         }
     }
 
+    fn recover_helper_locked(state: &mut HookBackendState, dedup: &Arc<SharedHotkeyDedup>) {
+        let (hwnd, bindings, rapid_crash) = match &mut state.backend {
+            HookBackend::Helper(helper) => {
+                let rapid = helper.spawned_at.elapsed() < HELPER_FAST_CRASH_WINDOW;
+                let hwnd = HWND(helper.hwnd_raw as *mut c_void);
+                let bindings = helper.last_bindings.clone();
+                helper.stop_child();
+                (hwnd, bindings, rapid)
+            }
+            HookBackend::InProcess(_) => return,
+        };
+
+        if should_attempt_helper_respawn(rapid_crash, &mut state.rapid_restarts) {
+            match HelperProcess::spawn(hwnd, &bindings) {
+                Ok(replacement) => {
+                    state.backend = HookBackend::Helper(replacement);
+                    return;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Hotkey helper restart unavailable ({err}); falling back to in-process hook"
+                    );
+                }
+            }
+        } else {
+            eprintln!("Hotkey helper exited repeatedly; falling back to in-process hook");
+        }
+
+        if let Some(in_proc) = InProcessHook::install(hwnd, Arc::clone(dedup), &bindings) {
+            state.backend = HookBackend::InProcess(in_proc);
+        }
+    }
+
     pub(super) fn sync_bindings(&self, bindings: &Bindings) {
-        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_recovery = match &mut guard.backend {
             HookBackend::Helper(helper) => {
                 helper.last_bindings = bindings.clone();
                 let line = format_bindings_line(bindings);
-                if !helper.send_line(&line) {
-                    helper.respawn();
-                }
+                !helper.send_line(&line)
             }
-            HookBackend::InProcess(hook) => hook.sync_bindings(bindings),
+            HookBackend::InProcess(hook) => {
+                hook.sync_bindings(bindings);
+                false
+            }
+        };
+        if needs_recovery {
+            Self::recover_helper_locked(&mut guard, &self.dedup);
         }
     }
 
     pub(super) fn reinstall(&self) {
-        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            HookBackend::Helper(helper) => {
-                if !helper.send_line("REINSTALL\n") {
-                    helper.respawn();
-                }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_recovery = match &mut guard.backend {
+            HookBackend::Helper(helper) => !helper.send_line("REINSTALL\n"),
+            HookBackend::InProcess(hook) => {
+                hook.reinstall();
+                false
             }
-            HookBackend::InProcess(hook) => hook.reinstall(),
+        };
+        if needs_recovery {
+            Self::recover_helper_locked(&mut guard, &self.dedup);
         }
     }
 
-    /// Ensures the hook backend is still alive when a native `WM_HOTKEY` fires.
+    /// Recovers if the hotkey helper process exited unexpectedly while idle.
+    pub(super) fn handle_helper_exit(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let exited = match &mut guard.backend {
+            HookBackend::Helper(helper) => helper.is_exited(),
+            HookBackend::InProcess(_) => false,
+        };
+        if exited {
+            Self::recover_helper_locked(&mut guard, &self.dedup);
+        }
+    }
+
+    /// Ensures the hook backend is alive and its `WH_KEYBOARD_LL` callback has not been
+    /// silently evicted by Windows when a native `WM_HOTKEY` fires.
     pub(super) fn ensure_alive_after_hotkey(&self) {
-        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            HookBackend::Helper(helper) => helper.respawn_if_dead(),
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_recovery = match &mut guard.backend {
+            HookBackend::Helper(helper) => !helper.send_line("CHECK\n"),
             HookBackend::InProcess(hook) => {
                 let now_ms = unsafe { GetTickCount64() };
                 let last_hook = LAST_HOOK_EVENT_TICK_MS.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(last_hook) > HOOK_HOTKEY_STALE_MS {
+                if should_reinstall_on_stale_check(false, now_ms, last_hook) {
                     hook.reinstall();
                 }
+                false
             }
+        };
+        if needs_recovery {
+            Self::recover_helper_locked(&mut guard, &self.dedup);
         }
     }
 
@@ -594,7 +725,11 @@ impl LowLevelHotkeyHook {
     }
 
     pub(super) fn accept_fallback_hotkey(&self, id: i32, now: Instant) -> bool {
-        self.dedup.accept_fallback(id, now)
+        let is_helper = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(&guard.backend, HookBackend::Helper(_))
+        };
+        accept_fallback_for_backend(is_helper, &self.dedup, id, now)
     }
 }
 
@@ -660,6 +795,15 @@ pub fn run_hotkey_helper() -> Result<()> {
                                         PostThreadMessageW(
                                             hook_tid,
                                             WM_HOOK_REINSTALL,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        )
+                                    };
+                                } else if cmd == "CHECK" {
+                                    let _ = unsafe {
+                                        PostThreadMessageW(
+                                            hook_tid,
+                                            WM_HOOK_CHECK_STALE,
                                             WPARAM(0),
                                             LPARAM(0),
                                         )
@@ -731,9 +875,19 @@ fn reinstall_ll_hook(hook: &mut HHOOK) {
             && let Some(state) = guard.as_mut()
         {
             state.held_vks.clear();
+            state.swallowed_fallback_vks.clear();
             state.win_tap.clear_active();
         }
     });
+}
+
+fn update_retry_timer(hook: &HHOOK, retry_timer: &mut usize) {
+    if should_watchdog_reinstall(hook.0.is_null()) && *retry_timer == 0 {
+        *retry_timer = unsafe { SetTimer(None, 0, HOOK_WATCHDOG_POLL_MS, None) };
+    } else if !hook.0.is_null() && *retry_timer != 0 {
+        let _ = unsafe { KillTimer(None, *retry_timer) };
+        *retry_timer = 0;
+    }
 }
 
 fn run_hook_loop(
@@ -819,11 +973,14 @@ fn run_hook_loop(
             }
             WM_HOOK_REINSTALL => {
                 reinstall_ll_hook(&mut hook);
-                if should_watchdog_reinstall(hook.0.is_null()) && retry_timer == 0 {
-                    retry_timer = unsafe { SetTimer(None, 0, HOOK_WATCHDOG_POLL_MS, None) };
-                } else if !hook.0.is_null() && retry_timer != 0 {
-                    let _ = unsafe { KillTimer(None, retry_timer) };
-                    retry_timer = 0;
+                update_retry_timer(&hook, &mut retry_timer);
+            }
+            WM_HOOK_CHECK_STALE => {
+                let now_ms = unsafe { GetTickCount64() };
+                let last_hook = LAST_HOOK_EVENT_TICK_MS.load(Ordering::Relaxed);
+                if should_reinstall_on_stale_check(hook.0.is_null(), now_ms, last_hook) {
+                    reinstall_ll_hook(&mut hook);
+                    update_retry_timer(&hook, &mut retry_timer);
                 }
             }
             WM_TIMER if retry_timer != 0 && msg.wParam.0 == retry_timer => {
@@ -1006,6 +1163,9 @@ impl LowLevelHotkeyState {
         }
         if !is_down {
             self.held_vks.remove(&vk);
+            if !is_win_vk(vk) && self.swallowed_fallback_vks.remove(&vk) {
+                return HookAction::Swallow;
+            }
             return match self.win_tap.release(vk, injected) {
                 WinReleaseOutcome::Pass => HookAction::Pass,
                 WinReleaseOutcome::Swallow => HookAction::Swallow,
@@ -1020,6 +1180,10 @@ impl LowLevelHotkeyState {
             };
         }
 
+        if !is_win_vk(vk) && self.swallowed_fallback_vks.contains(&vk) {
+            return HookAction::Swallow;
+        }
+
         if !injected && is_win_vk(vk) {
             let within_grace = self
                 .win_tap
@@ -1027,11 +1191,13 @@ impl LowLevelHotkeyState {
                 .is_some_and(|at| now.saturating_duration_since(at) < WIN_STALE_PRUNE_GRACE);
             self.held_vks.retain(|&key| {
                 let key_win = win_bit(key);
-                // Swallowed pending Win keys never reached win32k, so GetAsyncKeyState reports 0;
-                // never prune them here. Keep just-forwarded Win keys during the brief grace window.
-                if key_win != 0
+                // Swallowed pending Win keys and swallowed fallback trigger keys never reached
+                // win32k, so GetAsyncKeyState reports 0; never prune them here. Keep just-forwarded
+                // Win keys during the brief grace window.
+                if (key_win != 0
                     && ((self.win_tap.pending_mask & key_win) != 0
-                        || (within_grace && (self.win_tap.forwarded_mask & key_win) != 0))
+                        || (within_grace && (self.win_tap.forwarded_mask & key_win) != 0)))
+                    || self.swallowed_fallback_vks.contains(&key)
                 {
                     return true;
                 }
@@ -1062,6 +1228,7 @@ impl LowLevelHotkeyState {
             let (inserted, ids) = self.match_fallback_ids(vk, flags, now);
             if !ids.is_empty() {
                 self.win_tap.suppress_toggle = true;
+                self.swallowed_fallback_vks.insert(vk);
                 return HookAction::PostFallbacks {
                     hwnd: self.hwnd,
                     ids,

@@ -7,9 +7,10 @@ use super::clipboard_decode::{
     decode_dropfiles_clipboard, decode_utf16_clipboard_text, parse_dropfiles_payload,
 };
 use super::hotkeys::{
-    HookAction, LowLevelHotkeyState, SharedHotkeyDedup, build_win_chord_replay_inputs,
-    event_for_fallback_hotkey, event_for_native_hotkey, fallback_modifiers_match,
-    format_bindings_line, is_trackable_vk, parse_bindings_line, should_watchdog_reinstall,
+    HookAction, LowLevelHotkeyState, SharedHotkeyDedup, accept_fallback_for_backend,
+    build_win_chord_replay_inputs, event_for_fallback_hotkey, event_for_native_hotkey,
+    fallback_modifiers_match, format_bindings_line, is_trackable_vk, parse_bindings_line,
+    should_attempt_helper_respawn, should_reinstall_on_stale_check, should_watchdog_reinstall,
 };
 use super::image_encoder::{
     ClipboardImageJob, ImageEncodeQueue, ImageEncoder, complete_image, image_job_is_current,
@@ -419,7 +420,9 @@ fn win_tap_handles_injected_events_fallbacks_and_stale_held_keys() {
     );
     assert!(state.win_tap.is_idle());
 
-    // Wincast-owned Win+Space fallback consumes the chord without exposing Win DOWN to win32k.
+    // Wincast-owned Win+Space fallback consumes the chord without exposing Win DOWN to win32k,
+    // and swallows repeated trigger DOWN events and the matching UP event (both while Win stays
+    // held and if Win is released before Space).
     state
         .bindings
         .insert(42, ((MOD_WIN | MOD_NOREPEAT).0, space));
@@ -437,14 +440,96 @@ fn win_tap_handles_injected_events_fallbacks_and_stale_held_keys() {
         }
     );
     assert_eq!(
-        state.process_key_event(space, 0x39, 0, 0, false, t2, |_| false),
-        HookAction::Pass
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            true,
+            t2 + Duration::from_millis(200),
+            |_| false
+        ),
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(lwin, 0x5B, 0, 0, false, t2, |_| false),
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            false,
+            t2 + Duration::from_millis(250),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t2 + Duration::from_millis(260),
+            |_| false
+        ),
         HookAction::Swallow
     );
     assert!(state.win_tap.is_idle());
+    assert!(state.swallowed_fallback_vks.is_empty());
+
+    // Releasing Win before Space still swallows Space repeats and the final Space UP.
+    let t2b = t0 + Duration::from_millis(2400);
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t2b, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(space, 0x39, 0, 0, true, t2b, |_| false),
+        HookAction::PostFallbacks {
+            hwnd,
+            ids: vec![42],
+            swallow_key: true,
+        }
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t2b + Duration::from_millis(20),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            true,
+            t2b + Duration::from_millis(60),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            false,
+            t2b + Duration::from_millis(90),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert!(state.win_tap.is_idle());
+    assert!(state.swallowed_fallback_vks.is_empty());
     state.bindings.clear();
 
     // Injected non-Win fallback hotkeys (e.g. Alt+Space from a macro pad) still match.
@@ -937,19 +1022,40 @@ fn hotkey_helper_bindings_line_roundtrips_and_rejects_malformed() {
     assert_eq!(parse_bindings_line(&line), Some(bindings));
 
     assert_eq!(parse_bindings_line("REINSTALL"), None);
+    assert_eq!(parse_bindings_line("CHECK"), None);
     assert_eq!(parse_bindings_line("BIND 1:2"), None);
     assert_eq!(parse_bindings_line("BIND 1:2:3:4"), None);
     assert_eq!(parse_bindings_line("BIND bad:1:2"), None);
 
-    // Fallback dedup keeps bare Win taps on the 25ms bounce window and other hotkeys on 120ms.
+    // Native + helper non-Win hotkeys share the 120ms dedup boundary; helper bare Win taps
+    // keep their helper-side source-timestamp filter and are not double-filtered on receipt.
     let dedup = SharedHotkeyDedup::default();
     let t0 = Instant::now();
-    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0));
-    assert!(!dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(24)));
-    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(25)));
+    assert!(accept_fallback_for_backend(
+        true,
+        &dedup,
+        WIN_TAP_HOTKEY_ID,
+        t0
+    ));
+    assert!(accept_fallback_for_backend(
+        true,
+        &dedup,
+        WIN_TAP_HOTKEY_ID,
+        t0 + Duration::from_millis(1)
+    ));
     assert!(dedup.accept_native(DEFAULT_TOGGLE_HOTKEY_ID, t0));
-    assert!(!dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, t0 + Duration::from_millis(119)));
-    assert!(dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, t0 + Duration::from_millis(120)));
+    assert!(!accept_fallback_for_backend(
+        true,
+        &dedup,
+        DEFAULT_TOGGLE_HOTKEY_ID,
+        t0 + Duration::from_millis(119)
+    ));
+    assert!(accept_fallback_for_backend(
+        true,
+        &dedup,
+        DEFAULT_TOGGLE_HOTKEY_ID,
+        t0 + Duration::from_millis(120)
+    ));
 }
 
 #[test]
@@ -1211,4 +1317,78 @@ fn dropfiles_hash_cannot_collide_with_plain_text() {
         panic!("expected text event");
     };
     assert_ne!(files_hash, text_hash);
+}
+
+#[test]
+fn fallback_acceptance_respects_backend_and_preserves_helper_win_taps() {
+    let dedup = SharedHotkeyDedup::default();
+    let now = Instant::now();
+
+    // In-process hook already records in the shared dedup before posting WM_APP_HOTKEY_FALLBACK:
+    // wnd_proc must not reject the posted message against its own record.
+    dedup.record(DEFAULT_TOGGLE_HOTKEY_ID, now);
+    assert!(accept_fallback_for_backend(
+        false,
+        &dedup,
+        DEFAULT_TOGGLE_HOTKEY_ID,
+        now + Duration::from_millis(1),
+    ));
+    dedup.record(WIN_TAP_HOTKEY_ID, now);
+    assert!(accept_fallback_for_backend(
+        false,
+        &dedup,
+        WIN_TAP_HOTKEY_ID,
+        now + Duration::from_millis(1),
+    ));
+
+    // Helper-delivered bare Win taps already passed the helper's source-timestamp 25ms filter,
+    // so queued bursts drained 1ms apart on the parent UI thread must both be delivered.
+    assert!(accept_fallback_for_backend(
+        true,
+        &dedup,
+        WIN_TAP_HOTKEY_ID,
+        now + Duration::from_millis(1),
+    ));
+    assert!(accept_fallback_for_backend(
+        true,
+        &dedup,
+        WIN_TAP_HOTKEY_ID,
+        now + Duration::from_millis(2),
+    ));
+
+    // Helper-delivered non-Win hotkeys still deduplicate against native WM_HOTKEY in the parent.
+    assert!(dedup.accept_native(77, now));
+    assert!(!accept_fallback_for_backend(
+        true,
+        &dedup,
+        77,
+        now + Duration::from_millis(20),
+    ));
+    assert!(accept_fallback_for_backend(
+        true,
+        &dedup,
+        77,
+        now + Duration::from_millis(150),
+    ));
+}
+
+#[test]
+fn helper_stale_check_and_rapid_restart_fallback_thresholds() {
+    assert!(should_reinstall_on_stale_check(true, 100, 100));
+    assert!(!should_reinstall_on_stale_check(false, 1_000, 600));
+    assert!(!should_reinstall_on_stale_check(false, 1_000, 500));
+    assert!(should_reinstall_on_stale_check(false, 1_001, 500));
+
+    let mut rapid_restarts = 0;
+    // Normal exit after running stably resets rapid_restarts and retries helper spawn.
+    assert!(should_attempt_helper_respawn(false, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 0);
+    // First rapid crash retries once; second consecutive rapid crash falls back to in-process.
+    assert!(should_attempt_helper_respawn(true, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 1);
+    assert!(!should_attempt_helper_respawn(true, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 2);
+    // After a long healthy run, counter resets.
+    assert!(should_attempt_helper_respawn(false, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 0);
 }
