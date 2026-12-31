@@ -5,10 +5,10 @@
 
 use super::record::Record;
 use crate::indexer::arena::FileArena;
-use crate::indexer::walker::should_skip_walk_entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 use windows::Win32::System::Ioctl::{
     USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
@@ -208,6 +208,59 @@ impl Changes {
     }
 }
 
+/// Windows marks protected OS metadata, page files, `desktop.ini`, and legacy compatibility
+/// junctions with both Hidden and System. Real folders like `AppData` (Hidden only) and
+/// `AppData\Local` (System only) set at most one of these bits.
+const PROTECTED_OS: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+
+/// Directories skipped by the NTFS indexer: unsearchable OS stores and high-churn VCS,
+/// dependency, and browser/GPU caches. User trees like `AppData`, `ProgramData`, and hidden
+/// folders stay indexed.
+const NTFS_SKIP_DIR_NAMES: &[&str] = &[
+    "system volume information",
+    "winsxs",
+    "package cache",
+    "msocache",
+    "onedrivetemp",
+    "node_modules",
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    "__macosx",
+    "cache_data",
+    "gpucache",
+    "code cache",
+    "dxcache",
+    "shadercache",
+    "glcache",
+    "crashpad",
+    "cachestorage",
+    "service worker",
+    "dawncache",
+    "dawngraphitecache",
+    "grshadercache",
+    "graphitedawncache",
+    "indexeddb",
+    "webstorage",
+    "blob storage",
+    "local storage",
+    "session storage",
+];
+
 pub(super) fn is_wanted(name: &str, attributes: u32, is_dir: bool) -> bool {
-    !name.starts_with('$') && !should_skip_walk_entry(name, attributes, is_dir)
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('$') {
+        return false;
+    }
+    if (attributes & PROTECTED_OS) == PROTECTED_OS {
+        return false;
+    }
+    if is_dir
+        && NTFS_SKIP_DIR_NAMES
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+    {
+        return false;
+    }
+    true
 }

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: [u8; 4] = *b"TCFX";
 /// Counts up when the format changes, and also when older files have something missing in them.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Magic, version, checksum and the number of parts. Then the parts themselves.
 const HEADER_BYTES: usize = 24;
 const PART_BYTES: usize = 32;

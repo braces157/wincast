@@ -12,7 +12,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::System::Ioctl::{
     USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
@@ -602,6 +603,7 @@ fn change(disk: &mut Disk, random: &mut impl FnMut(usize) -> usize) {
                 0..=2 => DIR,
                 3 => FILE_ATTRIBUTE_SYSTEM.0,
                 4 => FILE_ATTRIBUTE_HIDDEN.0,
+                5 => FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0,
                 _ => 0,
             };
             disk.create(folder, name, attributes, random(1_000));
@@ -718,7 +720,7 @@ fn random_changes_are_followed_exactly() {
 #[test]
 fn a_folder_that_comes_from_an_excluded_place_brings_its_contents() {
     let fake = Fake::new();
-    let temp = fake.disk().create(ROOT, "AppData", DIR, 0);
+    let temp = fake.disk().create(ROOT, "GPUCache", DIR, 0);
     let disks = FakeDisks(vec![('C', fake.clone())]);
     let mut arena = scan(&disks).unwrap();
     let mut follower = Follower::default();
@@ -762,7 +764,7 @@ fn a_folder_that_comes_from_an_excluded_place_brings_its_contents() {
 #[test]
 fn a_folder_can_move_into_one_that_just_left_it() {
     let fake = Fake::new();
-    let temp = fake.disk().create(ROOT, "AppData", DIR, 0);
+    let temp = fake.disk().create(ROOT, "GPUCache", DIR, 0);
     let outer = fake.disk().create(ROOT, "outer", DIR, 0);
     let inner = fake.disk().create(outer, "inner", DIR, 0);
     let deep = fake.disk().create(inner, "deep", DIR, 0);
@@ -792,7 +794,8 @@ fn a_folder_can_move_into_one_that_just_left_it() {
 fn all_names_of_a_file_are_found_or_none() {
     let fake = Fake::new();
     let folder = fake.disk().create(ROOT, "folder", DIR, 0);
-    for (name, attributes) in [("file", 0), ("system file", FILE_ATTRIBUTE_SYSTEM.0)] {
+    let protected = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+    for (name, attributes) in [("file", 0), ("system file", protected)] {
         let file = fake.disk().create(folder, name, attributes, 0);
         for number in 1..=4 {
             fake.disk().link(file, ROOT, &format!("{name} {number}"));
@@ -1092,4 +1095,112 @@ fn rejects_malformed_usn_and_notify_records() {
         corrupt[field] = bad;
         assert!(parse_notify_buffer(&corrupt).is_empty());
     }
+}
+
+#[test]
+fn ntfs_indexes_appdata_hidden_and_cloud_dirs_while_skipping_protected_and_caches() {
+    let hidden = FILE_ATTRIBUTE_HIDDEN.0;
+    let system = FILE_ATTRIBUTE_SYSTEM.0;
+    let protected = hidden | system;
+    let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
+
+    let fake = Fake::new();
+    let users = fake.disk().create(ROOT, "Users", DIR, 0);
+    let user = fake.disk().create(users, "crist", DIR, 0);
+    let appdata = fake.disk().create(user, "AppData", DIR | hidden, 0);
+    let local = fake.disk().create(appdata, "Local", DIR | system, 0);
+    let programs = fake.disk().create(local, "Programs", DIR, 0);
+    let rbu = fake.disk().create(programs, "RBU", DIR, 0);
+    fake.disk().create(rbu, "rbu.exe", 0, 0);
+
+    let program_data = fake.disk().create(ROOT, "ProgramData", DIR | hidden, 0);
+    let pd_ms = fake
+        .disk()
+        .create(program_data, "Microsoft", DIR | system, 0);
+    fake.disk().create(pd_ms, "config.json", 0, 0);
+
+    let ssh = fake.disk().create(user, ".ssh", DIR | hidden, 0);
+    fake.disk().create(ssh, "config", hidden, 0);
+    fake.disk().create(user, ".env", hidden, 0);
+
+    let onedrive = fake.disk().create(user, "OneDrive", DIR | reparse, 0);
+    fake.disk().create(onedrive, "notes.md", 0, 0);
+
+    // Protected OS files/junctions, NTFS metafiles, and high-churn caches stay skipped.
+    fake.disk().create(ROOT, "pagefile.sys", protected, 0);
+    fake.disk().create(user, "desktop.ini", protected, 0);
+    let legacy_junction =
+        fake.disk()
+            .create(user, "Application Data", DIR | protected | reparse, 0);
+    fake.disk().create(legacy_junction, "ignored.txt", 0, 0);
+    let recycle = fake.disk().create(ROOT, "$Recycle.Bin", DIR | protected, 0);
+    fake.disk().create(recycle, "trashed.txt", 0, 0);
+    let svi = fake
+        .disk()
+        .create(ROOT, "System Volume Information", DIR, 0);
+    fake.disk().create(svi, "tracking.log", 0, 0);
+    let windows = fake.disk().create(ROOT, "Windows", DIR, 0);
+    let winsxs = fake.disk().create(windows, "WinSxS", DIR, 0);
+    fake.disk().create(winsxs, "side.dll", 0, 0);
+    let gpu_cache = fake.disk().create(local, "GPUCache", DIR, 0);
+    fake.disk().create(gpu_cache, "data_0", 0, 0);
+    let cache_data = fake.disk().create(local, "Cache_Data", DIR, 0);
+    fake.disk().create(cache_data, "f_000001", 0, 0);
+    let node_modules = fake.disk().create(user, "node_modules", DIR, 0);
+    fake.disk().create(node_modules, "index.js", 0, 0);
+    let git = fake.disk().create(user, ".git", DIR | hidden, 0);
+    fake.disk().create(git, "HEAD", 0, 0);
+
+    fake.disk().write_table(|_| true);
+    let disks = FakeDisks(vec![('C', fake.clone())]);
+    let mut arena = scan(&disks).unwrap();
+    let indexed = paths(&arena);
+    for wanted in [
+        r"C:\Users\crist\AppData",
+        r"C:\Users\crist\AppData\Local",
+        r"C:\Users\crist\AppData\Local\Programs\RBU\rbu.exe",
+        r"C:\ProgramData\Microsoft\config.json",
+        r"C:\Users\crist\.ssh\config",
+        r"C:\Users\crist\.env",
+        r"C:\Users\crist\OneDrive\notes.md",
+        r"C:\Windows",
+    ] {
+        assert!(indexed.contains(wanted), "expected {wanted} to be indexed");
+    }
+    for skipped in [
+        r"C:\pagefile.sys",
+        r"C:\Users\crist\desktop.ini",
+        r"C:\Users\crist\Application Data",
+        r"C:\Users\crist\Application Data\ignored.txt",
+        r"C:\$Recycle.Bin\trashed.txt",
+        r"C:\System Volume Information\tracking.log",
+        r"C:\Windows\WinSxS\side.dll",
+        r"C:\Users\crist\AppData\Local\GPUCache\data_0",
+        r"C:\Users\crist\AppData\Local\Cache_Data\f_000001",
+        r"C:\Users\crist\node_modules\index.js",
+        r"C:\Users\crist\.git\HEAD",
+    ] {
+        assert!(
+            !indexed.contains(skipped),
+            "expected {skipped} to be excluded"
+        );
+    }
+    assert_eq!(indexed, fake.disk().paths());
+
+    // The FSCTL_ENUM_USN_DATA fallback path applies the same filter.
+    fake.disk().can_read_table = false;
+    let fallback_arena = scan(&disks).unwrap();
+    assert_eq!(paths(&fallback_arena), indexed);
+    fake.disk().can_read_table = true;
+
+    // Live USN updates keep AppData and OneDrive cloud subfolders in sync too.
+    fake.disk().create(rbu, "rbu-gui.exe", 0, 0);
+    let cloud_sub = fake.disk().create(onedrive, "Docs", DIR | reparse, 0);
+    fake.disk().create(cloud_sub, "spec.pdf", 0, 0);
+    let mut follower = Follower::default();
+    assert!(follower.catch_up(&mut arena, &disks, later()).unwrap());
+    let updated = paths(&arena);
+    assert!(updated.contains(r"C:\Users\crist\AppData\Local\Programs\RBU\rbu-gui.exe"));
+    assert!(updated.contains(r"C:\Users\crist\OneDrive\Docs\spec.pdf"));
+    assert_eq!(updated, fake.disk().paths());
 }

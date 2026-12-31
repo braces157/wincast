@@ -122,10 +122,6 @@ pub fn discover_default_roots() -> Vec<PathBuf> {
     roots
 }
 
-pub fn should_skip_walk_entry(name: &str, attrs: u32, is_dir: bool) -> bool {
-    should_skip_walk_entry_with_excludes(name, attrs, is_dir, &[])
-}
-
 pub fn should_skip_walk_entry_with_excludes(
     name: &str,
     attrs: u32,
