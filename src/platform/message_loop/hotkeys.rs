@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -53,14 +53,25 @@ const WM_HOOK_REINSTALL: u32 = WM_APP + 11;
 const WM_HOOK_CHECK_STALE: u32 = WM_APP + 12;
 
 static LAST_HOOK_EVENT_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static NEXT_HELPER_GENERATION: AtomicUsize = AtomicUsize::new(1);
 // Unassigned Start-menu mask VK injected by other hooks (e.g. AutoHotkey / MotionWM).
 const FOREIGN_START_MASK_VK: u32 = 0xE8;
 // Distinct from 0 and other hooks' tags so we pass through only our own SendInput replays.
 pub(crate) const WINCAST_INJECTED_TAG: usize = 0x5749_4E43;
 
-// Serializes native WM_HOTKEY and low-level fallback delivery against one dedup table.
 #[derive(Default)]
-pub(super) struct SharedHotkeyDedup(Mutex<HashMap<i32, Instant>>);
+struct DedupTables {
+    /// Timestamps recorded by the hook callback before posting `WM_APP_HOTKEY_FALLBACK`.
+    hook_emitted: HashMap<i32, Instant>,
+    /// Timestamps recorded on receipt in `wnd_proc` (`WM_HOTKEY` or `WM_APP_HOTKEY_FALLBACK`).
+    delivered: HashMap<i32, Instant>,
+}
+
+// Serializes native WM_HOTKEY and low-level fallback delivery against one dedup table while
+// keeping hook-side emission records separate from receipt-side delivery records so an
+// in-process fallback never rejects itself and a stalled UI thread never double-delivers.
+#[derive(Default)]
+pub(super) struct SharedHotkeyDedup(Mutex<DedupTables>);
 
 impl SharedHotkeyDedup {
     pub(super) fn recent(&self, id: i32, now: Instant) -> bool {
@@ -68,50 +79,47 @@ impl SharedHotkeyDedup {
     }
 
     pub(super) fn recent_within(&self, id: i32, now: Instant, window: Duration) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .is_some_and(|at| now.saturating_duration_since(*at) < window)
+        let tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let is_recent = |map: &HashMap<i32, Instant>| {
+            map.get(&id)
+                .is_some_and(|at| now.saturating_duration_since(*at) < window)
+        };
+        is_recent(&tables.hook_emitted) || is_recent(&tables.delivered)
     }
 
     pub(super) fn record(&self, id: i32, now: Instant) {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .hook_emitted
             .insert(id, now);
     }
 
-    pub(super) fn accept_within(&self, id: i32, now: Instant, window: Duration) -> bool {
-        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if table
+    pub(super) fn accept_delivered_within(&self, id: i32, now: Instant, window: Duration) -> bool {
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if tables
+            .delivered
             .get(&id)
             .is_some_and(|at| now.saturating_duration_since(*at) < window)
         {
             return false;
         }
-        table.insert(id, now);
+        tables.delivered.insert(id, now);
         true
     }
 
     pub(super) fn accept_native(&self, id: i32, now: Instant) -> bool {
-        self.accept_within(id, now, HOTKEY_DEDUP_WINDOW)
+        self.accept_delivered_within(id, now, HOTKEY_DEDUP_WINDOW)
     }
-}
 
-pub(super) fn accept_fallback_for_backend(
-    is_helper: bool,
-    dedup: &SharedHotkeyDedup,
-    id: i32,
-    now: Instant,
-) -> bool {
-    // In-process fallbacks share `dedup` and already checked/recorded before posting
-    // WM_APP_HOTKEY_FALLBACK; bare Win taps have no native WM_HOTKEY path and already
-    // passed the helper's source-timestamp 25ms bounce filter.
-    if !is_helper || id == WIN_TAP_HOTKEY_ID {
-        return true;
+    pub(super) fn accept_fallback(&self, id: i32, now: Instant) -> bool {
+        // Bare Win taps have no native WM_HOTKEY path and already passed the hook's
+        // source-timestamp 25ms bounce filter, so never re-filter them on receipt.
+        if id == WIN_TAP_HOTKEY_ID {
+            return true;
+        }
+        self.accept_delivered_within(id, now, HOTKEY_DEDUP_WINDOW)
     }
-    dedup.accept_within(id, now, HOTKEY_DEDUP_WINDOW)
 }
 
 #[derive(Default)]
@@ -357,6 +365,7 @@ pub(super) fn parse_bindings_line(line: &str) -> Option<Bindings> {
 /// can skip a process's own `WH_KEYBOARD_LL` hook while that same process's window owns focus,
 /// causing a second `Win` tap while Wincast is open to bypass the hook and pop Start Menu.
 struct HelperProcess {
+    generation: usize,
     hwnd_raw: isize,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -371,6 +380,7 @@ impl HelperProcess {
         let exe = std::env::current_exe().context("resolve wincast executable")?;
         let hwnd_raw = hwnd.0 as isize;
         let parent_pid = unsafe { GetCurrentProcessId() };
+        let generation = NEXT_HELPER_GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut child = Command::new(exe)
             .arg(HOTKEY_HELPER_FLAG)
             .arg(hwnd_raw.to_string())
@@ -427,7 +437,7 @@ impl HelperProcess {
                         PostMessageW(
                             Some(target),
                             WM_APP_HOTKEY_HELPER_EXITED,
-                            WPARAM(0),
+                            WPARAM(generation),
                             LPARAM(0),
                         )
                     };
@@ -436,6 +446,7 @@ impl HelperProcess {
             .ok();
 
         Ok(Self {
+            generation,
             hwnd_raw,
             child,
             stdin: Some(stdin),
@@ -688,14 +699,16 @@ impl LowLevelHotkeyHook {
         }
     }
 
-    /// Recovers if the hotkey helper process exited unexpectedly while idle.
-    pub(super) fn handle_helper_exit(&self) {
+    /// Recovers when the active hotkey helper's stdout closes unexpectedly while idle.
+    /// Matching by generation ignores stale notifications from an already-replaced helper
+    /// without racing Windows' handle-close-before-process-signal termination order.
+    pub(super) fn handle_helper_exit(&self, generation: usize) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let exited = match &mut guard.backend {
-            HookBackend::Helper(helper) => helper.is_exited(),
+        let matches_active = match &guard.backend {
+            HookBackend::Helper(helper) => helper.generation == generation,
             HookBackend::InProcess(_) => false,
         };
-        if exited {
+        if matches_active {
             Self::recover_helper_locked(&mut guard, &self.dedup);
         }
     }
@@ -725,11 +738,7 @@ impl LowLevelHotkeyHook {
     }
 
     pub(super) fn accept_fallback_hotkey(&self, id: i32, now: Instant) -> bool {
-        let is_helper = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            matches!(&guard.backend, HookBackend::Helper(_))
-        };
-        accept_fallback_for_backend(is_helper, &self.dedup, id, now)
+        self.dedup.accept_fallback(id, now)
     }
 }
 
@@ -845,7 +854,7 @@ fn current_module_instance() -> Option<HINSTANCE> {
     unsafe { GetModuleHandleW(None) }.ok().map(HINSTANCE::from)
 }
 
-fn reinstall_ll_hook(hook: &mut HHOOK) {
+fn reinstall_ll_hook(hook: &mut HHOOK, preserve_swallowed_fallbacks: bool) {
     let old = *hook;
     // Install the replacement hook before unhooking the old one so there is zero unhooked gap.
     match unsafe {
@@ -874,9 +883,7 @@ fn reinstall_ll_hook(hook: &mut HHOOK) {
         if let Ok(mut guard) = slot.try_borrow_mut()
             && let Some(state) = guard.as_mut()
         {
-            state.held_vks.clear();
-            state.swallowed_fallback_vks.clear();
-            state.win_tap.clear_active();
+            state.reset_after_reinstall(preserve_swallowed_fallbacks);
         }
     });
 }
@@ -972,20 +979,20 @@ fn run_hook_loop(
                 }
             }
             WM_HOOK_REINSTALL => {
-                reinstall_ll_hook(&mut hook);
+                reinstall_ll_hook(&mut hook, false);
                 update_retry_timer(&hook, &mut retry_timer);
             }
             WM_HOOK_CHECK_STALE => {
                 let now_ms = unsafe { GetTickCount64() };
                 let last_hook = LAST_HOOK_EVENT_TICK_MS.load(Ordering::Relaxed);
                 if should_reinstall_on_stale_check(hook.0.is_null(), now_ms, last_hook) {
-                    reinstall_ll_hook(&mut hook);
+                    reinstall_ll_hook(&mut hook, true);
                     update_retry_timer(&hook, &mut retry_timer);
                 }
             }
             WM_TIMER if retry_timer != 0 && msg.wParam.0 == retry_timer => {
                 if should_watchdog_reinstall(hook.0.is_null()) {
-                    reinstall_ll_hook(&mut hook);
+                    reinstall_ll_hook(&mut hook, false);
                 }
                 if !hook.0.is_null() {
                     let _ = unsafe { KillTimer(None, retry_timer) };
@@ -1098,6 +1105,17 @@ pub(super) fn fallback_modifiers_match(required: u32, flags: u32, held_vks: &Has
 }
 
 impl LowLevelHotkeyState {
+    pub(super) fn reset_after_reinstall(&mut self, preserve_swallowed_fallbacks: bool) {
+        if preserve_swallowed_fallbacks {
+            self.held_vks
+                .retain(|vk| self.swallowed_fallback_vks.contains(vk));
+        } else {
+            self.held_vks.clear();
+            self.swallowed_fallback_vks.clear();
+        }
+        self.win_tap.clear_active();
+    }
+
     pub(super) fn recent(&self, id: i32, now: Instant) -> bool {
         self.dedup.recent(id, now)
     }

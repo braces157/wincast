@@ -432,7 +432,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_HOTKEY_HELPER_EXITED => {
             if let Some(hook) = state.hotkey_hook.as_ref() {
-                hook.handle_helper_exit();
+                hook.handle_helper_exit(wparam.0);
             }
         }
         WM_CLIPBOARDUPDATE => {
