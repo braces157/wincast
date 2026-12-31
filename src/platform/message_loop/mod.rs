@@ -16,6 +16,7 @@ use clipboard::{
     handle_debounced_clipboard,
 };
 pub(crate) use hotkeys::WINCAST_INJECTED_TAG;
+pub use hotkeys::{HOTKEY_HELPER_FLAG, run_hotkey_helper};
 use hotkeys::{LowLevelHotkeyHook, event_for_fallback_hotkey, event_for_native_hotkey};
 use image_encoder::ImageEncoder;
 pub use instance::{ExistingInstanceAction, signal_existing_instance};
@@ -418,9 +419,15 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_APP_HOTKEY_FALLBACK => {
-            let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
             let id = wparam.0 as i32;
-            (state.on_event)(event_for_fallback_hotkey(id));
+            if state
+                .hotkey_hook
+                .as_ref()
+                .is_none_or(|hook| hook.accept_fallback_hotkey(id, Instant::now()))
+            {
+                let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
+                (state.on_event)(event_for_fallback_hotkey(id));
+            }
         }
         WM_CLIPBOARDUPDATE => {
             let mut monitor = state.monitor.get();
