@@ -9,7 +9,8 @@ use super::clipboard_decode::{
 use super::hotkeys::{
     HookAction, LowLevelHotkeyState, SharedHotkeyDedup, build_win_chord_replay_inputs,
     event_for_fallback_hotkey, event_for_native_hotkey, fallback_modifiers_match,
-    format_bindings_line, is_trackable_vk, parse_bindings_line, should_watchdog_reinstall,
+    format_bindings_line, is_trackable_vk, parse_bindings_line, should_attempt_helper_respawn,
+    should_reinstall_on_stale_check, should_watchdog_reinstall,
 };
 use super::image_encoder::{
     ClipboardImageJob, ImageEncodeQueue, ImageEncoder, complete_image, image_job_is_current,
@@ -419,7 +420,9 @@ fn win_tap_handles_injected_events_fallbacks_and_stale_held_keys() {
     );
     assert!(state.win_tap.is_idle());
 
-    // Wincast-owned Win+Space fallback consumes the chord without exposing Win DOWN to win32k.
+    // Wincast-owned Win+Space fallback consumes the chord without exposing Win DOWN to win32k,
+    // and swallows repeated trigger DOWN events and the matching UP event (both while Win stays
+    // held and if Win is released before Space).
     state
         .bindings
         .insert(42, ((MOD_WIN | MOD_NOREPEAT).0, space));
@@ -437,14 +440,96 @@ fn win_tap_handles_injected_events_fallbacks_and_stale_held_keys() {
         }
     );
     assert_eq!(
-        state.process_key_event(space, 0x39, 0, 0, false, t2, |_| false),
-        HookAction::Pass
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            true,
+            t2 + Duration::from_millis(200),
+            |_| false
+        ),
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(lwin, 0x5B, 0, 0, false, t2, |_| false),
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            false,
+            t2 + Duration::from_millis(250),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t2 + Duration::from_millis(260),
+            |_| false
+        ),
         HookAction::Swallow
     );
     assert!(state.win_tap.is_idle());
+    assert!(state.swallowed_fallback_vks.is_empty());
+
+    // Releasing Win before Space still swallows Space repeats and the final Space UP.
+    let t2b = t0 + Duration::from_millis(2400);
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t2b, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(space, 0x39, 0, 0, true, t2b, |_| false),
+        HookAction::PostFallbacks {
+            hwnd,
+            ids: vec![42],
+            swallow_key: true,
+        }
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t2b + Duration::from_millis(20),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            true,
+            t2b + Duration::from_millis(60),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            false,
+            t2b + Duration::from_millis(90),
+            |_| false
+        ),
+        HookAction::Swallow
+    );
+    assert!(state.win_tap.is_idle());
+    assert!(state.swallowed_fallback_vks.is_empty());
     state.bindings.clear();
 
     // Injected non-Win fallback hotkeys (e.g. Alt+Space from a macro pad) still match.
@@ -937,16 +1022,17 @@ fn hotkey_helper_bindings_line_roundtrips_and_rejects_malformed() {
     assert_eq!(parse_bindings_line(&line), Some(bindings));
 
     assert_eq!(parse_bindings_line("REINSTALL"), None);
+    assert_eq!(parse_bindings_line("CHECK"), None);
     assert_eq!(parse_bindings_line("BIND 1:2"), None);
     assert_eq!(parse_bindings_line("BIND 1:2:3:4"), None);
     assert_eq!(parse_bindings_line("BIND bad:1:2"), None);
 
-    // Fallback dedup keeps bare Win taps on the 25ms bounce window and other hotkeys on 120ms.
+    // Native + helper non-Win hotkeys share the 120ms dedup boundary; bare Win taps
+    // keep their hook-side source-timestamp filter and are not double-filtered on receipt.
     let dedup = SharedHotkeyDedup::default();
     let t0 = Instant::now();
     assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0));
-    assert!(!dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(24)));
-    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(25)));
+    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(1)));
     assert!(dedup.accept_native(DEFAULT_TOGGLE_HOTKEY_ID, t0));
     assert!(!dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, t0 + Duration::from_millis(119)));
     assert!(dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, t0 + Duration::from_millis(120)));
@@ -966,13 +1052,15 @@ fn native_fallback_dedup_boundary() {
     assert!(dedup.recent(7, now + Duration::from_millis(119)));
     assert!(!dedup.recent(7, now + Duration::from_millis(120)));
 
-    // Fallback delivery on the hook thread records into the shared table...
+    // Fallback delivery on the hook thread posts WM_APP_HOTKEY_FALLBACK, and wnd_proc accepts it
+    // into the receipt-side delivery table...
     assert!(matches!(
         state.match_fallback_hotkeys(65, 0, now),
         HookAction::PostFallbacks { .. }
     ));
-    // ...so the native WM_HOTKEY path on the Win32 loop thread sees the same window.
     let shared = Arc::clone(&state.dedup);
+    assert!(shared.accept_fallback(9, now));
+    // ...so the native WM_HOTKEY path on the Win32 loop thread sees the same 120ms window.
     assert!(!shared.accept_native(9, now + Duration::from_millis(119)));
     assert!(shared.accept_native(10, now + Duration::from_millis(119)));
     assert!(shared.accept_native(9, now + Duration::from_millis(120)));
@@ -1211,4 +1299,126 @@ fn dropfiles_hash_cannot_collide_with_plain_text() {
         panic!("expected text event");
     };
     assert_ne!(files_hash, text_hash);
+}
+
+#[test]
+fn fallback_acceptance_respects_backend_and_preserves_helper_win_taps() {
+    let dedup = SharedHotkeyDedup::default();
+    let now = Instant::now();
+
+    // In-process hook records in `hook_emitted` before posting WM_APP_HOTKEY_FALLBACK:
+    // wnd_proc must accept its own fallback without rejecting against `hook_emitted`.
+    dedup.record(DEFAULT_TOGGLE_HOTKEY_ID, now);
+    assert!(dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, now + Duration::from_millis(1)));
+    // Once delivered, a matching native WM_HOTKEY in the same burst is suppressed.
+    assert!(!dedup.accept_native(DEFAULT_TOGGLE_HOTKEY_ID, now + Duration::from_millis(2)));
+
+    // Even after a >=120ms UI stall where the `hook_emitted` record has expired, whichever of
+    // fallback or native arrives first records delivery and suppresses the second.
+    let stalled_a = now + Duration::from_secs(1);
+    dedup.record(77, stalled_a);
+    assert!(dedup.accept_native(77, stalled_a + Duration::from_millis(130)));
+    assert!(!dedup.accept_fallback(77, stalled_a + Duration::from_millis(131)));
+
+    let stalled_b = now + Duration::from_secs(2);
+    dedup.record(78, stalled_b);
+    assert!(dedup.accept_fallback(78, stalled_b + Duration::from_millis(130)));
+    assert!(!dedup.accept_native(78, stalled_b + Duration::from_millis(131)));
+
+    // Bare Win taps have no native WM_HOTKEY path and already passed hook-side source-time
+    // bounce filtering, so queued bursts drained 1ms apart on the UI thread both deliver.
+    dedup.record(WIN_TAP_HOTKEY_ID, now);
+    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, now + Duration::from_millis(1)));
+    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, now + Duration::from_millis(2)));
+
+    // Helper-delivered non-Win hotkeys still deduplicate against native WM_HOTKEY.
+    let helper_t = now + Duration::from_secs(3);
+    assert!(dedup.accept_native(79, helper_t));
+    assert!(!dedup.accept_fallback(79, helper_t + Duration::from_millis(20)));
+    assert!(dedup.accept_fallback(79, helper_t + Duration::from_millis(150)));
+}
+
+#[test]
+fn stale_reinstall_preserves_swallowed_fallback_keys_while_full_reinstall_clears_them() {
+    let mut state = LowLevelHotkeyState {
+        hwnd: HWND(0x1234 as *mut c_void),
+        ..Default::default()
+    };
+    let lwin = u32::from(VK_LWIN.0);
+    let space = u32::from(VK_SPACE.0);
+    let t0 = Instant::now();
+    state
+        .bindings
+        .insert(42, ((MOD_WIN | MOD_NOREPEAT).0, space));
+
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t0, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(space, 0x39, 0, 0, true, t0, |_| false),
+        HookAction::PostFallbacks {
+            hwnd: state.hwnd,
+            ids: vec![42],
+            swallow_key: true,
+        }
+    );
+
+    // Stale-check reinstall preserves still-held swallowed fallback VKs so repeats and key-up
+    // remain swallowed and paired with the swallowed key-down.
+    state.reset_after_reinstall(true);
+    assert!(state.win_tap.is_idle());
+    assert_eq!(
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            true,
+            t0 + Duration::from_millis(600),
+            |_| false,
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            false,
+            t0 + Duration::from_millis(650),
+            |_| false,
+        ),
+        HookAction::Swallow
+    );
+    assert!(state.swallowed_fallback_vks.is_empty());
+
+    // Full reinstall (e.g. shell restart / sleep-wake) clears swallowed fallback state too.
+    state.swallowed_fallback_vks.insert(space);
+    state.held_vks.insert(space);
+    state.reset_after_reinstall(false);
+    assert!(state.swallowed_fallback_vks.is_empty());
+    assert!(state.held_vks.is_empty());
+}
+
+#[test]
+fn helper_stale_check_and_rapid_restart_fallback_thresholds() {
+    assert!(should_reinstall_on_stale_check(true, 100, 100));
+    assert!(!should_reinstall_on_stale_check(false, 1_000, 600));
+    assert!(!should_reinstall_on_stale_check(false, 1_000, 500));
+    assert!(should_reinstall_on_stale_check(false, 1_001, 500));
+
+    let mut rapid_restarts = 0;
+    // Normal exit after running stably resets rapid_restarts and retries helper spawn.
+    assert!(should_attempt_helper_respawn(false, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 0);
+    // First rapid crash retries once; second consecutive rapid crash falls back to in-process.
+    assert!(should_attempt_helper_respawn(true, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 1);
+    assert!(!should_attempt_helper_respawn(true, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 2);
+    // After a long healthy run, counter resets.
+    assert!(should_attempt_helper_respawn(false, &mut rapid_restarts));
+    assert_eq!(rapid_restarts, 0);
 }

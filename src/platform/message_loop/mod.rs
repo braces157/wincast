@@ -54,6 +54,7 @@ use windows::core::w;
 pub const DEFAULT_TOGGLE_HOTKEY_ID: i32 = 1;
 pub const WIN_TAP_HOTKEY_ID: i32 = 2;
 const WM_APP_HOTKEY_FALLBACK: u32 = WM_APP + 2;
+const WM_APP_HOTKEY_HELPER_EXITED: u32 = WM_APP + 3;
 
 static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -427,6 +428,11 @@ unsafe extern "system" fn wnd_proc(
             {
                 let _ = unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) };
                 (state.on_event)(event_for_fallback_hotkey(id));
+            }
+        }
+        WM_APP_HOTKEY_HELPER_EXITED => {
+            if let Some(hook) = state.hotkey_hook.as_ref() {
+                hook.handle_helper_exit(wparam.0);
             }
         }
         WM_CLIPBOARDUPDATE => {
