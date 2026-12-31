@@ -7,9 +7,9 @@ use super::clipboard_decode::{
     decode_dropfiles_clipboard, decode_utf16_clipboard_text, parse_dropfiles_payload,
 };
 use super::hotkeys::{
-    HookAction, LowLevelHotkeyState, SharedHotkeyDedup, WIN_START_MASK_SCAN, WIN_START_MASK_VK,
-    build_start_menu_mask_inputs, event_for_fallback_hotkey, event_for_native_hotkey,
-    fallback_modifiers_match, is_trackable_vk, should_watchdog_reinstall,
+    HookAction, LowLevelHotkeyState, SharedHotkeyDedup, build_win_chord_replay_inputs,
+    event_for_fallback_hotkey, event_for_native_hotkey, fallback_modifiers_match,
+    format_bindings_line, is_trackable_vk, parse_bindings_line, should_watchdog_reinstall,
 };
 use super::image_encoder::{
     ClipboardImageJob, ImageEncodeQueue, ImageEncoder, complete_image, image_job_is_current,
@@ -32,13 +32,12 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_RWIN, VK_SPACE,
+    INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RIGHT, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    LLKHF_ALTDOWN, LLKHF_INJECTED, RegisterWindowMessageW, WM_HOTKEY,
+    LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, RegisterWindowMessageW, WM_HOTKEY,
 };
 use windows::core::{HRESULT, w};
 
@@ -83,7 +82,7 @@ fn fallback_hotkey_uses_tracked_left_right_modifiers() {
 }
 
 #[test]
-fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
+fn win_tap_swallows_bare_taps_and_replays_chords() {
     let hwnd = HWND(1234 as *mut c_void);
     let mut state = LowLevelHotkeyState {
         hwnd,
@@ -92,78 +91,249 @@ fn win_tap_passes_chords_and_only_fires_on_uninterrupted_release() {
     let t0 = Instant::now();
     let lwin = u32::from(VK_LWIN.0);
     let rwin = u32::from(VK_RWIN.0);
+    let lshift = u32::from(VK_LSHIFT.0);
+    let lctrl = u32::from(VK_LCONTROL.0);
+    let right = u32::from(VK_RIGHT.0);
     let key_h = u32::from(b'H');
+    let key_s = u32::from(b'S');
 
+    // Bare LWin tap swallows both Win DOWN and Win UP (zero SendInput) and toggles Wincast.
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t0, |_| false),
-        HookAction::Pass
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t0, |_| false),
+        HookAction::Swallow
     );
     assert!(state.held_vks.contains(&lwin));
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t0 + Duration::from_millis(80), |_| false),
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t0 + Duration::from_millis(80),
+            |_| false
+        ),
         HookAction::BareWinTap {
             hwnd,
-            vk: lwin,
             should_deliver: true,
         }
     );
     assert!(!state.held_vks.contains(&lwin));
+    assert!(state.win_tap.is_idle());
 
-    // Sub-25ms contact bounce suppresses duplicate delivery while still masking Start menu...
+    // Sub-25ms bounce is swallowed without delivering a duplicate toggle.
     state.record(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(80));
     assert_eq!(
-        state.process_key_event(rwin, 0, 0, true, t0 + Duration::from_millis(90), |_| false),
-        HookAction::Pass
+        state.process_key_event(
+            rwin,
+            0x5C,
+            0,
+            0,
+            true,
+            t0 + Duration::from_millis(90),
+            |_| false
+        ),
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(rwin, 0, 0, false, t0 + Duration::from_millis(100), |_| {
-            false
-        }),
+        state.process_key_event(
+            rwin,
+            0x5C,
+            0,
+            0,
+            false,
+            t0 + Duration::from_millis(100),
+            |_| false
+        ),
         HookAction::BareWinTap {
             hwnd,
-            vk: rwin,
             should_deliver: false,
         }
     );
 
-    // ...while a fast intentional Win -> Win double-tap (70ms later) delivers so the
-    // second tap cleanly closes the launcher instead of being eaten by the 120ms WM_HOTKEY dedup.
+    // Fast intentional Win -> Win double-tap (70ms later) delivers so the second tap cleanly
+    // closes the launcher instead of being eaten by the 120ms WM_HOTKEY dedup.
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t0 + Duration::from_millis(125), |_| false),
-        HookAction::Pass
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            true,
+            t0 + Duration::from_millis(125),
+            |_| false
+        ),
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t0 + Duration::from_millis(150), |_| {
-            false
-        }),
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t0 + Duration::from_millis(150),
+            |_| false
+        ),
         HookAction::BareWinTap {
             hwnd,
-            vk: lwin,
             should_deliver: true,
         }
     );
 
+    // Win + H chord: LWin DOWN is swallowed, H DOWN atomically replays [LWin DOWN, H DOWN],
+    // and LWin UP passes through cleanly without toggling Wincast or masking.
     let t1 = t0 + Duration::from_secs(1);
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t1, |_| false),
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t1, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(key_h, 0x23, 0, 0, true, t1, |_| false),
+        HookAction::ReplayWinChord {
+            win_vk: lwin,
+            key_vk: key_h,
+            key_scan: 0x23,
+            key_extended: false,
+        }
+    );
+    assert_eq!(
+        state.process_key_event(key_h, 0x23, 0, 0, false, t1, |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(key_h, 0, 0, true, t1, |_| true),
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t1, |_| false),
+        HookAction::Pass
+    );
+    assert!(state.win_tap.is_idle());
+
+    // Ctrl + Win + Right (extended key): Ctrl stays down, LWin DOWN is swallowed (toggle
+    // suppressed), Right DOWN replays [LWin DOWN, Right DOWN (extended)], LWin UP passes.
+    let t2 = t0 + Duration::from_secs(2);
+    assert_eq!(
+        state.process_key_event(lctrl, 0x1D, 0, 0, true, t2, |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(key_h, 0, 0, false, t1, |_| true),
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t2, |vk| vk == lctrl),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(right, 0x4D, LLKHF_EXTENDED.0, 0, true, t2, |vk| vk == lctrl),
+        HookAction::ReplayWinChord {
+            win_vk: lwin,
+            key_vk: right,
+            key_scan: 0x4D,
+            key_extended: true,
+        }
+    );
+    assert_eq!(
+        state.process_key_event(right, 0x4D, LLKHF_EXTENDED.0, 0, false, t2, |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t1, |_| false),
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t2, |_| false),
         HookAction::Pass
     );
+    assert_eq!(
+        state.process_key_event(lctrl, 0x1D, 0, 0, false, t2, |_| false),
+        HookAction::Pass
+    );
+    assert!(state.win_tap.is_idle());
+
+    // Win + Shift + S and Win + Alt + W: secondary modifiers pass straight through while Win stays
+    // pending (zero SendInput on Alt/Shift so fast Alt+W / Shift+S never reorder behind a replay),
+    // then the trigger key replays [LWin DOWN, key DOWN] once and LWin UP passes cleanly.
+    let lalt = u32::from(VK_LMENU.0);
+    let key_w = u32::from(b'W');
+    let t3 = t0 + Duration::from_secs(3);
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t3, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(lshift, 0x2A, 0, 0, true, t3, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(key_s, 0x1F, 0, 0, true, t3, |_| false),
+        HookAction::ReplayWinChord {
+            win_vk: lwin,
+            key_vk: key_s,
+            key_scan: 0x1F,
+            key_extended: false,
+        }
+    );
+    assert_eq!(
+        state.process_key_event(key_s, 0x1F, 0, 0, false, t3, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lshift, 0x2A, 0, 0, false, t3, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t3, |_| false),
+        HookAction::Pass
+    );
+    assert!(state.win_tap.is_idle());
+
+    let t3b = t0 + Duration::from_millis(3500);
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t3b, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(lalt, 0x38, LLKHF_ALTDOWN.0, 0, true, t3b, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(key_w, 0x11, LLKHF_ALTDOWN.0, 0, true, t3b, |_| false),
+        HookAction::ReplayWinChord {
+            win_vk: lwin,
+            key_vk: key_w,
+            key_scan: 0x11,
+            key_extended: false,
+        }
+    );
+    assert_eq!(
+        state.process_key_event(key_w, 0x11, LLKHF_ALTDOWN.0, 0, false, t3b, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lalt, 0x38, 0, 0, false, t3b, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t3b, |_| false),
+        HookAction::Pass
+    );
+    assert!(state.win_tap.is_idle());
+
+    // Aborted modifier-only Win + Shift (no 3rd key): LWin was never sent to win32k, so both
+    // LWin DOWN and LWin UP are swallowed with zero SendInput and zero Start menu risk.
+    let t4 = t0 + Duration::from_secs(4);
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t4, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(lshift, 0x2A, 0, 0, true, t4, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lshift, 0x2A, 0, 0, false, t4, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t4, |_| false),
+        HookAction::Swallow
+    );
+    assert!(state.win_tap.is_idle());
 }
 
 #[test]
-fn win_tap_handles_injected_events_and_stale_held_keys() {
+fn win_tap_handles_injected_events_fallbacks_and_stale_held_keys() {
     let hwnd = HWND(5678 as *mut c_void);
     let mut state = LowLevelHotkeyState {
         hwnd,
@@ -172,14 +342,18 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     let t0 = Instant::now();
     let lwin = u32::from(VK_LWIN.0);
     let lctrl = u32::from(VK_LCONTROL.0);
+    let alt = u32::from(VK_LMENU.0);
+    let space = u32::from(VK_SPACE.0);
 
+    // Wincast's own tagged SendInput events pass straight through without perturbing state.
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t0, |_| false),
-        HookAction::Pass
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t0, |_| false),
+        HookAction::Swallow
     );
     assert_eq!(
         state.process_key_event(
-            u32::from(WIN_START_MASK_VK),
+            u32::from(b'E'),
+            0x12,
             LLKHF_INJECTED.0,
             WINCAST_INJECTED_TAG,
             true,
@@ -189,74 +363,104 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t0 + Duration::from_millis(50), |_| false),
+        state.process_key_event(
+            lwin,
+            0x5B,
+            LLKHF_INJECTED.0,
+            WINCAST_INJECTED_TAG,
+            false,
+            t0,
+            |_| false
+        ),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t0 + Duration::from_millis(50),
+            |_| false
+        ),
         HookAction::BareWinTap {
             hwnd,
-            vk: lwin,
             should_deliver: true,
         }
     );
 
+    // Foreign injected 0xE8 (e.g. MotionWM ahead of Wincast masking a swallowed Win+1 chord)
+    // suppresses bare Win toggle without replaying LWin DOWN into win32k.
     let t1 = t0 + Duration::from_secs(1);
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t1, |_| false),
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t1, |_| false),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        state.process_key_event(0xE8, 0, LLKHF_INJECTED.0, 0x4D57_4D4B, true, t1, |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(0xE8, LLKHF_INJECTED.0, 0x4D57_4D4B, true, t1, |_| false),
+        state.process_key_event(0xE8, 0, LLKHF_INJECTED.0, 0x4D57_4D4B, false, t1, |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t1, |_| false),
-        HookAction::Pass
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t1 + Duration::from_millis(30),
+            |_| false
+        ),
+        HookAction::Swallow
     );
-
-    let t2 = t0 + Duration::from_secs(2);
-    assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t2, |_| false),
-        HookAction::Pass
-    );
-    assert_eq!(
-        state.process_key_event(lwin, LLKHF_INJECTED.0, 0x4D57_5755, false, t2, |_| false),
-        HookAction::Pass
-    );
-    assert!(!state.held_vks.contains(&lwin));
     assert!(state.win_tap.is_idle());
 
-    let rwin = u32::from(VK_RWIN.0);
-    let t2b = t0 + Duration::from_millis(2500);
+    // Wincast-owned Win+Space fallback consumes the chord without exposing Win DOWN to win32k.
+    state
+        .bindings
+        .insert(42, ((MOD_WIN | MOD_NOREPEAT).0, space));
+    let t2 = t0 + Duration::from_secs(2);
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t2b, |_| false),
-        HookAction::Pass
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t2, |_| false),
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(rwin, LLKHF_INJECTED.0, 0x1234, false, t2b, |_| false),
-        HookAction::Pass
-    );
-    // Injected other-Win up mid-hold suppresses toggling while still masking Start menu.
-    assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t2b, |_| false),
-        HookAction::BareWinTap {
+        state.process_key_event(space, 0x39, 0, 0, true, t2, |_| false),
+        HookAction::PostFallbacks {
             hwnd,
-            vk: lwin,
-            should_deliver: false,
+            ids: vec![42],
+            swallow_key: true,
         }
     );
+    assert_eq!(
+        state.process_key_event(space, 0x39, 0, 0, false, t2, |_| false),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t2, |_| false),
+        HookAction::Swallow
+    );
+    assert!(state.win_tap.is_idle());
+    state.bindings.clear();
 
-    let alt = u32::from(VK_LMENU.0);
-    let space = u32::from(VK_SPACE.0);
+    // Injected non-Win fallback hotkeys (e.g. Alt+Space from a macro pad) still match.
     state.bindings.insert(
         DEFAULT_TOGGLE_HOTKEY_ID,
         ((MOD_ALT | MOD_NOREPEAT).0, space),
     );
     let t2c = t0 + Duration::from_millis(2800);
     assert_eq!(
-        state.process_key_event(alt, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
+        state.process_key_event(alt, 0x38, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
         HookAction::Pass
     );
     assert_eq!(
         state.process_key_event(
             space,
+            0x39,
             LLKHF_INJECTED.0 | LLKHF_ALTDOWN.0,
             0,
             true,
@@ -266,131 +470,106 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
         HookAction::PostFallbacks {
             hwnd,
             ids: vec![DEFAULT_TOGGLE_HOTKEY_ID],
+            swallow_key: false,
         }
     );
     assert_eq!(
-        state.process_key_event(space, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+        state.process_key_event(space, 0x39, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(alt, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
+        state.process_key_event(alt, 0x38, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
         HookAction::Pass
     );
     assert!(state.held_vks.is_empty());
     assert!(state.win_tap.is_idle());
-    assert_eq!(
-        state.process_key_event(lwin, LLKHF_INJECTED.0, 0, true, t2c, |_| false),
-        HookAction::Pass
-    );
-    assert!(state.win_tap.is_idle());
-    assert_eq!(
-        state.process_key_event(lwin, LLKHF_INJECTED.0, 0, false, t2c, |_| false),
-        HookAction::Pass
-    );
     state.bindings.clear();
 
-    // Held modifier at Win-down suppresses toggle while still masking Start menu on Win-up.
+    // Aborted Ctrl+Win (with no 3rd key) swallows LWin DOWN and UP without toggling Wincast.
     let t3 = t0 + Duration::from_secs(3);
     state.held_vks.insert(lctrl);
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t3, |vk| vk == lctrl),
-        HookAction::Pass
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t3, |vk| vk == lctrl),
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t3, |vk| vk == lctrl),
-        HookAction::BareWinTap {
-            hwnd,
-            vk: lwin,
-            should_deliver: false,
-        }
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t3, |vk| vk == lctrl),
+        HookAction::Swallow
     );
     assert!(state.held_vks.contains(&lctrl));
 
+    // Stale modifier in held_vks (no longer physically down) is pruned on Win-down so bare Win works.
     let t4 = t0 + Duration::from_secs(4);
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t4, |_| false),
-        HookAction::Pass
+        state.process_key_event(lwin, 0x5B, 0, 0, true, t4, |_| false),
+        HookAction::Swallow
     );
     assert!(!state.held_vks.contains(&lctrl));
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t4, |_| false),
+        state.process_key_event(lwin, 0x5B, 0, 0, false, t4, |_| false),
         HookAction::BareWinTap {
             hwnd,
-            vk: lwin,
             should_deliver: true,
         }
     );
 
-    // Typing rollover (Space DOWN -> LWin DOWN -> Space UP -> LWin UP) must mask Start menu
-    // without toggling Wincast, because releasing Space does not disarm Windows' Start menu.
+    // Typing rollover (Space DOWN -> LWin DOWN -> Space repeat -> Space UP -> LWin UP)
+    // does NOT replay Win+Space on Space repeat and suppresses Wincast toggle cleanly.
     let t5 = t0 + Duration::from_secs(5);
-    let space = u32::from(VK_SPACE.0);
     assert_eq!(
-        state.process_key_event(space, 0, 0, true, t5, |_| false),
-        HookAction::Pass
-    );
-    assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t5 + Duration::from_millis(5), |vk| vk == space),
-        HookAction::Pass
-    );
-    assert_eq!(
-        state.process_key_event(space, 0, 0, false, t5 + Duration::from_millis(10), |_| false),
-        HookAction::Pass
-    );
-    assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t5 + Duration::from_millis(20), |_| false),
-        HookAction::BareWinTap {
-            hwnd,
-            vk: lwin,
-            should_deliver: false,
-        }
-    );
-
-    // Fast double-tap race: if Tap 1's synthetic WINCAST_INJECTED_TAG Win-up arrives after
-    // Tap 2's physical Win-down, swallow it so win32k never sees an unmasked Win release.
-    let t6 = t0 + Duration::from_secs(6);
-    assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t6, |_| false),
+        state.process_key_event(space, 0x39, 0, 0, true, t5, |_| false),
         HookAction::Pass
     );
     assert_eq!(
         state.process_key_event(
             lwin,
-            LLKHF_INJECTED.0,
-            WINCAST_INJECTED_TAG,
-            false,
-            t6 + Duration::from_millis(2),
-            |_| false,
+            0x5B,
+            0,
+            0,
+            true,
+            t5 + Duration::from_millis(5),
+            |vk| vk == space
         ),
-        HookAction::SwallowStaleSyntheticWinUp
+        HookAction::Swallow
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t6 + Duration::from_millis(25), |_| false),
-        HookAction::BareWinTap {
-            hwnd,
-            vk: lwin,
-            should_deliver: true,
-        }
-    );
-
-    // Stale LWin in held_vks (e.g. missed prior Win-up) must still mask Start on next Win-up.
-    let t7 = t0 + Duration::from_secs(7);
-    state.held_vks.insert(lwin);
-    assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t7, |vk| vk == lwin),
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            true,
+            t5 + Duration::from_millis(8),
+            |vk| vk == space
+        ),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t7 + Duration::from_millis(20), |_| false),
-        HookAction::BareWinTap {
-            hwnd,
-            vk: lwin,
-            should_deliver: false,
-        }
+        state.process_key_event(
+            space,
+            0x39,
+            0,
+            0,
+            false,
+            t5 + Duration::from_millis(10),
+            |_| false
+        ),
+        HookAction::Pass
+    );
+    assert_eq!(
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t5 + Duration::from_millis(20),
+            |_| false
+        ),
+        HookAction::Swallow
     );
 
-    // Non-trackable VKs (0x00 where Windows GetAsyncKeyState(0) permanently returns -32768,
-    // IME VK_PACKET 0xE7, and 0xFF) must never enter held_vks or poison later bare Win taps.
+    // Non-trackable VKs (0x00, IME VK_PACKET 0xE7, 0xFF) never enter held_vks or poison bare Win.
     assert!(!is_trackable_vk(0));
     assert!(!is_trackable_vk(0xE7));
     assert!(!is_trackable_vk(0xFF));
@@ -398,50 +577,81 @@ fn win_tap_handles_injected_events_and_stale_held_keys() {
     let t8 = t0 + Duration::from_secs(8);
     for bogus_vk in [0u32, 0xE7, 0xFF] {
         assert_eq!(
-            state.process_key_event(bogus_vk, 0, 0, true, t8, |_| true),
+            state.process_key_event(bogus_vk, 0, 0, 0, true, t8, |_| true),
             HookAction::Pass
         );
         assert!(!state.held_vks.contains(&bogus_vk));
     }
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, true, t8 + Duration::from_millis(10), |vk| vk == 0),
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            true,
+            t8 + Duration::from_millis(10),
+            |vk| vk == 0
+        ),
+        HookAction::Swallow
+    );
+    // Bogus VK arriving mid-hold must not trigger ReplayWinChord either.
+    assert_eq!(
+        state.process_key_event(0xE7, 0, 0, 0, true, t8 + Duration::from_millis(20), |_| {
+            false
+        }),
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(lwin, 0, 0, false, t8 + Duration::from_millis(40), |vk| vk == 0),
+        state.process_key_event(
+            lwin,
+            0x5B,
+            0,
+            0,
+            false,
+            t8 + Duration::from_millis(40),
+            |vk| vk == 0
+        ),
         HookAction::BareWinTap {
             hwnd,
-            vk: lwin,
             should_deliver: true,
         }
     );
 }
 
 #[test]
-fn start_menu_mask_inputs_are_balanced_and_tagged() {
-    assert_eq!(WIN_START_MASK_VK, 0xE8);
-    assert_eq!(WIN_START_MASK_SCAN, 0);
-    for (vk, scan) in [(u32::from(VK_LWIN.0), 0x5B), (u32::from(VK_RWIN.0), 0x5C)] {
-        let inputs = build_start_menu_mask_inputs(vk);
-        assert_eq!(inputs.len(), 3);
-        for input in &inputs {
-            assert_eq!(input.r#type, INPUT_KEYBOARD);
-            let ki = unsafe { input.Anonymous.ki };
-            assert_eq!(ki.dwExtraInfo, WINCAST_INJECTED_TAG);
-        }
-        let ki0 = unsafe { inputs[0].Anonymous.ki };
-        let ki1 = unsafe { inputs[1].Anonymous.ki };
-        let ki2 = unsafe { inputs[2].Anonymous.ki };
-        assert_eq!(ki0.wVk.0, WIN_START_MASK_VK);
-        assert_eq!(ki0.wScan, WIN_START_MASK_SCAN);
-        assert_eq!(ki0.dwFlags, KEYBD_EVENT_FLAGS(0));
-        assert_eq!(ki1.wVk.0, vk as u16);
-        assert_eq!(ki1.wScan, scan);
-        assert_eq!(ki1.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
-        assert_eq!(ki2.wVk.0, WIN_START_MASK_VK);
-        assert_eq!(ki2.wScan, WIN_START_MASK_SCAN);
-        assert_eq!(ki2.dwFlags, KEYEVENTF_KEYUP);
+fn win_chord_replay_inputs_are_well_formed() {
+    let replay = build_win_chord_replay_inputs(u32::from(VK_LWIN.0), u32::from(b'E'), 0x12, false);
+    assert_eq!(replay.len(), 2);
+    for input in &replay {
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        assert_eq!(
+            unsafe { input.Anonymous.ki.dwExtraInfo },
+            WINCAST_INJECTED_TAG
+        );
     }
+    let rk0 = unsafe { replay[0].Anonymous.ki };
+    let rk1 = unsafe { replay[1].Anonymous.ki };
+    assert_eq!(
+        (rk0.wVk.0, rk0.wScan, rk0.dwFlags),
+        (VK_LWIN.0, 0x5B, KEYEVENTF_EXTENDEDKEY)
+    );
+    assert_eq!(
+        (rk1.wVk.0, rk1.wScan, rk1.dwFlags),
+        (u16::from(b'E'), 0x12, KEYBD_EVENT_FLAGS(0))
+    );
+
+    let ext =
+        build_win_chord_replay_inputs(u32::from(VK_RWIN.0), u32::from(VK_RIGHT.0), 0x4D, true);
+    let ek0 = unsafe { ext[0].Anonymous.ki };
+    let ek1 = unsafe { ext[1].Anonymous.ki };
+    assert_eq!(
+        (ek0.wVk.0, ek0.wScan, ek0.dwFlags),
+        (VK_RWIN.0, 0x5C, KEYEVENTF_EXTENDEDKEY)
+    );
+    assert_eq!(
+        (ek1.wVk.0, ek1.wScan, ek1.dwFlags),
+        (VK_RIGHT.0, 0x4D, KEYEVENTF_EXTENDEDKEY)
+    );
 }
 
 #[test]
@@ -657,16 +867,15 @@ fn cf_dib_conversion_from_bitmapinfoheader() {
 fn win_tap_repeat_and_dual_win() {
     let (l, r) = (u32::from(VK_LWIN.0), u32::from(VK_RWIN.0));
     let now = Instant::now();
-    // Single Win with key-repeat toggles once and masks Start once.
+    // Single Win with key-repeat swallows down & repeat, then toggles once on release.
     {
         let mut state = LowLevelHotkeyState::default();
         let mut toggles = 0;
-        let mut masks = 0;
+        let mut swallows = 0;
         for (vk, down) in [(l, true), (l, true), (l, false)] {
-            match state.process_key_event(vk, 0, 0, down, now, |_| true) {
-                HookAction::Pass => {}
+            match state.process_key_event(vk, 0x5B, 0, 0, down, now, |_| false) {
+                HookAction::Swallow => swallows += 1,
                 HookAction::BareWinTap { should_deliver, .. } if !down => {
-                    masks += 1;
                     if should_deliver {
                         toggles += 1;
                     }
@@ -674,96 +883,73 @@ fn win_tap_repeat_and_dual_win() {
                 other => panic!("unexpected action {other:?}"),
             }
         }
-        assert_eq!((toggles, masks), (1, 1));
+        assert_eq!((toggles, swallows), (1, 2));
+        assert!(state.win_tap.is_idle());
     }
 
-    // Simultaneous LWin+RWin (even if GetAsyncKeyState lags and returns false on the second press)
-    // must mask Start on BOTH releases and toggle Wincast 0 times.
+    // Simultaneous LWin+RWin swallows every down and up (even with GetAsyncKeyState returning 0
+    // for swallowed Win keys) and toggles Wincast 0 times.
     for keys in [
         [(l, true), (r, true), (l, false), (r, false)],
         [(l, true), (r, true), (r, false), (l, false)],
     ] {
-        for async_lag in [false, true] {
-            let mut state = LowLevelHotkeyState::default();
-            let mut toggles = 0;
-            let mut masks = 0;
-            for (idx, (vk, down)) in keys.into_iter().enumerate() {
-                let ts = now + Duration::from_millis(idx as u64 * 2);
-                match state.process_key_event(vk, 0, 0, down, ts, |_| !async_lag) {
-                    HookAction::Pass => {}
-                    HookAction::BareWinTap { should_deliver, .. } if !down => {
-                        masks += 1;
-                        if should_deliver {
-                            toggles += 1;
-                        }
+        let mut state = LowLevelHotkeyState::default();
+        let mut toggles = 0;
+        let mut swallows = 0;
+        for (idx, (vk, down)) in keys.into_iter().enumerate() {
+            let ts = now + Duration::from_millis(idx as u64 * 2);
+            match state.process_key_event(vk, 0x5B, 0, 0, down, ts, |_| false) {
+                HookAction::Swallow => swallows += 1,
+                HookAction::BareWinTap { should_deliver, .. } if !down => {
+                    if should_deliver {
+                        toggles += 1;
                     }
-                    other => panic!("unexpected action {other:?}"),
                 }
+                other => panic!("unexpected action {other:?}"),
             }
-            assert_eq!(
-                (toggles, masks),
-                (0, 2),
-                "dual-win with async_lag={async_lag} must mask both releases without toggling"
-            );
-            assert!(state.win_tap.is_idle());
         }
+        assert_eq!(
+            (toggles, swallows),
+            (0, 4),
+            "dual-win must swallow all 4 events without toggling"
+        );
+        assert!(state.win_tap.is_idle());
     }
 }
 
 #[test]
-fn hook_watchdog_reinstalls_only_when_missing_or_silently_evicted_while_idle() {
-    // Missing hook always triggers retry regardless of state or cooldown.
-    assert!(should_watchdog_reinstall(true, false, 10_000, 10_000, 10_000, None));
+fn hook_watchdog_reinstalls_only_when_hook_is_missing() {
+    assert!(should_watchdog_reinstall(true));
+    assert!(!should_watchdog_reinstall(false));
+}
 
-    // Active hook (seen event recently) never reinstalls.
-    assert!(!should_watchdog_reinstall(
-        false,
-        true,
-        50_000,
-        47_000,
-        0,
-        Some(1_000),
-    ));
+#[test]
+fn hotkey_helper_bindings_line_roundtrips_and_rejects_malformed() {
+    let empty = super::bindings::Bindings::new();
+    let empty_line = format_bindings_line(&empty);
+    assert_eq!(empty_line, "BIND\n");
+    assert_eq!(parse_bindings_line(&empty_line), Some(empty));
 
-    // Silent hook while user is AFK never reinstalls.
-    assert!(!should_watchdog_reinstall(
-        false,
-        true,
-        50_000,
-        10_000,
-        0,
-        Some(6_000),
-    ));
+    let mut bindings = super::bindings::Bindings::new();
+    bindings.insert(DEFAULT_TOGGLE_HOTKEY_ID, (MOD_ALT.0 | MOD_NOREPEAT.0, 32));
+    bindings.insert(9, (MOD_WIN.0 | MOD_SHIFT.0, 65));
+    let line = format_bindings_line(&bindings);
+    assert_eq!(parse_bindings_line(&line), Some(bindings));
 
-    // Silent hook while keys are held never interrupts mid-gesture.
-    assert!(!should_watchdog_reinstall(
-        false,
-        false,
-        50_000,
-        10_000,
-        0,
-        Some(1_000),
-    ));
+    assert_eq!(parse_bindings_line("REINSTALL"), None);
+    assert_eq!(parse_bindings_line("BIND 1:2"), None);
+    assert_eq!(parse_bindings_line("BIND 1:2:3:4"), None);
+    assert_eq!(parse_bindings_line("BIND bad:1:2"), None);
 
-    // Silent hook during cooldown never thrashes.
-    assert!(!should_watchdog_reinstall(
-        false,
-        true,
-        50_000,
-        10_000,
-        45_000,
-        Some(1_000),
-    ));
-
-    // Silent hook + active user + idle gesture + past cooldown => self-heal reinstall.
-    assert!(should_watchdog_reinstall(
-        false,
-        true,
-        50_000,
-        10_000,
-        10_000,
-        Some(1_000),
-    ));
+    // Fallback dedup keeps bare Win taps on the 25ms bounce window and other hotkeys on 120ms.
+    let dedup = SharedHotkeyDedup::default();
+    let t0 = Instant::now();
+    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0));
+    assert!(!dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(24)));
+    assert!(dedup.accept_fallback(WIN_TAP_HOTKEY_ID, t0 + Duration::from_millis(25)));
+    assert!(dedup.accept_native(DEFAULT_TOGGLE_HOTKEY_ID, t0));
+    assert!(!dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, t0 + Duration::from_millis(119)));
+    assert!(dedup.accept_fallback(DEFAULT_TOGGLE_HOTKEY_ID, t0 + Duration::from_millis(120)));
 }
 
 #[test]
@@ -799,7 +985,9 @@ fn native_fallback_dedup_boundary() {
         HookAction::Pass
     );
     assert_eq!(
-        state.process_key_event(66, 0, 0, false, now + Duration::from_millis(251), |_| false),
+        state.process_key_event(66, 0, 0, 0, false, now + Duration::from_millis(251), |_| {
+            false
+        }),
         HookAction::Pass
     );
     assert!(matches!(

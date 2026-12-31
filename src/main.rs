@@ -121,6 +121,9 @@ fn main() -> anyhow::Result<()> {
     if has_flag(platform::icons::HELPER_FLAG) {
         return platform::icons::run_icon_helper();
     }
+    if has_flag(platform::message_loop::HOTKEY_HELPER_FLAG) {
+        return platform::message_loop::run_hotkey_helper();
+    }
     if has_flag("--ntfs-service") {
         return crate::indexer::service::run_windows_service_dispatcher();
     }
